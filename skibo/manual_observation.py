@@ -243,13 +243,17 @@ class ManualObservationService:
                         _keys = parse_party_keys(_ar_keys)
                         _now_mono = time.monotonic()
                         if _keys and (_now_mono - self._last_refresh_at) >= _ar_iv:
-                            def refresh_allowed(expected=binding):
-                                return (not done.is_set() and generation == self.generation
-                                        and self._auto_refresh and self.binding == expected)
-
                             key = _keys[self._refresh_idx % len(_keys)]
-                            refresh_input, submitted = _tap_foreground_digit(
-                                refresh_input, binding[0], key, refresh_allowed, done)
+                            tap = getattr(source, 'tap_digit', None)
+                            if callable(tap):
+                                submitted = bool(tap(key))
+                            else:
+                                def refresh_allowed(expected=binding):
+                                    return (not done.is_set() and generation == self.generation
+                                            and self._auto_refresh and self.binding == expected)
+
+                                refresh_input, submitted = _tap_foreground_digit(
+                                    refresh_input, binding[0], key, refresh_allowed, done)
                             if submitted:
                                 self._refresh_idx = (self._refresh_idx + 1) % len(_keys)
                                 self._last_refresh_at = _now_mono

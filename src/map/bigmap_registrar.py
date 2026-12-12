@@ -53,14 +53,15 @@ class PlayerLocation:
 class BigMapRegistrar:
     """大地图配准器：SIFT 特征匹配当前大地图画面与底图，解仿射变换。"""
 
-    def __init__(self, base_image: np.ndarray):
+    def __init__(self, base_image: np.ndarray, *, max_features: int = 6000):
         """Args:
             base_image: 底图（任意分辨率，内部统一到 1920 系）。
+            max_features: SIFT 保留的特征上限，放大视图需要更密集的底图特征。
         """
         height, width = base_image.shape[:2]
         self.base_1920 = cv2.resize(base_image, (1920, 1920), interpolation=cv2.INTER_AREA)
         self.base_h1920 = height
-        self._sift = cv2.SIFT_create(nfeatures=6000)
+        self._sift = cv2.SIFT_create(nfeatures=max_features)
         self._kp_base, self._desc_base = self._sift.detectAndCompute(
             cv2.cvtColor(self.base_1920, cv2.COLOR_BGR2GRAY), None)
         self._bf = cv2.BFMatcher()

@@ -228,7 +228,8 @@ class Actuator:
         started = self.clock.perf_counter()
         saved = None
         try:
-            saved = read()
+            if getattr(self.task, '_cloud_game', None) is None:
+                saved = read()
         except Exception:
             saved = None
         restore = isinstance(saved, (list, tuple)) and len(saved) == 3 and saved[2] != 0
@@ -243,9 +244,12 @@ class Actuator:
             # 既不增加控制拍延迟，又避开游戏引擎单帧大位移镜头阻尼衰减。
             if abs(dx) > 120:
                 sub_steps = min(4, max(2, math.ceil(abs(dx) / 110.0)))
-                self.task.active_and_send_mouse_delta(dx, 0, activate=False, steps=sub_steps, delay=0.006)
+                sent = self.task.active_and_send_mouse_delta(dx, 0, activate=False, steps=sub_steps, delay=0.006)
             else:
-                self.task.active_and_send_mouse_delta(dx, 0, activate=False, steps=1, delay=0.0)
+                sent = self.task.active_and_send_mouse_delta(dx, 0, activate=False, steps=1, delay=0.0)
+            if sent is False and getattr(self.task, '_cloud_game', None) is not None:
+                self.stats["denied"] += 1
+                return False
         except Exception:
             self.stats["denied"] += 1
             return False

@@ -20,6 +20,7 @@ import math
 import threading
 import time
 
+from skibo.overlay_focus import is_qq_screenshot
 from skibo.hud_model import (
     BUTTON_RECT, CONFIG_KEY, HUD_HEIGHT, HUD_WIDTH, HUD_XYZ_SHIFT, MINIMAP_RECT, MISSING,
     HudGeometry, HudState, Rect, contains, hud_enabled, project_minimap,
@@ -123,18 +124,20 @@ def active_client_rect(hwnd: int) -> Rect | None:
     return result
 
 
-def _foreground_matches(geometry: HudGeometry, gui, process) -> bool:
-    """只读检查：游戏仍可见、未最小化，且前台窗口属于该游戏进程。"""
+def _foreground_matches(geometry: HudGeometry, gui, process, *, screenshot=False) -> bool:
+    """游戏仍可见且身份未变。截图模式仅用于保留画面，不允许按钮操作。"""
     try:
         hwnd = geometry.hwnd
         if not gui.IsWindow(hwnd) or not gui.IsWindowVisible(hwnd) or gui.IsIconic(hwnd):
             return False
         _, pid = process.GetWindowThreadProcessId(hwnd)
         foreground = gui.GetForegroundWindow()
-        if not foreground or pid != geometry.process_id:
+        if not foreground or pid <= 0 or pid != geometry.process_id:
             return False
+        if screenshot:
+            return is_qq_screenshot(foreground)
         _, foreground_pid = process.GetWindowThreadProcessId(foreground)
-        return pid > 0 and foreground_pid == pid
+        return foreground_pid == pid
     except Exception:
         return False
 
@@ -240,6 +243,10 @@ class PatrolHud:
                 return False
             state = project_snapshot(snapshot)
             geometry = HudGeometry.from_client(self._geometry_provider())
+            if (geometry is None and self._visible and self._geometry
+                    and not _is_suspended(self._geometry.hwnd) and self._window.hold_for_screenshot()):
+                self._next_visible_poll = VISIBLE_POLL_SECONDS
+                return True
             if geometry is None or geometry.client_rect() is None or _is_suspended(geometry.hwnd):
                 self._hide()
                 return False
@@ -410,6 +417,10 @@ class _Win32Window:
     def eligible(self, geometry):
         return geometry is not None and _foreground_matches(geometry, self.gui, self.process)
 
+    def hold_for_screenshot(self):
+        return self._shown and self._geometry is not None and _foreground_matches(
+            self._geometry, self.gui, self.process, screenshot=True)
+
     def _resource(self, handle):
         self._resources.append(handle)
         return handle
@@ -544,7 +555,9 @@ class _Win32Window:
     def pump(self):
         # 显示期间随消息泵复核前台，比状态刷新更快撤掉失焦后的置顶。
         if self._shown and not self.eligible(self._geometry):
-            self.hide()
+            self._pressed_action = None
+            if not self.hold_for_screenshot():
+                self.hide()
         # 提取并派发本线程消息；没有键盘钩子、输入模拟或游戏窗口消息。
         return bool(self.gui.PumpWaitingMessages())
 

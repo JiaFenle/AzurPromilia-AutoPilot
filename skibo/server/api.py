@@ -373,7 +373,8 @@ class Api:
                 preference = self._exploration_preference(config, mid)
                 mask = preference['mask'] if preference else (config.get('地图') in viewer._map_names[mid]
                                                             and config.get(MINIMAP_MASK_CONFIG_KEY) is True)
-                key = mid, units, mask, str(self.map_revision)
+                cloud = getattr(self.runtime, 'cloud_game', None)
+                key = mid, units, mask, cloud, str(self.map_revision)
             if self._manual.worker is not None:
                 if self._manual.key == key and not self._manual.done.is_set():
                     self._manual.set_scan_enabled(scan_on)
@@ -401,13 +402,22 @@ class Api:
                     party_keys=party_keys,
                     coverage_mode=coverage_mode,
                 )
+            source_factory = ManualWindowSource
+            if cloud is not None:
+                from skibo.cloud_game import CloudSource
+                from src.interaction.cloud import CloudInteraction
+
+                def source_factory():
+                    def allowed():
+                        return not self._manual.done.is_set() and self.runtime.cloud_game is cloud
+                    return CloudSource(cloud, CloudInteraction(cloud, allowed))
             with self._lock:
                 if generation != self._manual_preference_generation or key[-1] != str(self.map_revision):
                     return
                 self._manual_next_try = now + 3.
                 self._manual.set_auto_refresh(auto_refresh_on, interval_s=refresh_interval, party_keys=party_keys)
                 self._manual.set_coverage_mode(coverage_mode)
-                self._manual.start(mid, ManualWindowSource,
+                self._manual.start(mid, source_factory,
                     lambda checkpoint: production_observer(world, units, mask, assets, self.root, checkpoint, manual=True),
                     key=key, scanner_factory=_make_scanner, scan_enabled=scan_on)
         except (KeyError, ValueError, RuntimeError, OSError) as exc:
@@ -2404,6 +2414,42 @@ class Api:
 
     # ── 门控 ────────────────────────────────────────────────
 
+    def cloud_status(self):
+        cloud = getattr(self.runtime, 'cloud_game', None)
+        if cloud is None:
+            return dict(active=False, ready=False, state='windows', message='Windows 游戏窗口')
+        return cloud.status()
+
+    def cloud_command(self, body):
+        if self.readonly or self.desktop_chrome is None or getattr(self.runtime, 'simulate', True):
+            raise ValueError('请在 APAP 本机桌面模式中打开云游戏')
+        action = body.get('action')
+        if action in ('open', 'close'):
+            parent = self.desktop_chrome.hwnd
+            if not parent:
+                raise ValueError('桌面窗口尚未就绪')
+            with self._manual_reconcile_lock:
+                self.runtime.switch_cloud_game(parent if action == 'open' else None)
+                self._manual_next_try = 0.
+                self._manual.rearm()
+        elif action == 'layout':
+            rect = body.get('bounds')
+            if rect is not None and (
+                    not isinstance(rect, list) or len(rect) != 4
+                    or not all(type(v) in (int, float) and 0 <= v <= 1 for v in rect)
+                    or min(rect[2:]) < .05 or rect[0]+rect[2] > 1.001 or rect[1]+rect[3] > 1.001):
+                raise ValueError('云游戏显示区域无效')
+            radius = body.get('radius', 0)
+            if type(radius) not in (int, float) or not 0 <= radius <= .5:
+                raise ValueError('云游戏圆角半径无效')
+            cloud = getattr(self.runtime, 'cloud_game', None)
+            if cloud:
+                cloud.web.radius = radius
+                cloud.web.bounds = tuple(rect) if rect else None
+        else:
+            raise ValueError('未知云游戏操作')
+        return self.cloud_status()
+
     def gates(self) -> dict:
         if bool(getattr(self.runtime, 'simulate', False)):
             return {'ok': True, 'readonly': self.readonly, 'rows': [
@@ -2415,12 +2461,16 @@ class Api:
             rows.append({'name': '管理员权限', 'ok': admin, 'text': '已获得' if admin else '未获得'})
             task = getattr(self.runtime, 'task', None)
             # 只访问已存在的通道；尚未创建时由同一窗口选择器只读发现，不为GET创建Controller。
-            interaction = getattr(task, '_interaction', None)
-            hwnd = getattr(interaction, 'hwnd', None) if interaction is not None else None
-            res = g.game_gate(hwnd)
+            cloud = getattr(self.runtime, 'cloud_game', None)
+            if cloud:
+                res = cloud.gate()
+            else:
+                interaction = getattr(task, '_interaction', None)
+                hwnd = getattr(interaction, 'hwnd', None) if interaction is not None else None
+                res = g.game_gate(hwnd)
             connected = bool(res.get('connected'))
-            rows.append({'name': '游戏窗口已连接', 'ok': connected,
-                         'text': str(res.get('title') or '已检测') if connected else '未检测到目标游戏窗口'})
+            rows.append({'name': '云游戏串流' if cloud else '游戏窗口已连接', 'ok': connected,
+                         'text': str(res.get('title') or '已检测') if connected else (res['reason'] if cloud else '未检测到目标游戏窗口')})
             size = f"{res.get('width', 0)}×{res.get('height', 0)}"
             resolution = bool(res.get('resolution_ok'))
             current = res.get('current') or (size if connected else '未知')
@@ -2807,6 +2857,8 @@ class Api:
             return {'ok': False, 'error': str(exc)}
 
     def toggle_game_borderless(self):
+        if getattr(self.runtime, 'cloud_game', None):
+            return {'ok': False, 'error': '云游戏使用内嵌网页，无需调整 Windows 游戏窗口'}
         from skibo.gates import toggle_game_borderless_fullscreen
         try:
             return toggle_game_borderless_fullscreen()

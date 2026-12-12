@@ -42,11 +42,12 @@ def install_background(task):
     if type(requested) is not bool:
         raise NavigationError('后台运行开关必须是布尔值')
     task._background_requested = requested
-    if not requested:
+    cloud = getattr(task, '_cloud_game', None)
+    if not requested and cloud is None:
         return
     if getattr(task, 'metadata_only', False):
         raise NavigationError('离线元数据任务不能创建后台通道')
-    if task.config.get('巡航控制方式', '固定镜头 WASD') != '固定镜头 WASD':
+    if cloud is None and task.config.get('巡航控制方式', '固定镜头 WASD') != '固定镜头 WASD':
         raise NavigationError('后台运行首版仅支持固定镜头 WASD')
     previous_input = getattr(task, '_interaction', None)
     previous_capture = getattr(task, '_capture', None)
@@ -54,14 +55,26 @@ def install_background(task):
         raise NavigationError('原输入通道释放未确认，不能切换后台')
     if previous_capture is not None and previous_capture.close() is False:
         raise NavigationError('原截图通道关闭未确认，不能切换后台')
-    interaction = BackgroundInteraction(task.get_game_hwnd(), lambda: lifecycle_allowed(task))
+    if cloud is not None:
+        from src.interaction.cloud import CloudInteraction
+        from skibo.cloud_game import CloudSource
+        if not cloud.ready:
+            raise NavigationError(cloud.status()['message'])
+        def allowed():
+            return (lifecycle_allowed(task) and task._cloud_game is cloud
+                    and getattr(task, '_background_interaction', None) is interaction
+                    and task._interaction is interaction)
+
+        interaction = CloudInteraction(cloud, allowed)
+    else:
+        interaction = BackgroundInteraction(task.get_game_hwnd(), lambda: lifecycle_allowed(task))
     # 先登记待清理对象，两个资源都创建成功后才切换活动通道。半初始化时
     # _interaction 不指向后台对象，输入门控仍拒绝；失败残留可由 close 重试。
     task._background_previous = (previous_input, previous_capture)
     task._background_interaction = interaction
     task._background_capture = None
     try:
-        capture = BoundBackgroundCapture(interaction)
+        capture = CloudSource(cloud, interaction) if cloud else BoundBackgroundCapture(interaction)
     except Exception as exc:
         try:
             cleaned = close_background(task)
@@ -77,7 +90,7 @@ def install_background(task):
     report = getattr(task, '_first_report', None)
     if isinstance(report, dict):
         report['background_input'] = interaction.status()
-    task.info_set('输入通道', '后台窗口消息（实验，游戏接收待实测）')
+    task.info_set('输入通道', '云游戏 WebView2' if cloud else '后台窗口消息（实验，游戏接收待实测）')
 
 
 def close_background(task):

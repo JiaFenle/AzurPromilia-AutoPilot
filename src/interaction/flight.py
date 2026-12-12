@@ -47,6 +47,12 @@ def game_input_allowed(task, *, hwnd=None) -> bool:
             return False
         from src.interaction.background import BackgroundInteraction
         background = getattr(task, '_background_interaction', None)
+        from src.interaction.cloud import CloudInteraction
+        if isinstance(background, CloudInteraction):
+            return (getattr(task, '_cloud_game', None) is background.session
+                    and task._interaction is background and background.can_input())
+        if getattr(task, '_cloud_game', None) is not None:
+            return False
         if isinstance(background, BackgroundInteraction):
             return bool(getattr(task, '_interaction', None) is background and background.can_input())
         if getattr(task, 'config', {}).get('后台运行（实验）', False) is True:
@@ -1564,7 +1570,7 @@ class FlightController:
         restored=True
         try:
             tick=time.perf_counter()
-            saved=self._read_pointer_acceleration()
+            saved=[0, 0, 0] if getattr(self.task, '_cloud_game', None) else self._read_pointer_acceleration()
             info['pointer_read_seconds']=time.perf_counter()-tick
             if (not isinstance(saved,(list,tuple)) or len(saved)!=3
                     or any(type(v) is not int for v in saved)):

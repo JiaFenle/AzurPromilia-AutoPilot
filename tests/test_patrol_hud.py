@@ -189,6 +189,9 @@ class FakeWindow:
     def eligible(self, geometry):
         return self.allowed and geometry is not None
 
+    def hold_for_screenshot(self):
+        return False
+
     def show(self, geometry, state):
         self.observed.append(active_client_rect(geometry.hwnd))
         if self.fail_show:
@@ -250,15 +253,17 @@ class PatrolHudTests(unittest.TestCase):
         self.factory.assert_not_called()
         self.assertEqual(self.snapshot.call_count, 2)  # 生命周期先隐藏 idle，再查窗口几何。
 
-    def test_idle_explicitly_hides_before_window_lookup_and_manual_has_no_hit_action(self):
+    def test_idle_hides_before_window_lookup_and_manual_only_closes_hud(self):
         self.snapshot.return_value={'hud_visible':False}
         self.assertFalse(self.hud._refresh())
         self.geometry.assert_not_called();self.factory.assert_not_called()
         self.snapshot.return_value={'hud_visible':True,'manual_observation':{'status':'observing','stage':'按 M 打开地图','current':None}}
         self.assertTrue(self.hud._refresh())
         state=self.windows[-1].shows[-1][1]
-        self.assertEqual(state.action,'');self.assertTrue(state.coordinates_only)
-        self.windows[-1].on_action('')
+        self.assertTrue(state.coordinates_only)
+        self.assertEqual(state.action, 'close-hud')
+        self.windows[-1].on_action(state.action)
+        self.assertFalse(self.windows[-1].visible)
         self.start_callback.assert_not_called();self.stop_callback.assert_not_called()
 
     def test_show_publishes_exclusion_before_display_and_does_not_start(self):
@@ -290,6 +295,19 @@ class PatrolHudTests(unittest.TestCase):
         self.hud._refresh()
         self.assertEqual(self.windows[0].observed[-1], (12, 568, 280, 140))
         self.assertEqual(active_client_rect(GEOMETRY.hwnd), (12, 568, 280, 140))
+
+    def test_screenshot_keeps_the_last_frame_until_disabled(self):
+        self.assertTrue(self.hud._refresh())
+        window = self.windows[0]
+        window.hold_for_screenshot = lambda: True
+        self.geometry.return_value = None
+        self.assertTrue(self.hud._refresh())
+        self.assertTrue(window.visible)
+        self.assertEqual(len(window.shows), 1)
+        self.assertIsNotNone(active_client_rect(GEOMETRY.hwnd))
+        self.config.return_value = {CONFIG_KEY: False}
+        self.assertFalse(self.hud._refresh())
+        self.assertFalse(window.visible)
 
     def test_hide_on_disable_absence_or_foreground_loss_clears_region(self):
         self.hud._refresh()
@@ -635,6 +653,23 @@ class NativeWindowTests(unittest.TestCase):
         self.assertTrue(args[-1] & CON.SWP_NOACTIVATE)
         self.hidden.assert_called()
         self.assertFalse(self.window._shown)
+
+    def test_qq_screenshot_preserves_hud_without_allowing_actions(self):
+        self.window.show(GEOMETRY, project_snapshot(SNAPSHOT))
+        self.mouse(CON.WM_LBUTTONDOWN)
+        self.gui.GetForegroundWindow.return_value = 789
+        self.process.GetWindowThreadProcessId.side_effect = lambda hwnd: (1, 456 if hwnd == 123 else 777)
+        with patch.object(hud_module, 'is_qq_screenshot', return_value=True):
+            self.window.pump()
+            self.assertTrue(self.window._shown)
+            self.assertFalse(self.window.eligible(GEOMETRY))
+            self.assertIsNone(self.window._pressed_action)
+            self.mouse(CON.WM_LBUTTONDOWN)
+            self.mouse(CON.WM_LBUTTONUP)
+            self.action.assert_not_called()
+            self.gui.IsIconic.return_value = True
+            self.window.pump()
+            self.assertFalse(self.window._shown)
 
     def test_pump_hides_immediately_when_game_loses_foreground(self):
         self.window.show(GEOMETRY, project_snapshot(SNAPSHOT))

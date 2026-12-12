@@ -104,7 +104,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 const get = <T>(path: string) => request<T>(path)
 const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) })
 
+export interface CloudStatus {
+  active: boolean
+  ready: boolean
+  state: string
+  message: string
+  width?: number
+  height?: number
+}
+
 export const api = {
+  cloudStatus: () => get<CloudStatus>('/api/cloud-game'),
+  cloudCommand: (action: 'open' | 'close' | 'layout', bounds?: number[] | null, radius?: number) =>
+    post<CloudStatus>('/api/cloud-game', { action, bounds, radius }),
   childSessionStatus: () => get<ChildSessionStatus>('/api/child-session/status'),
   childSessionSetMode: (body: Pick<ChildSessionConfig, 'mode'>) => post<ChildSessionStatus>('/api/child-session/mode', body),
   childSessionSaveConfig: (body: Partial<ChildSessionConfig>) => post<ChildSessionStatus>('/api/child-session/config', body),

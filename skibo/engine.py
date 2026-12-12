@@ -115,6 +115,7 @@ class EngineRuntime:
         self.stateChanged = Signal('stateChanged')
         self.root = Path(root).resolve()
         self.task = None              # SpecialKiboScanTask instance
+        self.cloud_game = None
         self.runner = None            # TaskRunner instance
         self.simulate = False         # --simulate: 不加载引擎，UI 全部可看
         self._boot_thread: threading.Thread | None = None
@@ -206,8 +207,10 @@ class EngineRuntime:
 
         if self._boot_timed_out:
             raise TimeoutError('初始化超过预算，请保留日志后重启；不自动开始任务')
-        self.task = task
-        self.runner = TaskRunner(task)
+        with self._lock:
+            task._cloud_game = self.cloud_game
+            self.task = task
+            self.runner = TaskRunner(task)
         self._boot_stage = '就绪'
         try:
             self.apply_panic_hotkey(task.config.get('急停热键', ''))
@@ -307,8 +310,41 @@ class EngineRuntime:
             with self._lock:
                 self._observation_handoffs -= 1
 
+    def switch_cloud_game(self, parent):
+        """Switch only between runs, after draining any idle scanner."""
+        from skibo.cloud_game import CloudGame
+        with self._observation_handoff(), self._lock:
+            previous = self.cloud_game
+            if bool(parent) == bool(previous):
+                return
+            task, runner = self.task, self.runner
+            worker = getattr(runner, 'thread', None)
+            if (self._shutting_down or self._recording_lease or self._pending_starts or self._actions
+                    or self._action_thread or self._manual_lease or self._observation_handoffs != 1
+                    or (task and (task.enabled or task.paused or getattr(task, '_background_interaction', None)))
+                    or (runner and (runner.stopping or runner.cleanup_error))
+                    or (worker and worker.is_alive())):
+                raise RuntimeError('请先停止当前任务或录制，等待清理完成后再切换游戏')
+            self._start_generation += 1
+            current = CloudGame(parent, self._cloud_lost) if parent else None
+            if current:
+                current.start()
+            self.cloud_game = current
+            if task:
+                task._cloud_game = current
+        if previous:
+            previous.close()
+
+    def _cloud_lost(self, session):
+        with self._lock:
+            task = self.task
+            if session is self.cloud_game and task and task.enabled and not task.paused:
+                self.pause()
+
     def acquire_recording(self, cancel):
         with self._lock:
+            if self.cloud_game:
+                raise RuntimeError('手飞录制需要 Windows 游戏窗口')
             generation = self._start_generation
         with self._observation_handoff():
             with self._lock:
@@ -407,6 +443,8 @@ class EngineRuntime:
         with self._lock:
             if self._shutting_down:
                 raise RuntimeError('引擎已关闭，不能启动任务')
+            if self.cloud_game and (recorded_follow is not None or egg_thief is not None):
+                raise RuntimeError('录制跟飞和偷蛋需要 Windows 游戏窗口')
             if self._recording_lease is not None:
                 raise RuntimeError('手飞录制进行中，不能开始巡航')
             if self._manual_lease is not None:
@@ -570,6 +608,8 @@ class EngineRuntime:
             return
 
         def do_resume():
+            if self.cloud_game and not self.cloud_game.ready:
+                raise RuntimeError(self.cloud_game.status()['message'])
             if self.runner and self.task.paused and self.runner.resume():
                 self._running_since = time.monotonic()
         with self._lock:
@@ -732,6 +772,8 @@ class EngineRuntime:
             worker.join(timeout=2.0)
             if worker.is_alive():
                 logger.error('engine shutdown waiting for active command; task exit requested')
+        if self.cloud_game:
+            self.cloud_game.close()
         if completed and egg_run is not None:
             if getattr(task, '_egg_thief_once', None) is egg_run:
                 task._egg_thief_once = None

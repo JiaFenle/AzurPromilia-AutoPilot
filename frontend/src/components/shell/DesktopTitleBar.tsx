@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { Copy, Minus, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { api } from '@/lib/api'
+import { CloudGame } from './CloudGame'
 import { useHealth, useWindowCommand, useWindowState } from '@/lib/queries'
 
 /** 仅原生宿主显示；使用 Win32 原生 WM_NCLBUTTONDOWN 拖动，避免 pywebview JS 拖动状态久用后卡死。 */
@@ -71,6 +72,7 @@ export function DesktopTitleBar() {
         }}
         onDoubleClick={() => command.mutate('maximize')}
       />
+      {health.data?.cloud_game_available && <CloudGame />}
       <div className="flex h-full items-center">
         <Button
           variant="ghost"

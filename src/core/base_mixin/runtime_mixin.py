@@ -15,9 +15,12 @@ RESOURCE_CANDIDATES = {
 def _background_transport(task):
     """只识别明确安装的后台通道，不以动态属性推测输入能力。"""
     from src.interaction.background import BackgroundInteraction
+    from src.interaction.cloud import CloudInteraction
 
     transport = getattr(task, "_background_interaction", None)
-    return transport if isinstance(transport, BackgroundInteraction) else None
+    if getattr(task, '_cloud_game', None) is not None and not isinstance(transport, CloudInteraction):
+        raise RuntimeError('云游戏输入通道未绑定')
+    return transport if isinstance(transport, (BackgroundInteraction, CloudInteraction)) else None
 
 
 class RuntimeMixin:
@@ -145,6 +148,9 @@ class RuntimeMixin:
     def active_and_send_mouse_delta(self, dx=1, dy=1, activate=True, only_activate=False,
                                     delay=0.02, steps=3):
         """前台相对位移入口；后台连 only_activate 也明确拒绝。"""
-        if _background_transport(self) is not None:
+        transport = _background_transport(self)
+        if transport is not None:
+            if getattr(self, '_cloud_game', None):
+                return transport.can_input() if only_activate else transport.relative(dx, dy, steps, delay)
             return False
         return send_mouse_delta(self.get_game_hwnd(), dx, dy, activate, only_activate, delay, steps)

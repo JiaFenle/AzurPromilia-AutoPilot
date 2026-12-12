@@ -8,6 +8,8 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit
 
+from skibo.overlay_focus import is_qq_screenshot
+
 
 def hit_regions(values, width, height):
     """Convert normalized DOM shapes into physical client pixels."""
@@ -30,6 +32,22 @@ def hit_regions(values, width, height):
 def reset_region_for(previous, current):
     """Keep the last DOM region during projection-only updates."""
     return (previous and previous[:3]) != (current and current[:3])
+
+
+def promote_overlay(gui, con, hwnd, bounds=None):
+    """Raise only this overlay without activating it or moving its owner's Z order."""
+    flags = con.SWP_NOACTIVATE | con.SWP_NOOWNERZORDER
+    keep_bounds = flags | con.SWP_NOMOVE | con.SWP_NOSIZE
+    if bounds is None:
+        gui.SetWindowPos(hwnd, con.HWND_TOPMOST, 0, 0, 0, 0, keep_bounds)
+    else:
+        gui.SetWindowPos(hwnd, con.HWND_TOPMOST, *bounds, flags | con.SWP_SHOWWINDOW)
+    if gui.GetWindowLong(hwnd, con.GWL_EXSTYLE) & con.WS_EX_TOPMOST:
+        return True
+    # SetWindowPos can report success with WS_EX_TOPMOST still clear. Force a real transition.
+    gui.SetWindowPos(hwnd, con.HWND_NOTOPMOST, 0, 0, 0, 0, keep_bounds)
+    gui.SetWindowPos(hwnd, con.HWND_TOPMOST, 0, 0, 0, 0, keep_bounds)
+    return bool(gui.GetWindowLong(hwnd, con.GWL_EXSTYLE) & con.WS_EX_TOPMOST)
 
 
 def run_window(host):
@@ -65,12 +83,6 @@ def _run_forms(host):
 
     user = ctypes.windll.user32
     user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
-    user.SetWindowPos.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.c_uint,
-    ]
-    user.SetWindowPos.restype = ctypes.c_bool
     form = Form()
     form.Text = 'APAP · 游戏地图发现'
     form.FormBorderStyle = getattr(FormBorderStyle, 'None')
@@ -96,7 +108,7 @@ def _run_forms(host):
     # Detach WinForms' hidden non-topmost ParkingWindow owner (created by ShowInTaskbar=False),
     # otherwise Windows silently refuses WS_EX_TOPMOST on SetWindowPos(-1).
     win32gui.SetWindowLong(hwnd, win32con.GWL_HWNDPARENT, 0)
-    user.SetWindowDisplayAffinity(ctypes.c_void_p(hwnd), 0x11)
+    # Leave desktop screenshots enabled. WGC registration targets only the game HWND.
     region = Region()
     region.MakeEmpty()
     form.Region = region
@@ -105,8 +117,9 @@ def _run_forms(host):
     last = None
     generation = 0
     ready = False
-    topmost_tick = 0
-    _HWND_TOPMOST = ctypes.c_void_p(-1)
+    last_promotion = 0.
+    first_generation = 0
+    promotion_failed = False
     origin = urlsplit(host.url)
 
     def local(uri):
@@ -155,7 +168,7 @@ def _run_forms(host):
             ready = True
         elif isinstance(data, dict) and last and bounds:
             msg_gen = data.get('generation')
-            if isinstance(msg_gen, int) and msg_gen >= generation - 2:
+            if type(msg_gen) is int and max(first_generation, generation - 2) <= msg_gen <= generation:
                 values = data.get('regions')
                 if isinstance(values, list):
                     rects = list(hit_regions(values, bounds[2], bounds[3]))
@@ -188,44 +201,49 @@ def _run_forms(host):
         core.NewWindowRequested += new_window
         core.WebMessageReceived += message
 
-    def _promote_topmost(rect_bounds=None, *, show=False):
-        flags = win32con.SWP_NOACTIVATE
-        if show:
-            flags |= win32con.SWP_SHOWWINDOW
-        if rect_bounds is not None:
-            user.SetWindowPos(
-                ctypes.c_void_p(hwnd), _HWND_TOPMOST,
-                int(rect_bounds[0]), int(rect_bounds[1]), int(rect_bounds[2]), int(rect_bounds[3]),
-                flags,
-            )
-        else:
-            user.SetWindowPos(
-                ctypes.c_void_p(hwnd), _HWND_TOPMOST,
-                0, 0, 0, 0,
-                flags | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE,
-            )
+    def _promote_topmost(rect_bounds=None):
+        nonlocal promotion_failed
+        try:
+            raised = promote_overlay(win32gui, win32con, hwnd, rect_bounds)
+        except win32gui.error:
+            raised = False
+            if not promotion_failed:
+                logging.getLogger(__name__).warning('Game map overlay SetWindowPos failed', exc_info=True)
+        if not raised and not promotion_failed:
+            logging.getLogger(__name__).warning('Game map overlay could not stay topmost, retrying')
+        elif raised and promotion_failed:
+            logging.getLogger(__name__).info('Game map overlay topmost restored')
+        promotion_failed = not raised
 
     def tick(_, __):
-        nonlocal last, generation, bounds, topmost_tick
+        nonlocal last, generation, bounds, last_promotion, first_generation
         if host.stopped.is_set():
             Application.ExitThread()
             return
         if not ready:
             return
         state = host.current
-        if state and (time.perf_counter()-state.captured > 1.5
-                      or win32gui.GetForegroundWindow() not in (state.hwnd, hwnd)):
-            state = None
+        now = time.perf_counter()
+        if state:
+            foreground = win32gui.GetForegroundWindow()
+            if foreground not in (state.hwnd, hwnd):
+                # Hold the visible frame past its normal timeout, below QQ's selection UI.
+                if (last and last[1:3] == (state.hwnd, state.bounds)
+                        and is_qq_screenshot(foreground)):
+                    return
+                state = None
+            elif now - state.captured > 1.5:
+                state = None
         signature = (state.map_id, state.hwnd, state.bounds, state.projection) if state else None
+        # Fullscreen games can move above the overlay even while the map is panning.
+        if state and last and state.bounds == bounds and now - last_promotion >= .5:
+            _promote_topmost()
+            last_promotion = now
         if signature == last:
-            if state is not None:
-                topmost_tick += 1
-                if topmost_tick >= 8:
-                    topmost_tick = 0
-                    _promote_topmost(None, show=False)
             return
         opening = last is None
         if reset_region_for(last, signature):
+            first_generation = generation + 1
             set_region(())
         last = signature
         generation += 1
@@ -237,8 +255,8 @@ def _run_forms(host):
                 form.SetBounds(bounds[0], bounds[1], bounds[2], bounds[3])
             if opening or bounds_changed:
                 win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-                _promote_topmost(bounds, show=True)
-                topmost_tick = 0
+                _promote_topmost(bounds)
+                last_promotion = now
             if opening:
                 ex_now = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
                 logging.getLogger(__name__).info(
@@ -247,7 +265,6 @@ def _run_forms(host):
                 )
             payload.update(mapId=state.map_id, projection=state.projection, roundedRegions=True)
         else:
-            topmost_tick = 0
             win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
         view.CoreWebView2.PostWebMessageAsJson(json.dumps(payload))
 

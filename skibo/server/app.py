@@ -364,7 +364,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         protected_read = (egg_path or read_path.startswith('/api/map-icons/')
                           or read_path.startswith('/api/runs/export/')
                           or read_path.startswith('/api/ai/')
-                          or read_path in ('/api/schedules', '/api/settings/all', '/api/daily-summary')
+                          or read_path in ('/api/cloud-game', '/api/schedules', '/api/settings/all', '/api/daily-summary')
                           or read_path in ('/api/environment', '/api/perception/models', '/api/setup/resources',
                                            '/api/recording', '/api/manual-observation', '/api/special-kibo-alarm',
                                            '/api/updates/check', '/api/updates/download/status')
@@ -390,7 +390,9 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         native_window = (api.desktop_chrome is not None or
                          (child_worker_stop is not None and request.headers.get('x-apap-native-window') == 'true'))
         return {'ok': True, 'readonly': api.readonly, 'simulate': simulated, 'clients': hub.clients,
-                'native_window': native_window, 'build': api.identity.summary(), **child_info,
+                'native_window': native_window,
+                'cloud_game_available': native_window and child_worker_stop is None and not api.readonly and not simulated,
+                'build': api.identity.summary(), **child_info,
                 **({} if simulated else {'recorded_follow_focus_wait_s': FOCUS_WAIT_SECONDS,
                                          'recorded_follow_auto_focus': True})}
 
@@ -531,6 +533,17 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         res = api.command(action, **(body.model_dump(exclude_none=True) if body else {}))
         res['snapshot'] = runtime.snapshot()
         return JSONResponse(jsonable(res), 200 if res.get('ok') else 400)
+
+    @app.get('/api/cloud-game')
+    def cloud_status():
+        return _ok(api.cloud_status())
+
+    @app.post('/api/cloud-game')
+    def cloud_command(body: dict[str, Any]):
+        try:
+            return _ok(api.cloud_command(body))
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.get('/api/gates')
     def gates():

@@ -95,6 +95,10 @@ class DesktopChrome:
         window.events.maximized += self._maximized
         window.events.restored += self._restored
 
+    @property
+    def hwnd(self):
+        return int(self.window.native.Handle.ToInt64())
+
     def _maximized(self, *_args):
         self.maximized = True
 
@@ -173,6 +177,10 @@ class NativeDesktopChrome:
         self._proc = proc
         self._hwnd = int(hwnd or 0)
         self.maximized = False
+
+    @property
+    def hwnd(self):
+        return self._hwnd
 
     def _is_zoomed(self) -> bool:
         if sys.platform == 'win32' and self._hwnd:

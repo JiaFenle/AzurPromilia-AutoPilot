@@ -1,5 +1,6 @@
 """Offline map-overlay checks. Images, reviews and files are synthetic."""
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -16,6 +17,119 @@ from skibo.server.mock_runtime import MockRuntime
 
 
 class OverlayTests(unittest.TestCase):
+    def test_qq_capture_keeps_only_the_bound_map_without_reading_frames(self):
+        from skibo.game_map_overlay import GameMapOverlay, MapView
+
+        overlay = GameMapOverlay(Path('.'), 'http://localhost/')
+        view = MapView(123, (0, 0, 2560, 1440), 'island', (), 1.)
+        gui = Mock()
+        gui.GetForegroundWindow.return_value = 456
+        source = Mock()
+        source.invalid = False
+        with patch.dict(sys.modules, {'win32gui': gui}), \
+                patch('skibo.recording_observer.ManualWindowSource', return_value=source), \
+                patch('skibo.game_map_overlay.is_qq_screenshot') as screenshot:
+            for target, capture, keep in [((123, 1), True, True), ((123, 1), False, False),
+                                          (None, True, False), ((789, 1), True, False)]:
+                overlay.current = view
+                source.foreground.return_value = target
+                screenshot.return_value = capture
+                observed = []
+                def wait(_):
+                    observed.append(overlay.current)
+                    return len(observed) == 2
+                with patch.object(overlay.stopped, 'wait', side_effect=wait):
+                    overlay._observe()
+                self.assertIs(observed[-1], view if keep else None)
+        source.frame.assert_not_called()
+
+    def test_only_qq_screenshot_process_holds_the_overlay(self):
+        from skibo.overlay_focus import is_qq_screenshot
+
+        process = Mock()
+        process.GetWindowThreadProcessId.return_value = (7, 345)
+        modules = {'win32process': process, 'pywintypes': Mock(error=RuntimeError)}
+        with patch.dict(sys.modules, modules), patch('psutil.Process') as proc:
+            proc.return_value.name.return_value = 'QQScreenShot.EXE'
+            self.assertFalse(is_qq_screenshot(0))
+            self.assertTrue(is_qq_screenshot(99))
+            proc.assert_called_once_with(345)
+            proc.return_value.name.return_value = 'QQ.exe'
+            self.assertFalse(is_qq_screenshot(99))
+            proc.side_effect = OSError()
+            self.assertFalse(is_qq_screenshot(99))
+
+    def test_topmost_is_verified_even_if_windows_reports_success(self):
+        from skibo.game_map_window import promote_overlay
+
+        flags = Mock(SWP_NOACTIVATE=16, SWP_NOOWNERZORDER=512, SWP_SHOWWINDOW=64,
+                     SWP_NOSIZE=1, SWP_NOMOVE=2, HWND_TOPMOST=-1, HWND_NOTOPMOST=-2,
+                     GWL_EXSTYLE=-20, WS_EX_TOPMOST=8)
+        gui = Mock()
+        gui.GetWindowLong.side_effect = [0, 8, 8]
+        self.assertTrue(promote_overlay(gui, flags, 99, (640, 377, 2560, 1440)))
+        calls = [call.args for call in gui.SetWindowPos.call_args_list]
+        self.assertEqual(calls[0], (99, -1, 640, 377, 2560, 1440, 16 | 512 | 64))
+        self.assertEqual([call[1] for call in calls], [-1, -2, -1])
+        self.assertTrue(all(call[-1] == (16 | 512 | 1 | 2) for call in calls[1:]))
+        gui.SetWindowPos.reset_mock()
+        self.assertTrue(promote_overlay(gui, flags, 99))
+        gui.SetWindowPos.assert_called_once_with(99, -1, 0, 0, 0, 0, 16 | 512 | 1 | 2)
+
+    def test_fullscreen_capture_reopens_after_stall_and_resets_on_recovery(self):
+        from skibo.game_map_overlay import GameMapOverlay
+
+        overlay = GameMapOverlay(Path('.'), 'http://localhost/')
+        source = Mock()
+        good = np.full((1080, 1920, 3), 100, dtype=np.uint8)
+        black = np.zeros_like(good)
+        source.frame.side_effect = [(None, None), (good, 1.8), (black, 2.1), (None, None),
+                                    (None, None), (good, 5.2)]
+        with patch('skibo.game_map_overlay.time.perf_counter', side_effect=[1., 2.1, 3.3, 4.2]):
+            self.assertIsNone(overlay._read_frame(source, (1, 2))[0])
+            self.assertIs(overlay._read_frame(source, (1, 2))[0], good)
+            self.assertIsNone(overlay._read_frame(source, (1, 2))[0])
+            self.assertIsNone(overlay._read_frame(source, (1, 2))[0])
+            source.close.assert_not_called()
+            self.assertIsNone(overlay._read_frame(source, (1, 2))[0])
+            source.close.assert_called_once()
+            self.assertIs(overlay._read_frame(source, (1, 2))[0], good)
+
+    def test_zoomed_adventure_map_retries_with_wider_viewport(self):
+        from src.tasks.screen_state import ADVENTURE_MAP
+
+        reg = MapRegistration.__new__(MapRegistration)
+        reg.cv = cv2
+        reg.previous_map = reg.thumbnail = reg.match = None
+        reg.maps = Mock()
+        reg.maps.names.return_value = ['island']
+        reg.maps.get.return_value = Mock(world_size=(8192, 8192), base_image_path='base.png',
+                                         source_path=Path('island.json'))
+        reg.classifier = Mock()
+        state = reg.classifier.classify.return_value
+        state.is_bigmap, state.title_conflict = True, False
+        state.map_level, state.map_name = ADVENTURE_MAP, 'island'
+        registrar = Mock()
+        registrar.last_inlier_span = (570, 340)
+        registrar.solve_affine.side_effect = [None, np.eye(2, 3)]
+        registrar.world_to_px.side_effect = lambda x, y, m: (480 + x, 270 - y)
+        reg._registrar = Mock(return_value=registrar)
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        match = reg.locate(frame)
+        self.assertIsNotNone(match)
+        self.assertEqual(registrar.solve_affine.call_args.args[0].shape, (540, 960, 3))
+        self.assertAlmostEqual(match[1][2], .5)
+        self.assertAlmostEqual(match[1][5], .5)
+        self.assertEqual(reg.locate(frame), match)
+        self.assertEqual(registrar.solve_affine.call_count, 2)
+        state.is_bigmap = False
+        state.map_level = None
+        state.map_name = ''
+        reg.classifier.classify.side_effect = lambda frame, read, force: (read(frame), state)[1]
+        reg.ocr = Mock()
+        reg.ocr.try_ocr_with_status.return_value = ([], 'ok')
+        self.assertIsNone(reg.locate(frame))
+
     def test_window_clips_to_interactive_pixels_at_display_scale(self):
         regions = list(hit_regions([[-.1, .1, .25, .5, .005], [.9, .2, 1.2, .4, 'diamond'],
                                     [0, 0, .25, .5], [0, 0, float('nan'), 1], [1, 0, 0, 1]], 1920, 1080))

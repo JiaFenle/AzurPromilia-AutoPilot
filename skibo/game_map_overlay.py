@@ -8,6 +8,8 @@ from pathlib import Path
 import threading
 import time
 
+from skibo.overlay_focus import is_qq_screenshot
+
 log = logging.getLogger(__name__)
 
 
@@ -59,7 +61,7 @@ class MapRegistration:
             with Image.open(world.base_image_path) as image:
                 image.thumbnail((1920, 1920), Image.Resampling.BOX)
                 base = self.cv.cvtColor(np.asarray(image.convert('RGB')), self.cv.COLOR_RGB2BGR)
-            self.registrars[mid] = BigMapRegistrar(base)
+            self.registrars[mid] = BigMapRegistrar(base, max_features=15000)
         return self.registrars[mid]
 
     def locate(self, frame):
@@ -70,8 +72,9 @@ class MapRegistration:
         # Use the existing OCR model only if it is already warm. Never wait for
         # the controller's inference lock or initialize a second model.
         name_hint = None
-        self.map_visible = fast_bigmap(frame)
-        if not self.map_visible:
+        adventure_visible = fast_bigmap(frame)
+        self.map_visible = adventure_visible
+        if not adventure_visible:
             statuses = set()
             def read(crop):
                 boxes, status = self.ocr.try_ocr_with_status(crop)
@@ -83,14 +86,16 @@ class MapRegistration:
             if not state.is_bigmap and statuses == {'ok'}:
                 return None
             name_hint = state.map_name if state.is_bigmap else None
-            self.map_visible = state.is_bigmap and (not name_hint or name_hint == self.previous_map)
+            adventure_visible = state.is_bigmap
+            # Only hold the old projection if OCR has not identified a different map.
+            self.map_visible = adventure_visible and (not name_hint or name_hint == self.previous_map)
         height, width = frame.shape[:2]
         # Exclude the HUD/minimap and side panels. Matches must span the map canvas.
         x, y = width // 7, height // 6
         roi = frame[y:height-y, x:width-x]
         probe = cv.resize(roi, (max(1, roi.shape[1]//2), max(1, roi.shape[0]//2)), interpolation=cv.INTER_AREA)
         thumb = cv.resize(probe, (96, 54), interpolation=cv.INTER_AREA)
-        if (self.thumbnail is not None and np.array_equal(self.thumbnail, thumb)
+        if (self.match is not None and np.array_equal(self.thumbnail, thumb)
                 and (not name_hint or self.previous_map == name_hint)):
             return self.match
         self.thumbnail, self.match = thumb, None
@@ -100,6 +105,16 @@ class MapRegistration:
         if self.previous_map in names:
             names.remove(self.previous_map)
             names.insert(0, self.previous_map)
+        self.match = self._match_probe(names, probe, (x, y, roi.shape[1], roi.shape[0]), width, height)
+        if self.match is None and adventure_visible:
+            # At high zoom, the centre crop can contain too few landmarks.
+            wide = cv.resize(frame, (width // 2, height // 2), interpolation=cv.INTER_AREA)
+            self.match = self._match_probe(names, wide, (0, 0, width, height), width, height)
+        return self.match
+
+    def _match_probe(self, names, probe, viewport, width, height):
+        import numpy as np
+        x, y, roi_width, roi_height = viewport
         for name in names:
             world = self.maps.get(name)
             if world.world_size != (8192, 8192) or not world.base_image_path:
@@ -114,13 +129,12 @@ class MapRegistration:
                 continue
             def convert(wx, wy):
                 px, py = registrar.world_to_px(wx, wy, matrix)
-                return np.array(((px * roi.shape[1] / probe.shape[1] + x) / width,
-                                 (py * roi.shape[0] / probe.shape[0] + y) / height))
+                return np.array(((px * roi_width / probe.shape[1] + x) / width,
+                                 (py * roi_height / probe.shape[0] + y) / height))
             origin = convert(0, 0)
             dx, dy = convert(1, 0) - origin, convert(0, 1) - origin
-            self.match = world.source_path.stem, (dx[0], dy[0], origin[0], dx[1], dy[1], origin[1])
             self.previous_map = name
-            return self.match
+            return world.source_path.stem, (dx[0], dy[0], origin[0], dx[1], dy[1], origin[1])
         return None
 
 
@@ -130,6 +144,7 @@ class GameMapOverlay:
         self._enabled = bool(enabled)
         self.stopped = threading.Event()
         self.current: MapView | None = None
+        self._missing_since = None
         self.overlay_hwnd = 0
         self.worker = threading.Thread(target=self._observe, name='game-map-observer', daemon=True)
         self.window = None
@@ -153,6 +168,21 @@ class GameMapOverlay:
         if self.window:
             self.window.join(2)
 
+    def _read_frame(self, source, target):
+        frame, stamp = source.frame(target)
+        # A fullscreen transition may leave WGC open with no frames or a black surface.
+        if frame is not None and stamp is not None and frame[::32, ::32].max() > 3:
+            self._missing_since = None
+            return frame, stamp
+        now = time.perf_counter()
+        if self._missing_since is None:
+            self._missing_since = now
+        elif now - self._missing_since >= 2.0:
+            log.info('Game map capture stalled, reopening the game window capture')
+            self._missing_since = None
+            source.close()
+        return None, None
+
     def _observe(self):
         from functools import partial
         import win32gui
@@ -167,23 +197,34 @@ class GameMapOverlay:
         registration = None
         last_window_start = -math.inf
         try:
-            while not self.stopped.wait(.24 if self.current else 1.0):
+            while not self.stopped.is_set():
+                interval = .5 if source.capture else 1.0
+                if self.stopped.wait(.24 if self.current else interval):
+                    break
                 try:
                     if not self._enabled:
+                        self._missing_since = None
                         if self.current is not None:
                             self.current = None
                         source.close()
                         continue
                     target = source.foreground()
-                    if not target or win32gui.GetForegroundWindow() not in (target[0], self.overlay_hwnd):
+                    foreground = win32gui.GetForegroundWindow()
+                    if not target or foreground not in (target[0], self.overlay_hwnd):
+                        self._missing_since = None
+                        current = self.current
+                        if target and current and current.hwnd == target[0] and is_qq_screenshot(foreground):
+                            # Keep the last registration; never sample the screenshot tool.
+                            continue
                         self.current = None
                         source.close()
                         if source.invalid:
                             source = ManualWindowSource(capture_factory=capture_factory)
                         continue
-                    frame, stamp = source.frame(target)
+                    frame, stamp = self._read_frame(source, target)
                     if frame is None or stamp is None:
-                        if self.current and time.perf_counter() - self.current.captured > 1.5:
+                        now = time.perf_counter()
+                        if self.current and now - self.current.captured > 1.5:
                             self.current = None
                         continue
                     if registration is None:
@@ -205,6 +246,7 @@ class GameMapOverlay:
                         self.window = threading.Thread(target=run_window, args=(self,), name='game-map-window', daemon=True)
                         self.window.start()
                 except Exception:
+                    self._missing_since = None
                     self.current = None
                     log.warning('Game map observation failed', exc_info=True)
                     source.close()

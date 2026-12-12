@@ -1426,6 +1426,7 @@ export interface HealthStatus {
   simulate: boolean
   clients: number
   native_window?: boolean
+  cloud_game_available?: boolean
   recorded_follow_focus_wait_s?: number
   recorded_follow_auto_focus?: boolean
 }

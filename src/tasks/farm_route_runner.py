@@ -29,6 +29,8 @@ def _dispatch_lmb_hold(task, hold_s: float = 0.65, *, screen_guard=None) -> bool
     """重击：长按鼠标左键（默认 0.65s）。"""
     if callable(screen_guard) and screen_guard() is False:
         return False
+    if getattr(task, '_cloud_game', None):
+        return task.interaction.click(960, 540, delay=max(.25, min(2., float(hold_s))))
     try:
         import ctypes
         u32 = ctypes.windll.user32
@@ -472,6 +474,8 @@ def _dispatch_mmb(task, *, screen_guard=None) -> bool:
     """将光标落入游戏窗口中心后发送原生鼠标中键点击，触发游戏自带自动索敌（米字星锁定）。"""
     if callable(screen_guard) and screen_guard() is False:
         return False
+    if getattr(task, '_cloud_game', None):
+        return task.interaction.click(960, 540, button='middle')
     try:
         import ctypes
         import win32gui

@@ -7,9 +7,8 @@ export const layerNames = { special: '特殊奇波', egg: '奇波蛋', suspected
 export type GameMapLayer = keyof typeof layerNames
 export type Projection = [number, number, number, number, number, number]
 
-export function gameMapMarkers(entries: EvidenceTarget[], mapId: string, projection: Projection,
+export function gameMapPoints(entries: EvidenceTarget[], mapId: string,
   reviews: Record<string, { status: string }>, cycle: number) {
-  const [a, b, c, d, e, f] = projection
   return entries.flatMap(({ item, kind, excluded }) => {
     const key = discoveryKey(kind, item)
     if (excluded || item.map_id !== mapId || item.dismissed || item.vanished || !isFresh(item, cycle)
@@ -23,12 +22,20 @@ export function gameMapMarkers(entries: EvidenceTarget[], mapId: string, project
     const directionOnly = !target && layer === 'suspected' && typeof bearing === 'number' && Number.isFinite(bearing)
     const pos = target ?? (directionOnly ? origin : null)
     if (!pos) return []
-    const x = a * pos[0] + b * pos[1] + c
-    const y = d * pos[0] + e * pos[1] + f
-    if (!Number.isFinite(x) || !Number.isFinite(y) || x <= 0 || y <= 0 || x >= 1 || y >= 1) return []
-    return [{ key, x, y, layer, item, kind, position: target,
+    return [{ key, pos, layer, item, kind, position: target,
       label: layerNames[layer] + (directionOnly ? ' · 观测点，方向 ' + Math.round(bearing!) + '°' : '')
       + ' · ' + (item.id ?? item.ref), bearing: directionOnly ? bearing : null }]
+  })
+}
+
+export function gameMapMarkers(points: ReturnType<typeof gameMapPoints>, projection: Projection) {
+  const [a, b, c, d, e, f] = projection
+  return points.flatMap(point => {
+    const [wx, wy] = point.pos
+    const x = a * wx + b * wy + c
+    const y = d * wx + e * wy + f
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x <= 0 || y <= 0 || x >= 1 || y >= 1) return []
+    return [{ ...point, x, y }]
   })
 }
 

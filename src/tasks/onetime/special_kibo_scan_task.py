@@ -781,6 +781,12 @@ class SpecialKiboScanTask(BaseGameTask):
 
     def validate_patrol_resolution(self):
         """只读检查目标客户区；不创建输入通道、不聚焦或缩放窗口。"""
+        cloud = getattr(self, '_cloud_game', None)
+        if cloud is not None:
+            result = cloud.gate()
+            if not result['resolution_ok']:
+                raise NavigationError(result['reason'])
+            return result
         from skibo.gates import game_gate
         interaction = getattr(self, '_interaction', None)
         hwnd = getattr(interaction, 'hwnd', None) if interaction is not None else None
@@ -1492,6 +1498,9 @@ class SpecialKiboScanTask(BaseGameTask):
         self.log_info(f"WASD first-test stage: {stage}")
 
     def get_game_hwnd(self):
+        cloud = getattr(self, '_cloud_game', None)
+        if cloud is not None:
+            return cloud.web.hwnd
         pinned = getattr(self, '_recorded_follow_window', None)
         if pinned is not None:
             from src.tasks.recorded_follow import identify_game_window
@@ -1533,6 +1542,8 @@ class SpecialKiboScanTask(BaseGameTask):
         if allowed:
             self._patrol_game_focused_once = True
             return
+        if getattr(self, '_cloud_game', None) is not None:
+            raise NavigationError(f"{stage} 云游戏输入暂停：{self._cloud_game.status()['message']}")
         if getattr(self, '_patrol_no_refocus', False):
             raise NavigationError(f'{stage} 期间输入门控拒绝：恢复流程不会抢回游戏焦点')
         if getattr(self, 'config', {}).get(BACKGROUND_CONFIG_KEY, False) is True:
@@ -8764,6 +8775,8 @@ class SpecialKiboScanTask(BaseGameTask):
                         from src.tasks.farm_route_runner import run_farm_route
                         result = run_farm_route(self, planned, route, report)
                     elif macro_track is not None:
+                        if getattr(self, '_cloud_game', None):
+                            raise NavigationError('原生按键宏需要 Windows 游戏窗口')
                         from src.autopilot.macro_runner import run_macro_route
                         self._patrol_gather_done = set()
                         self._patrol_farm_done = set()

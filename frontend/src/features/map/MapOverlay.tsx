@@ -196,7 +196,7 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
       </div>
       <div className="flex items-center justify-between gap-3">
         <Tip
-          content={`开启后将在游戏前台每 ${refreshInterval} 秒自动切换一次角色以刷新扫描（默认 4.5 秒）。可在设置页中修改该数值，但不建议修改；此数值与执行飞行巡航任务时的 1/2/3 切人刷新间隔通用。开启巡航时会自动关闭。`}
+          content={`开启后将每 ${refreshInterval} 秒自动切换一次角色以刷新扫描（默认 4.5 秒）。可在设置页中修改该数值，但不建议修改；此数值与执行飞行巡航任务时的 1/2/3 切人刷新间隔通用。开启巡航时会自动关闭。`}
           side="top"
         >
           <span className="cursor-default">自动刷新</span>
@@ -301,7 +301,7 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
     </div>
     <span className="h-3 w-px shrink-0 bg-border" aria-hidden />
     <Tip
-      content={`开启后将在游戏前台每 ${refreshInterval} 秒自动切换一次角色以刷新扫描（默认 4.5 秒）。可在设置页中修改该数值，但不建议修改；此数值与执行飞行巡航任务时的 1/2/3 切人刷新间隔通用。开启巡航时会自动关闭。`}
+      content={`开启后将每 ${refreshInterval} 秒自动切换一次角色以刷新扫描（默认 4.5 秒）。可在设置页中修改该数值，但不建议修改；此数值与执行飞行巡航任务时的 1/2/3 切人刷新间隔通用。开启巡航时会自动关闭。`}
       side="top"
     >
       <button

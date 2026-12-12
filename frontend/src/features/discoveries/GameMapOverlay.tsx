@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Egg, HelpCircle, Sparkles, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { useDiscoveryReviews, useEggs, useSetDiscoveryReview, useSightings } from '@/lib/queries'
+import { useDiscoveryReviews, useEggs, useMapReadiness, useSetDiscoveryReview, useSightings } from '@/lib/queries'
 import { useRefreshCycle } from '@/lib/useRefreshCycle'
 import { useEngineStream } from '@/lib/useEngineStream'
 import { useAppearanceSync } from '@/lib/useAppearance'
@@ -9,7 +9,7 @@ import { useUi } from '@/stores/ui'
 import { EvidenceImage } from './EvidenceImage'
 import { discoveryEntries } from './discovery-entries'
 import { evidenceStamp, positionText } from './evidence'
-import { gameMapMarkers, layerNames, placeGameMapCard, type GameMapLayer, type GameMapMarker, type Projection } from './game-map-markers'
+import { gameMapMarkers, gameMapPoints, layerNames, placeGameMapCard, type GameMapLayer, type GameMapMarker, type Projection } from './game-map-markers'
 
 type View = { generation: number; mapId?: string; projection?: Projection; roundedRegions?: boolean }
 type Bridge = {
@@ -118,6 +118,7 @@ function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, e
 }
 
 function MapContents({ mid, projection }: { mid: string; projection: Projection }) {
+  const context = useMapReadiness(mid)
   const sightings = useSightings(mid)
   const eggs = useEggs(mid)
   const reviews = useDiscoveryReviews(mid)
@@ -128,10 +129,13 @@ function MapContents({ mid, projection }: { mid: string; projection: Projection 
   useEffect(() => {
     useUi.getState().syncPatrolMapId(mid)
   }, [mid])
-  const marks = reviews.data?.map_id === mid
-    ? gameMapMarkers(discoveryEntries(mid, sightings.data, eggs.data), mid, projection,
+  const points = useMemo(() => reviews.data?.map_id === mid
+    ? gameMapPoints(discoveryEntries(mid, sightings.data, eggs.data), mid,
       reviews.data.reviews, cycle).filter(marker => filters[marker.layer])
-    : []
+    : [], [mid, sightings.data, eggs.data, reviews.data, cycle, filters])
+  const marks = gameMapMarkers(points, projection)
+  const failed = context.error || sightings.error || eggs.error || reviews.error
+  const loading = !sightings.data || !eggs.data || !reviews.data
   const active = marks.find(marker => marker.key === selected)
   const neighbors = active ? marks.filter(marker => Math.hypot((marker.x - active.x) * innerWidth,
     (marker.y - active.y) * innerHeight) <= 32) : []
@@ -158,6 +162,9 @@ function MapContents({ mid, projection }: { mid: string; projection: Projection 
         : marker.layer === 'egg' ? <Egg size={20} /> : marker.layer === 'special' ? <Sparkles size={20} /> : <HelpCircle size={20} />}
     </button>)}
     <fieldset aria-label="游戏地图发现图层" className="game-map-filters">
+      <span data-game-hit className="game-map-count">
+        {context.map?.name ?? mid} · {failed ? '读取失败' : loading ? '读取中' : `视野内 ${marks.length}/${points.length}`}
+      </span>
       {categories.map(key => <label key={key} data-game-hit><input type="checkbox" checked={filters[key]}
         onChange={() => toggle(key)} />{layerNames[key]}</label>)}
     </fieldset>
