@@ -120,12 +120,16 @@ interface UiState {
   setLayer: (key: string, on: boolean) => void
   initLayers: (defaults: Record<string, boolean>) => void
   setHoverRoute: (id: string | null) => void
+  cloudExpanded: boolean
+  setCloudExpanded: (open: boolean) => void
 }
 
 export const useUi = create<UiState>()(
   persist(
     (set, get) => ({
       page: 'patrol',
+      cloudExpanded: false,
+      setCloudExpanded: (cloudExpanded) => set({ cloudExpanded }),
       routeMode: 'edit',
       routeModeTouched: false,
       mapTouched: false,

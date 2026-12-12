@@ -1,5 +1,5 @@
-import { ChevronDown, LoaderCircle, Maximize2 } from 'lucide-react'
-import { useQueryClient } from '@tanstack/react-query'
+import { ChevronDown, Cloud, LoaderCircle, Maximize2, Monitor } from 'lucide-react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -92,6 +92,47 @@ export function RuntimeEnvControls() {
   const locked = active || followPending
   const showGates = !active
   const demo = health.data?.simulate === true
+  const cloudAvailable = health.data?.cloud_game_available === true
+  const setCloudExpanded = useUi((s) => s.setCloudExpanded)
+  const cloudStatus = useQuery({
+    queryKey: ['cloud-game'],
+    queryFn: api.cloudStatus,
+    enabled: cloudAvailable,
+    refetchInterval: (q) => (q.state.data?.active ? 1000 : false),
+    refetchIntervalInBackground: true,
+    retry: false,
+  })
+  const cloudCommand = useMutation({
+    mutationFn: (action: 'open' | 'close') => api.cloudCommand(action),
+    async onSuccess(data) {
+      await queryClient.cancelQueries({ queryKey: ['cloud-game'] })
+      queryClient.setQueryData(['cloud-game'], data)
+      setCloudExpanded(data.active)
+      void queryClient.invalidateQueries({ queryKey: ['gates'] })
+    },
+  })
+  const cloudActive = cloudAvailable && cloudStatus.data?.active === true
+  const envBusy = busy || cloudCommand.isPending
+  const currentEnv = cloudActive ? 'cloud' : (status?.mode === 'child' ? 'child' : 'local')
+
+  const handleEnvChange = async (value: string) => {
+    if (value === currentEnv || locked || envBusy) return
+    if (value === 'cloud') {
+      if (status?.mode === 'child') {
+        await modeMutation.mutateAsync({ mode: 'local' })
+      }
+      cloudCommand.mutate('open')
+      return
+    }
+    if (value === 'local' || value === 'child') {
+      if (cloudActive) {
+        await cloudCommand.mutateAsync('close')
+      }
+      if (status && status.mode !== value) {
+        modeMutation.mutate({ mode: value })
+      }
+    }
+  }
   const rows = gates.data?.rows ?? []
   const gateState = summarizeGates(gates.data?.rows, gates.isPending, gates.error)
   const passed = gateState.status === 'passed'
@@ -132,18 +173,19 @@ export function RuntimeEnvControls() {
     >
       <div className="flex items-center gap-2 px-2 py-1.5">
         <span className="shrink-0 pl-0.5 text-[11px] font-medium text-muted-foreground">运行环境</span>
-        {hasChildBar && status ? (
+        {(hasChildBar && status) || cloudAvailable ? (
           <Segmented
             compact
             className="min-w-0 flex-1 [&_button]:whitespace-nowrap"
             aria-label="运行环境"
-            value={status.mode}
+            value={currentEnv}
             onValueChange={(value) => {
-              if (value === 'local' || value === 'child') modeMutation.mutate({ mode: value })
+              void handleEnvChange(value)
             }}
             options={[
-              { value: 'local', label: '本机主桌面', disabled: locked || busy },
-              { value: 'child', label: '后台子会话', disabled: locked || busy },
+              { value: 'local', label: '本机主桌面', disabled: locked || envBusy },
+              ...(hasChildBar ? [{ value: 'child', label: '后台子会话', disabled: locked || envBusy }] : []),
+              ...(cloudAvailable ? [{ value: 'cloud', label: '内嵌云游戏', disabled: locked || envBusy }] : []),
             ]}
           />
         ) : (
@@ -181,9 +223,9 @@ export function RuntimeEnvControls() {
       </div>
 
       {/* 模式切换报错行始终保留 */}
-      {modeMutation.error && (
+      {(modeMutation.error || cloudCommand.error) && (
         <p role="alert" className="break-words border-t border-destructive/20 bg-destructive/5 px-3 py-1.5 text-[11px] text-destructive">
-          {modeMutation.error.message}
+          {cloudCommand.error?.message || modeMutation.error?.message}
         </p>
       )}
 
@@ -331,11 +373,70 @@ export function ChildSessionControls({
   )
 }
 
-/** 巡航页内保留的后台子会话控制；运行环境切换与 5/5 检查在面板顶部由 RuntimeEnvControls 负责。 */
+/** 巡航页内保留的后台子会话 / 内嵌云游戏控制；运行环境切换与 5/5 检查在面板顶部由 RuntimeEnvControls 负责。 */
 export function ChildSessionBar({ locked }: { locked: boolean }) {
   const { data: status, isError } = useChildSessionStatus()
   const busy = useChildSessionBusy(status)
   const repair = useChildSessionRepair()
+  const health = useHealth()
+  const queryClient = useQueryClient()
+  const cloudAvailable = health.data?.cloud_game_available === true
+  const cloudExpanded = useUi((s) => s.cloudExpanded)
+  const setCloudExpanded = useUi((s) => s.setCloudExpanded)
+  const cloudStatus = useQuery({
+    queryKey: ['cloud-game'],
+    queryFn: api.cloudStatus,
+    enabled: cloudAvailable,
+    refetchInterval: (q) => (q.state.data?.active ? 1000 : false),
+    refetchIntervalInBackground: true,
+    retry: false,
+  })
+  const cloudCommand = useMutation({
+    mutationFn: (action: 'open' | 'close') => api.cloudCommand(action),
+    async onSuccess(data) {
+      await queryClient.cancelQueries({ queryKey: ['cloud-game'] })
+      queryClient.setQueryData(['cloud-game'], data)
+      setCloudExpanded(data.active)
+      void queryClient.invalidateQueries({ queryKey: ['gates'] })
+    },
+  })
+  const cloud = cloudStatus.data
+
+  if (cloudAvailable && cloud?.active) {
+    return (
+      <section aria-label="内嵌云游戏" className="mb-3 overflow-hidden rounded-xl border border-border bg-card">
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+          <Badge role="status" tone={cloud.ready ? 'success' : 'warning'} dot={cloud.ready ? true : 'pulse'}>
+            <Cloud className="mr-1 size-3" />
+            {cloud.ready ? `云游戏就绪（${cloud.width}×${cloud.height}）` : cloud.message}
+          </Badge>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={cloudCommand.isPending}
+            onClick={() => setCloudExpanded(!cloudExpanded)}
+          >
+            {cloudExpanded ? '收起画面' : '展开画面'}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={locked || cloudCommand.isPending}
+            title={locked ? '请先停止任务' : '断开网页并切回本机主桌面'}
+            onClick={() => cloudCommand.mutate('close')}
+          >
+            <Monitor className="mr-1 size-3.5" />
+            断开切回主桌面
+          </Button>
+        </div>
+        {cloudCommand.error && (
+          <p role="alert" className="border-t border-destructive/20 bg-destructive/5 px-3 py-1.5 text-xs text-destructive">
+            {cloudCommand.error.message}
+          </p>
+        )}
+      </section>
+    )
+  }
 
   if (isError || !status || status.mode !== 'child') return null
 
