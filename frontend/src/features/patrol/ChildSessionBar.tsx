@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Segmented } from '@/components/ui/segmented'
+import { Select } from '@/components/ui/select'
 import { Tip } from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
 import { watchPatrolResultScroll } from '@/lib/patrol-result-scroll'
@@ -111,26 +112,44 @@ export function RuntimeEnvControls() {
       void queryClient.invalidateQueries({ queryKey: ['gates'] })
     },
   })
+  const [envBusyExtra, setEnvBusyExtra] = useState(false)
+  const [envError, setEnvError] = useState('')
   const cloudActive = cloudAvailable && cloudStatus.data?.active === true
-  const envBusy = busy || cloudCommand.isPending
+  const envBusy = busy || cloudCommand.isPending || envBusyExtra
   const currentEnv = cloudActive ? 'cloud' : (status?.mode === 'child' ? 'child' : 'local')
 
   const handleEnvChange = async (value: string) => {
     if (value === currentEnv || locked || envBusy) return
-    if (value === 'cloud') {
-      if (status?.mode === 'child') {
-        await modeMutation.mutateAsync({ mode: 'local' })
+    setEnvError('')
+    setEnvBusyExtra(true)
+    try {
+      if (value === 'cloud') {
+        if (status?.mode === 'child') {
+          if (status.state !== 'disconnected' && status.state !== 'error') {
+            await api.childSessionDisconnect({})
+            await queryClient.invalidateQueries({ queryKey: ['child-session'] })
+          }
+          await modeMutation.mutateAsync({ mode: 'local' })
+        }
+        await cloudCommand.mutateAsync('open')
+        return
       }
-      cloudCommand.mutate('open')
-      return
-    }
-    if (value === 'local' || value === 'child') {
-      if (cloudActive) {
-        await cloudCommand.mutateAsync('close')
+      if (value === 'local' || value === 'child') {
+        if (cloudActive) {
+          await cloudCommand.mutateAsync('close')
+        }
+        if (value === 'local' && status?.mode === 'child' && status.state !== 'disconnected' && status.state !== 'error') {
+          await api.childSessionDisconnect({})
+          await queryClient.invalidateQueries({ queryKey: ['child-session'] })
+        }
+        if (status && status.mode !== value) {
+          await modeMutation.mutateAsync({ mode: value })
+        }
       }
-      if (status && status.mode !== value) {
-        modeMutation.mutate({ mode: value })
-      }
+    } catch (err) {
+      setEnvError(err instanceof Error ? err.message : '切换运行环境失败')
+    } finally {
+      setEnvBusyExtra(false)
     }
   }
   const rows = gates.data?.rows ?? []
@@ -174,20 +193,22 @@ export function RuntimeEnvControls() {
       <div className="flex items-center gap-2 px-2 py-1.5">
         <span className="shrink-0 pl-0.5 text-[11px] font-medium text-muted-foreground">运行环境</span>
         {(hasChildBar && status) || cloudAvailable ? (
-          <Segmented
-            compact
-            className="min-w-0 flex-1 [&_button]:whitespace-nowrap"
-            aria-label="运行环境"
-            value={currentEnv}
-            onValueChange={(value) => {
-              void handleEnvChange(value)
-            }}
-            options={[
-              { value: 'local', label: '本机主桌面', disabled: locked || envBusy },
-              ...(hasChildBar ? [{ value: 'child', label: '后台子会话', disabled: locked || envBusy }] : []),
-              ...(cloudAvailable ? [{ value: 'cloud', label: '内嵌云游戏', disabled: locked || envBusy }] : []),
-            ]}
-          />
+          <div className="min-w-0 flex-1 rounded-xl bg-muted p-1">
+            <Select
+              aria-label="运行环境"
+              disabled={locked || envBusy}
+              value={currentEnv}
+              onValueChange={(value) => {
+                void handleEnvChange(value)
+              }}
+              className="h-7 w-full rounded-lg border-0 bg-card px-2.5 text-[11px] font-medium text-foreground shadow-sm hover:bg-card/90"
+              options={[
+                { value: 'local', label: '主桌面' },
+                ...(hasChildBar ? [{ value: 'child', label: '后台子会话' }] : []),
+                ...(cloudAvailable ? [{ value: 'cloud', label: '云游戏' }] : []),
+              ]}
+            />
+          </div>
         ) : (
           <span className="min-w-0 flex-1" />
         )}
@@ -223,9 +244,9 @@ export function RuntimeEnvControls() {
       </div>
 
       {/* 模式切换报错行始终保留 */}
-      {(modeMutation.error || cloudCommand.error) && (
+      {(envError || modeMutation.error || cloudCommand.error) && (
         <p role="alert" className="break-words border-t border-destructive/20 bg-destructive/5 px-3 py-1.5 text-[11px] text-destructive">
-          {cloudCommand.error?.message || modeMutation.error?.message}
+          {envError || cloudCommand.error?.message || modeMutation.error?.message}
         </p>
       )}
 

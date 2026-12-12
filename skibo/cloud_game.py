@@ -13,6 +13,32 @@ from skibo.cloud_webview import CloudWebView
 # Only return fixed states, video geometry and (on demand) a video frame.
 # Never capture the page, login form, cookies or other WebView content.
 _PROBE = r"""((capture, focus) => {
+  const host = document.getElementById('gameVideo');
+  const video = host?.querySelector('video');
+  const playing = !!(video && !host.closest('[inert]') && video.readyState >= 2 && !video.paused && !video.ended);
+  if (playing) {
+    const w = video.videoWidth, h = video.videoHeight;
+    const r = video.getBoundingClientRect();
+    if (w < 1280 || h < 720 || Math.abs(w/h - 16/9) > .025)
+      return {state:'resolution', width:w, height:h};
+    if (r.width > 0 && r.height > 0 && host.contains(document.elementFromPoint(
+        r.left + r.width/2, r.top + r.height/2))) {
+      if (focus && !host.contains(document.activeElement)) host.focus({preventScroll:true});
+      const scale = Math.min(r.width/w, r.height/h);
+      const result = {state:'ready', width:w, height:h,
+        rect:[r.left+(r.width-w*scale)/2, r.top+(r.height-h*scale)/2, w*scale, h*scale],
+        serial:video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime};
+      if (capture) {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width=1920; canvas.height=1080;
+          canvas.getContext('2d', {alpha:false}).drawImage(video,0,0,1920,1080);
+          result.jpeg = canvas.toDataURL('image/jpeg', .94).split(',')[1];
+        } catch { return {state:'unreadable'}; }
+      }
+      return result;
+    }
+  }
   const text = document.body?.innerText || '';
   if (/(^|\n)\s*(登录|登 录|密码登录|验证码登录|扫码登录)\s*(\n|$)|登录失效|请重新登录/.test(text)
       || [...document.querySelectorAll('input[type=password], input[autocomplete=one-time-code]')]
@@ -20,30 +46,8 @@ _PROBE = r"""((capture, focus) => {
     return {state:'login'};
   if (/取消排队|排队中|最小化排队|进入游戏/.test(text)) return {state:'queue'};
   if (/开始游戏|时长不足/.test(text)) return {state:'lobby'};
-  const host = document.getElementById('gameVideo');
-  const video = host?.querySelector('video');
-  if (!video || host.closest('[inert]') || video.readyState < 2 || video.paused || video.ended)
-    return {state:host ? 'waiting' : 'loading'};
-  const w = video.videoWidth, h = video.videoHeight;
-  const r = video.getBoundingClientRect();
-  if (w < 1280 || h < 720 || Math.abs(w/h - 16/9) > .025)
-    return {state:'resolution', width:w, height:h};
-  if (!r.width || !r.height || !host.contains(document.elementFromPoint(
-      r.left + r.width/2, r.top + r.height/2))) return {state:'blocked'};
-  if (focus && !host.contains(document.activeElement)) host.focus({preventScroll:true});
-  const scale = Math.min(r.width/w, r.height/h);
-  const result = {state:'ready', width:w, height:h,
-    rect:[r.left+(r.width-w*scale)/2, r.top+(r.height-h*scale)/2, w*scale, h*scale],
-    serial:video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime};
-  if (capture) {
-    try {
-      const canvas = document.createElement('canvas');
-      canvas.width=1920; canvas.height=1080;
-      canvas.getContext('2d', {alpha:false}).drawImage(video,0,0,1920,1080);
-      result.jpeg = canvas.toDataURL('image/jpeg', .94).split(',')[1];
-    } catch { return {state:'unreadable'}; }
-  }
-  return result;
+  if (!playing) return {state:host ? 'waiting' : 'loading'};
+  return {state:'blocked'};
 })"""
 MESSAGES = {
     'loading': '正在加载云游戏，请在网页中登录',
