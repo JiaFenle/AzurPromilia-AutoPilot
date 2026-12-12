@@ -228,10 +228,13 @@ class BaseTask:
         frame = self.frame
         return int(frame.shape[0]) if frame is not None and frame.ndim >= 2 else 1080
 
-    def send_key_down(self, key: Any, activate: bool = True) -> bool:
+    def send_key_down(self, key: Any, activate: bool = True, *, ttl_ms: int = 1000) -> bool:
         """按下按键（走输入层；``activate`` 为 False 时要求调用方已确认前台）。"""
         self._wait_if_paused()
-        return self.interaction.send_key_down(key, activate=activate)
+        interaction = self.interaction
+        if isinstance(interaction, NativeInteraction):
+            return interaction.send_key_down(key, activate=activate, ttl_ms=ttl_ms)
+        return interaction.send_key_down(key, activate=activate)
 
     def send_key_up(self, key: Any) -> bool:
         """松开按键（配对保护在输入层内部处理）。"""
@@ -250,7 +253,7 @@ class BaseTask:
         Returns:
             bool: 是否发送成功。
         """
-        pressed = self.send_key_down(key)
+        pressed = self.send_key_down(key, ttl_ms=max(1, round(down_time * 1000)))
         if not pressed:
             return False
         try:
@@ -744,21 +747,15 @@ class TaskRunner:
     def reset_scene(self):
         self.task.reset_scene()
 
-    def _release_inputs(self) -> bool:
+    def _release_inputs(self) -> None:
         interaction = self.task._interaction
         release = getattr(interaction, "release_all", None)
         if callable(release):
             try:
                 if release() is False:
-                    self.cleanup_error = "owned input release unconfirmed"
-                    self.task.log_error(self.cleanup_error)
-                    return False
+                    self.task.log_error("输入释放未确认")
             except Exception as exc:
-                self.cleanup_error = f"input cleanup failed: {exc}"
-                self.task.log_error(self.cleanup_error)
-                return False
-        self.cleanup_error = None
-        return True
+                self.task.log_error(f"输入清理异常：{exc}")
 
     def _close_capture(self) -> bool:
         # 只处理已初始化的捕获器；元数据/Mock不得因此打开真实通道。
@@ -775,6 +772,7 @@ class TaskRunner:
                 self.task.log_error(self.cleanup_error)
                 return False
         self._capture_cleanup_pending = False
+        self.cleanup_error = None
         return True
 
     def start(self) -> bool:
@@ -786,7 +784,8 @@ class TaskRunner:
                     self.resume()
                     return True
                 return False
-            if not self._release_inputs() or (self._capture_cleanup_pending and not self._close_capture()):
+            self._release_inputs()
+            if self._capture_cleanup_pending and not self._close_capture():
                 return False
             try:
                 self.task.prepare_capture()
@@ -794,6 +793,7 @@ class TaskRunner:
                 self.cleanup_error = f"截图准备失败：{exc}"
                 self.task.log_error(self.cleanup_error)
                 return False
+            self.cleanup_error = None
             self._stopping = False
             self.exit_event.clear()
             self.task.exit_event.clear()
@@ -812,10 +812,10 @@ class TaskRunner:
                 except Exception as e:
                     self.task.log_error(f"任务执行异常: {e}")
                 finally:
+                    self.task.enabled = False
                     self._release_inputs()
                     self._close_capture()
                     with self._lock:
-                        self.task.enabled = False
                         self.task.unpause()
                         self.paused = False
                         self.pause_start = None
@@ -854,7 +854,7 @@ class TaskRunner:
             self.paused = False
             self.pause_start = None
             thread = self.thread
-        released = self._release_inputs()
+        self._release_inputs()
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
         with self._lock:
@@ -865,4 +865,4 @@ class TaskRunner:
             self.thread = None
             self.current_task = None
             self._stopping = False
-            return self._close_capture() and released
+            return self._close_capture()

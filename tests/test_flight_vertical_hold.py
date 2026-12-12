@@ -176,7 +176,7 @@ class VerticalHoldTests(unittest.TestCase):
         self.assertEqual(flight.FlightController.MAX_VERTICAL_HOLD_SECONDS, 3.)
         self.assertAlmostEqual(receipt.dispatch_started_at, 100.1)
         self.assertAlmostEqual(receipt.pressed_at, 100.3)
-        self.assertAlmostEqual(receipt.deadline, 103.3)
+        self.assertAlmostEqual(receipt.deadline, 103.1)
         self.assertEqual(receipt.key, 'ctrl')
         self.now = 101.
         self.assertTrue(self.f.verify())
@@ -185,8 +185,9 @@ class VerticalHoldTests(unittest.TestCase):
         self.assertIsNone(self.start(token=2))
         self.assertEqual(self.f.vertical_hold_snapshot().deadline, receipt.deadline)
         self.assertEqual(self.f._verified_at, 100.)
-        self.now = 101.81
-        self.tick()
+        with patch.object(self.f, 'HEARTBEAT_SECONDS', 1.8):
+            self.now = 101.81
+            self.tick()
         ended = self.f.vertical_hold_snapshot(1)
         self.assertEqual(ended.reason, '看门狗心跳超时')
         self.assertTrue(ended.release_confirmed)
@@ -367,9 +368,9 @@ class VerticalHoldTests(unittest.TestCase):
         self.assertTrue(self.w())
         thread, unblock, returns = self.start_in_guard()
         try:
-            self.now = 101.9
+            self.now = 100. + self.f.HEARTBEAT_SECONDS + .01
             self.tick()
-            self.assertEqual(self.events, [('down', 'w', 100.), ('up', 'w', 101.9)])
+            self.assertEqual(self.events, [('down', 'w', 100.), ('up', 'w', self.now)])
             self.assertTrue(thread.is_alive())
         finally:
             unblock.set()
@@ -500,10 +501,10 @@ class VerticalHoldTests(unittest.TestCase):
         self.assertEqual(receipt.pressed_at, 100.6)
         self.assertEqual(receipt.released_at, 100.6)
         self.assertAlmostEqual(receipt.dispatch_late_seconds, .2)
-        self.assertEqual(receipt.deadline, 101.1)
+        self.assertEqual(receipt.deadline, 100.6)
         self.assertEqual(self.f.direction_held, 'W')
 
-    def test_down_failure_leaves_uncertain_not_accepted_and_attempts_up(self):
+    def test_down_failure_leaves_uncertain_receipt_and_releases_on_deadline(self):
         for result in (False, None, RuntimeError('down threw after send')):
             with self.subTest(result=result):
                 f = self.controller()
@@ -517,20 +518,28 @@ class VerticalHoldTests(unittest.TestCase):
                     return result
 
                 self.io.send_key_down.side_effect = uncertain_down
-                receipt = self.start(controller=f)
-                self.assertEqual(receipt.reason, 'dispatch_unconfirmed')
+                self.now = 100.
+                with self.assertLogs(flight.__name__, level='WARNING'):
+                    receipt = self.start(controller=f)
+                self.assertEqual(receipt.status, 'active')
                 self.assertIsNotNone(receipt.dispatch_started_at)
                 self.assertIsNotNone(receipt.dispatch_finished_at)
                 self.assertIsNone(receipt.pressed_at)
-                self.assertIsNone(receipt.deadline)
+                self.assertEqual(receipt.deadline, 100.5)
                 self.assertFalse(receipt.down_confirmed)
+                self.now = 100.5
+                with self.assertLogs(flight.__name__, level='WARNING'):
+                    receipt = f.vertical_hold_snapshot(1)
+                self.assertEqual(receipt.reason, 'deadline_expired')
                 self.assertIsNotNone(receipt.release_attempted_at)
                 self.assertIsNotNone(receipt.release_acknowledged_at)
                 self.assertFalse(receipt.release_confirmed)
                 self.assertIsNone(receipt.released_at)
                 self.assertFalse(receipt.vertical_owned)
-                self.assertTrue(f._cancel.is_set())
-                self.assertEqual([item[:2] for item in self.events[-2:]], [('up', 'space'), ('up', 'w')])
+                self.assertFalse(f._cancel.is_set())
+                self.assertEqual(f.direction_held, 'W')
+                self.assertEqual(self.events[-1][:2], ('up', 'space'))
+                f.release_all()
 
     def test_pause_cancel_stop_forward_release_all_and_close_cleanup(self):
         for stop, reason in (
@@ -567,7 +576,7 @@ class VerticalHoldTests(unittest.TestCase):
                 self.assertTrue(f._cancel.is_set())
                 self.assertEqual(self.events[-1][:2], ('up', 'w'))
 
-    def test_up_failure_preserves_owner_until_confirmed_retry_with_late_tail(self):
+    def test_up_failure_keeps_w_and_unconfirmed_receipt(self):
         self.assertTrue(self.w())
         self.assertTrue(self.start().down_confirmed)
         fail = True
@@ -579,22 +588,22 @@ class VerticalHoldTests(unittest.TestCase):
 
         self.io.send_key_up.side_effect = up
         self.now = 100.6
-        with self.assertLogs('src.interaction.flight', 'ERROR'):
+        with self.assertLogs('src.interaction.flight', 'WARNING'):
             self.tick()
         failed = self.f._vertical_receipt_locked(1)
-        self.assertEqual(failed.reason, 'release_unconfirmed')
-        self.assertTrue(failed.vertical_owned)
+        self.assertEqual(failed.reason, 'deadline_expired')
+        self.assertFalse(failed.vertical_owned)
         self.assertFalse(failed.release_confirmed)
         self.assertIsNone(failed.released_at)
         self.assertAlmostEqual(failed.late_seconds, .1)
-        self.assertNotIn('w', self.f._held_keys)
+        self.assertEqual(self.f.direction_held, 'W')
+        self.assertFalse(self.f._cancel.is_set())
         fail = False
         self.now = 100.8
         self.assertTrue(self.f.close())
         recovered = self.f.vertical_hold_snapshot(1)
-        self.assertTrue(recovered.release_confirmed)
-        self.assertEqual(recovered.released_at, 100.8)
-        self.assertAlmostEqual(recovered.late_seconds, .3)
+        self.assertFalse(recovered.release_confirmed)
+        self.assertIsNone(recovered.released_at)
         self.assertTrue(self.f._cancel.is_set())
 
     def test_adapter_ownership_blocks_conflict_and_does_not_fake_up_after_external_pause(self):
@@ -620,7 +629,7 @@ class VerticalHoldTests(unittest.TestCase):
         self.assertFalse(snapshot.vertical_owned)
         self.assertEqual(self.events.count(('up', 'space', 100.3)), 0)
 
-    def test_unknown_down_and_no_paired_up_cannot_report_cleanup_success(self):
+    def test_unknown_down_and_no_paired_up_keep_receipt_unconfirmed_after_close(self):
         self.task.executor.interaction = adapter = PairedAdapter(self)
         self.assertTrue(self.w())
 
@@ -631,18 +640,14 @@ class VerticalHoldTests(unittest.TestCase):
         adapter.send_key_down = break_before_bookkeeping
         with self.assertLogs('src.interaction.flight', 'ERROR'):
             receipt = self.start()
-        self.assertEqual(receipt.reason, 'dispatch_unconfirmed')
+        self.assertEqual(receipt.status, 'active')
         self.assertTrue(receipt.vertical_owned)
-        self.assertIsNotNone(receipt.release_acknowledged_at)
+        self.assertIsNone(receipt.release_acknowledged_at)
         self.assertFalse(receipt.release_confirmed)
-        self.assertNotIn('w', self.f._held_keys)
-        with (self.assertLogs('src.interaction.flight', 'ERROR'),
-              patch.object(flight.time, 'sleep')):
-            self.assertFalse(self.f.close())
+        self.assertEqual(self.f.direction_held, 'W')
+        with self.assertLogs('src.interaction.flight', 'WARNING'):
+            self.assertTrue(self.f.close())
         self.assertFalse(any(event[:2] == ('up', 'space') for event in self.events))
-        # 模拟适配器稍后恢复配对，允许收掉所持键，但不能补写历史 down/up 证据。
-        adapter._pressed_keys['space'] = 1
-        self.assertTrue(self.f.release_all())
         self.assertFalse(self.f.vertical_hold_snapshot(1).release_confirmed)
 
     def test_actual_up_ack_time_and_dispatch_adapter_are_preserved(self):

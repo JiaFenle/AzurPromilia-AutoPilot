@@ -10,6 +10,7 @@ with patch.dict('sys.modules', {'win32gui': Mock()}):
 
 from src.autopilot.actuator import ActuatorError
 from src.autopilot.brain import Command
+from src.services.input_service import DefaultInputService
 from tests.test_autopilot_runtime import make_runner, wp
 
 
@@ -38,7 +39,7 @@ class HistoricalHoldCadenceTests(unittest.TestCase):
         self.runner._start((0., 0.), 1., (0., 0.))
         self.runner._resume()
         self.addCleanup(self.runner.pipeline.stop)
-        self.runner.brain = SimpleNamespace(cursor=1, phase='cruise', resume=Mock(),
+        self.runner.brain = SimpleNamespace(cursor=1, phase='cruise', resume=Mock(), events=[],
                                             target=None, _stopped_at=None)
 
     def start_w(self):
@@ -82,8 +83,7 @@ class HistoricalHoldCadenceTests(unittest.TestCase):
         self.assertEqual(self.runner.act.stats['refresh_deferred'], 1)
         self.assertEqual(self.runner.act.stats['yaw_calls'], 0)
         self.runner.brain.resume.assert_not_called()
-        # 原0.9秒软释放仍有效，保持原心跳截止，不能用过期guard续命。
-        self.clock.t = 101.401
+        self.clock.t = 100.5 + self.runner.GUARD_STALE_RELEASE + .001
         self.runner._guard_check(self.clock.t)
         self.assertFalse(self.controller._held_keys)
         self.runner.brain.resume.assert_called_once_with(self.clock.t, 'guard_stale')
@@ -127,8 +127,7 @@ class HistoricalHoldCadenceTests(unittest.TestCase):
         snapshot = self.runner.act.heartbeat_snapshot()
         self.assertAlmostEqual(snapshot['refresh_requested_at'], 100.5)
         self.assertAlmostEqual(snapshot['refresh_completed_at'], 100.7)
-        self.assertAlmostEqual(snapshot['deadline_monotonic'], 5102.5)
-        self.assertEqual(self.controller.HEARTBEAT_SECONDS, 1.8)
+        self.assertAlmostEqual(snapshot['deadline_monotonic'], 5100.7 + self.controller.HEARTBEAT_SECONDS)
 
     def test_yaw_is_before_refresh_of_existing_w(self):
         self.start_w()
@@ -169,33 +168,35 @@ class HistoricalHoldCadenceTests(unittest.TestCase):
         self.assertEqual([event[0] for event in self.events], ['yaw', 'down'])
         self.assertAlmostEqual(self.runner.act._last_refresh, 100.1)
 
-    def test_true_heartbeat_expiry_cannot_be_revived_by_fresh_guard(self):
+    def test_expired_hold_must_end_before_fresh_guard_allows_a_new_press(self):
         self.start_w()
-        self.clock.t = 101.81
-        self.runner.guard.update(self.clock.t, 'world', 'airborne')
-        with self.assertRaisesRegex(ActuatorError, '心跳超时'):
-            self.runner.act.hold(self.clock.t)
+        self.clock.t += self.controller.HEARTBEAT_SECONDS + .01
+        self.watchdog_tick()
         self.assertFalse(self.controller._held_keys)
         self.assertTrue(self.controller._cancel.is_set())
         self.assertEqual(self.controller._verified_at, 5100.)
+        self.runner.guard.update(self.clock.t, 'world', 'airborne')
+        self.assertTrue(self.runner.act.hold(self.clock.t))
+        self.assertEqual([event[0] for event in self.events], ['down', 'up', 'down'])
 
     def test_pause_focus_and_cancel_do_not_become_deferred_refresh(self):
         self.start_w()
         self.task.executor.paused = True
         self.watchdog_tick()
         self.assertFalse(self.controller._held_keys)
-        self.task.executor.paused = False
         with self.assertRaisesRegex(ActuatorError, '输入门控'):
             self.runner.act.hold(self.clock.t)
         self.assertFalse(self.controller.start_direction('W', screen_guard=lambda: True))
+        self.task.executor.paused = False
+        self.assertTrue(self.runner.act.hold(self.clock.t))
 
     def test_focus_loss_is_checked_before_refresh(self):
         self.start_w()
         self.clock.t += .5
         self.runner.guard.update(self.clock.t, 'world', 'airborne')
         self.foreground.return_value = 8
-        with self.assertRaisesRegex(ActuatorError, '输入门控'):
-            self.runner.act.hold(self.clock.t)
+        self.assertFalse(self.runner.act.hold(self.clock.t))
+        self.assertEqual([event[0] for event in self.events], ['down', 'up'])
         self.assertFalse(self.controller._held_keys)
         self.assertEqual(self.controller._verified_at, 5100.)
 
@@ -218,16 +219,14 @@ class HistoricalHoldCadenceTests(unittest.TestCase):
         self.start_w()
         self.isolate_tick(self.command())
         def capture(now):
-            self.clock.t += 1.81
+            self.clock.t += self.controller.HEARTBEAT_SECONDS + .01
             self.runner.guard.update(self.clock.t, 'world', 'airborne')
             self.watchdog_tick()
             return None, None
         self.runner._capture.side_effect = capture
-        with self.assertRaisesRegex(ActuatorError, '心跳超时'):
-            self.runner._tick(self.clock.t)
-        self.assertTrue(self.controller._cancel.is_set())
-        self.assertFalse(self.controller._held_keys)
-        self.assertEqual(self.controller._verified_at, 5100.)
+        self.runner._tick(self.clock.t)
+        self.assertEqual([event[0] for event in self.events], ['down', 'up', 'down'])
+        self.assertEqual(self.controller._verified_at, self.clock.monotonic())
 
     def test_failed_capture_still_records_elapsed_time(self):
         self.isolate_tick()
@@ -253,6 +252,57 @@ class HistoricalHoldCadenceTests(unittest.TestCase):
         self.assertAlmostEqual(row['input']['heartbeat_age'], .2)
         self.assertEqual(self.controller._verified_at, 5100.)
         json.dumps(row, allow_nan=False)
+
+
+class ScopedHoldTests(unittest.TestCase):
+    def test_unreleased_lease_expires_automatically(self):
+        released = threading.Event()
+        task = SimpleNamespace(send_key_down=Mock(), send_key_up=Mock(side_effect=lambda key: released.set()))
+        service = DefaultInputService(task=task)
+        release = service.hold_key_scoped('w', lease_s=.03)
+        self.assertTrue(released.wait(1.))
+        release()
+        task.send_key_down.assert_called_once_with('w')
+        task.send_key_up.assert_called_once_with('w')
+
+    def test_early_release_cancels_timer_and_old_callback_cannot_release_new_lease(self):
+        task = SimpleNamespace(send_key_down=Mock(), send_key_up=Mock())
+        service = DefaultInputService(task=task)
+        first_timer, second_timer = Mock(), Mock()
+        with patch('src.services.input_service.threading.Timer', side_effect=(first_timer, second_timer)) as timer:
+            first = service.hold_key_scoped('space')
+            first()
+            first_timer.cancel.assert_called_once()
+            service.hold_key_scoped('space')
+            timer.call_args_list[0].args[1]()
+            task.send_key_up.assert_called_once_with('space')
+            service.release_all()
+            self.assertEqual(task.send_key_up.call_count, 2)
+            second_timer.cancel.assert_called_once()
+
+    def test_raising_down_is_paired_immediately(self):
+        task = SimpleNamespace(send_key_down=Mock(side_effect=OSError('mock input')), send_key_up=Mock())
+        service = DefaultInputService(task=task)
+        release = service.hold_key_scoped('ctrl')
+        task.send_key_up.assert_called_once_with('ctrl')
+        release()
+        task.send_key_up.assert_called_once_with('ctrl')
+
+    def test_task_lease_sets_actual_ttl_and_releases_original_channel(self):
+        from src.core.task_engine import BaseTask
+
+        original = SimpleNamespace(send_key_down=Mock(), send_key_up=Mock(), renew_key=Mock())
+        new = SimpleNamespace(send_key_up=Mock())
+        task = BaseTask(interaction=original, metadata_only=True)
+        service = DefaultInputService(task=task)
+        with patch('src.services.input_service.threading.Timer') as timer:
+            release = service.hold_key_scoped('space', lease_s=1.75)
+            task.interaction = new
+            release()
+        original.send_key_down.assert_called_once_with('space', ttl_ms=1750)
+        original.send_key_up.assert_called_once_with('space')
+        new.send_key_up.assert_not_called()
+        timer.return_value.cancel.assert_called_once()
 
 
 if __name__ == '__main__':

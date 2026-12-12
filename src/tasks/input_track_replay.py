@@ -1,6 +1,7 @@
 """独立前台回放。任务线程采集/匹配；独立时钟派发；看门狗只松本实例确认的键。"""
 from __future__ import annotations
 
+import logging
 import math
 from bisect import bisect_right
 from statistics import median
@@ -524,11 +525,19 @@ class Owner:
             raise
 
     def _watch(self):
+        next_renewal = self.clock() + .45
         while not self.done.wait(POLL):
             try:
                 self.check()
             except Exception:
                 return
+            now = self.clock()
+            if now >= next_renewal and isinstance(self.adapter, ForegroundIO):
+                next_renewal = now + .45
+                try:
+                    self.adapter.renew_movement(self)
+                except Exception:
+                    logging.getLogger(__name__).debug('录制移动按键续期异常', exc_info=True)
 
     def release_receipt(self, key, row, end=None):
         # 看门狗可能在等待原 up 期间已提交，失败诊断也只能引用实际松键记录。
@@ -597,6 +606,10 @@ class Owner:
                     now = self.clock()
                     require(now <= submitted_limit and now < end, '错过输入时刻，不追发')
                 self.submitting = True
+                if edge.kind == 'down':
+                    permission.ttl_ms = max(1, math.ceil((end - now) * 1000))
+                    if edge.value in HORIZONTAL:
+                        permission.ttl_ms = min(1000, permission.ttl_ms)
                 row['submit_until'] = submitted_limit-start
                 if receipt_boundary is not None:
                     held_at_submit = dict(self.held)
@@ -677,6 +690,9 @@ class ForegroundIO:
         self.window = self.source.foreground()
         self.io = task.executor.interaction
         require(self.window and self.window[0] == task.get_game_hwnd() == self.io.hwnd, '未绑定当前游戏前台')
+        prepare = getattr(self.io, 'prepare_keyboard', None)
+        if callable(prepare):
+            prepare()
         self.vks = dict(_KEYS)
         self.send_delta = active_and_send_mouse_delta
         self.send_batch = send_relative_mouse_batch
@@ -749,7 +765,7 @@ class ForegroundIO:
             return False
         try:
             return (identity not in self.io._pressed_keys and self.active() and permission.commit()
-                    and self.io.send_key_down(name, activate=False))
+                    and self.io.send_key_down(name, activate=False, ttl_ms=permission.ttl_ms))
         finally:
             self.io._input_lock.release()
 
@@ -760,6 +776,23 @@ class ForegroundIO:
         with self.io._input_lock:
             return (identity in self.io._pressed_keys and self.io.send_key_up(name) is True
                     and identity not in self.io._pressed_keys)
+
+    def renew_movement(self, owner):
+        renew = getattr(self.io, 'renew_key', None)
+        if not callable(renew):
+            return
+        with self.io._input_lock:
+            if not self.allowed():
+                return
+            with owner.lock:
+                now = owner.clock()
+                if owner.error or owner.suspended or owner.done.is_set() or now >= owner.valid_until:
+                    return
+                keys = [(key, min(end, owner.deadline, owner.hold_until) - now)
+                        for key, end in owner.held.items() if key in HORIZONTAL and key not in owner.releasing]
+            for key, remaining in keys:
+                if remaining > 0:
+                    renew(key.lower(), ttl_ms=min(1000, math.ceil(remaining * 1000)))
 
     def turn(self, dx, dy, permission):
         # 不经过会重新 find_game_hwnd 的通用包装器；单包原语无 sleep，不合并位移。

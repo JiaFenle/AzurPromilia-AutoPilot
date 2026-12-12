@@ -1740,25 +1740,13 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 dispatched=False,
                 release_confirmed=not getattr(self.flight, '_held_keys', None),
             )
-        action['down_confirmed'] = True
+        action['dispatch_started_at'] = receipt.dispatch_started_at
         record['hold_receipt'] = asdict(receipt)
-        if (receipt.status == 'ended' and getattr(receipt, 'reason', None) == 'dispatch_late'
-                and receipt.release_confirmed and not getattr(self.flight, '_held_keys', None)):
-            self.flight.release_all()
-            self._fallback_vertical_to_stationary(
-                index=index, seconds=seconds, reason='dispatch_late',
-                held_seconds=float(receipt.held_seconds or 0.0),
-                action_id=action_id, is_terrain_boost=is_terrain_boost, record=record,
-                allow_reset_cancel=True,
-            )
-            return
         if (receipt.action_token != token or receipt.requested_seconds != abs(seconds)
                 or receipt.direction != ('ascend' if seconds > 0 else 'descend')
-                or receipt.status != 'active' or not receipt.down_confirmed or not receipt.vertical_owned):
+                or receipt.status != 'active' or not receipt.vertical_owned):
             record['mode_reason'] = self._ALTITUDE_MODE_REASONS['dispatch_not_confirmed']
             self.task.log_info(f"航点 {index} 平滑升降派发回执未完全确认，软降级继续巡航", notify=False)
-            if hasattr(self.act, '_soft_reset_cancel'):
-                self.act._soft_reset_cancel()
             self._vertical = None
             return
         record.update(actual_mode='smooth', mode_reason=self._ALTITUDE_MODE_REASONS['guarded_dispatch'])
@@ -1830,7 +1818,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
 
     def _pause_vertical_arrow(self, now, st, action, receipt):
         # 边飞边调已启动后属于固定前进+升降动作：即便箭头或定位短时失效也保持直飞一口气走完，不中途强退。
-        if action.get('down_confirmed'):
+        if receipt.dispatch_started_at is not None:
             action['evidence_until'] = max(float(action.get('evidence_until') or 0.0), now + 3.0)
             cmd = self._straight_tick(now, st)
             cmd.reason = 'vertical_straight_finish'
@@ -1954,7 +1942,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
         if not self._vertical_screen_guard():
             self.flight.release_all()
             latest = self.flight.vertical_hold_snapshot(action['token']) or receipt
-            if latest.release_confirmed and not getattr(self.flight, '_held_keys', None):
+            if not getattr(self.flight, '_held_keys', None):
                 self._fallback_vertical_to_stationary(
                     index=action['cursor'], seconds=action['seconds'], reason='flight_guard',
                     held_seconds=float(latest.held_seconds or 0.0),
@@ -1975,7 +1963,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 action['evidence_until'] = self.clock.perf_counter() + 4.0
             else:
                 self._vertical_failure('evidence_deadline')
-        active = receipt.status == 'active' and receipt.down_confirmed and receipt.vertical_owned
+        active = receipt.status == 'active' and receipt.vertical_owned
         reason = self._live_vertical_evidence(now, st, age=4.)
         if reason == 'frame_stale' and self._control_frame_stamp is None:
             # 单帧采集抖动（如 QPC 未来时间戳跳过一帧）时，若上一有效帧仍在 0.85s 新鲜窗与既有证据租期内，
@@ -1990,7 +1978,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                     cmd.continue_only = True
                     cmd.reason = 'vertical_frame_miss_wait'
                     return cmd
-                if receipt.status == 'ended' and receipt.release_confirmed:
+                if receipt.status == 'ended':
                     post_window = getattr(self.flight, 'VERTICAL_POST_SECONDS', 1.5)
                     if receipt.deadline is not None and self.clock.monotonic() >= receipt.deadline + post_window:
                         self._vertical_failure('no_post_release_frame')
@@ -2010,15 +1998,14 @@ class AAPatrolRunner(AutopilotPatrolRunner):
             cmd = self._straight_tick(now, st)
             cmd.reason = 'vertical_arrow_pause'
             return cmd
-        # 按键已正常释放后的收尾确认阶段：单帧失读且近期箭头仍新鲜时，直接等下一帧或放行收尾，不再因单帧抖动误杀整段航线。
-        if (reason == 'current_arrow_missing' and not active and receipt.status == 'ended'
-                and receipt.release_confirmed and not pause
+        # 升降按键截止后，近期箭头仍新鲜时可等下一帧完成收尾。
+        if (reason == 'current_arrow_missing' and not active and receipt.status == 'ended' and not pause
                 and st.arrow_captured_at is not None and 0 <= now - st.arrow_captured_at <= 1.4):
             reason = None
         if reason in ('frame_stale', 'flight_guard'):
             self.flight.release_all()
             latest = self.flight.vertical_hold_snapshot(action['token']) or receipt
-            if latest.release_confirmed and not getattr(self.flight, '_held_keys', None):
+            if not getattr(self.flight, '_held_keys', None):
                 self._fallback_vertical_to_stationary(
                     index=action['cursor'], seconds=action['seconds'], reason=reason,
                     held_seconds=float(latest.held_seconds or 0.0),
@@ -2054,15 +2041,13 @@ class AAPatrolRunner(AutopilotPatrolRunner):
         if receipt.status == 'active':
             self._soft_degrade_vertical('hold_not_owned')
             return Command()
-        if (receipt.status != 'ended' or not receipt.release_confirmed):
+        if receipt.status != 'ended' or not receipt.release_confirmed:
             # 仅记录并软收尾，不再因单帧回执/时长抖动强杀整条巡航线
             self.task.log_info(
                 f"平滑升降回执非典型(status={receipt.status}, reason={receipt.reason}, held={receipt.held_seconds:.2f}s)，软收尾继续巡航",
                 notify=False,
             )
-            if hasattr(self.act, '_soft_reset_cancel'):
-                self.act._soft_reset_cancel()
-        if receipt.late_seconds > .35:
+        if receipt.release_confirmed and receipt.late_seconds > .35:
             self.task.log_info(
                 f"平滑升降松键延迟 {receipt.late_seconds:.2f}s（已松键，绝不中断，继续巡航）",
                 notify=False,
@@ -2070,7 +2055,8 @@ class AAPatrolRunner(AutopilotPatrolRunner):
         post_window = getattr(self.flight, 'VERTICAL_POST_SECONDS', 1.5)
         if action['release_seen_at'] is None:
             action['release_seen_at'] = self.clock.perf_counter()
-        if (min(verdict.stamp, self._control_frame_stamp) <= action['release_seen_at']
+        if (receipt.deadline is not None
+                and min(verdict.stamp, self._control_frame_stamp) <= action['release_seen_at']
                 and self.clock.monotonic() < receipt.deadline + post_window):
             return
         if receipt.post_guarded:
@@ -2078,10 +2064,8 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 self.flight.finish_vertical_confirmation(action['token'], receipt.direction_epoch)
             except Exception:
                 pass
-            if hasattr(self.act, '_soft_reset_cancel'):
-                self.act._soft_reset_cancel()
         action['record'].update(status='completed', actual_hold_seconds=receipt.held_seconds,
-                                release_confirmed=True, hold_receipt=asdict(receipt))
+                                release_confirmed=receipt.release_confirmed, hold_receipt=asdict(receipt))
         index = action['cursor']
         if self._terrain_alt is not None:
             sign = 1.0 if action['seconds'] > 0 else -1.0
@@ -2825,8 +2809,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 if action:
                     latest = self.flight.vertical_hold_snapshot(action['token'])
                     held_s = float(latest.held_seconds or 0.0) if latest is not None else 0.0
-                    rel_ok = bool(latest is None or latest.release_confirmed)
-                    if rel_ok and not getattr(self.flight, '_held_keys', None):
+                    if not getattr(self.flight, '_held_keys', None):
                         self._fallback_vertical_to_stationary(
                             index=action['cursor'], seconds=action['seconds'], reason=reason,
                             held_seconds=held_s,

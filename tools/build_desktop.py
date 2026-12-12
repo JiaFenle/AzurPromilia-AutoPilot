@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PRODUCT_NAME = 'AzurPromilia-AutoPilot'
 LEGACY_PRODUCT_NAME = 'SPECIAL-Kibo-Scan'
 NATIVE_HOSTS = ('native/apap_child_session_host.exe', 'native/apap_desktop_host.exe',
-                'native/apap_capture_host.exe')
+                'native/apap_capture_host.exe', 'native/apap_input_host.exe')
 OCR_MODEL_FILES = ('local-ocr/det/det.onnx', 'local-ocr/rec/rec.onnx', 'local-ocr/ppocrv5_dict.txt')
 DOCUMENT_FILES = ('docs/THIRD_PARTY.md', 'docs/ASSET_SOURCES.md', 'docs/COMMERCIAL_RELEASE.md')
 BUILTIN_RESOURCE_FILES = frozenset(json.loads((ROOT / 'resources/bundled-runtime-files.json').read_text(encoding='utf-8')))

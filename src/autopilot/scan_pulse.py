@@ -14,10 +14,16 @@
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+import logging
 import math
 import threading
 import time
 from typing import Callable, Sequence
+
+from src.interaction.native_input import send_timed_key_down
+
+logger = logging.getLogger(__name__)
 
 SCAN_SPHERE_RADIUS_M = 100.0
 QUICK_SCAN_RADIUS_M = 78.0       # 激进实测走廊半宽（全宽 156m）
@@ -216,18 +222,66 @@ class ScanPulseController:
 
 
 def make_nonblocking_key_tap(task) -> Callable[[str], bool]:
-    """构造异步短按（30ms）函数，复用 APAP 现有交互后端且不干扰 W 长按。"""
+    """构造异步短按函数，仅在原任务运行期间派发。"""
     def _tap(key: str) -> bool:
-        interaction = getattr(getattr(task, "executor", None), "interaction", None)
+        executor = getattr(task, "executor", None)
+        interaction = getattr(executor, "interaction", None)
         if interaction is None:
             return False
-        def _worker():
-            try:
-                if interaction.send_key_down(key, activate=False) is True:
-                    time.sleep(0.035)
-                    interaction.send_key_up(key)
-            except Exception:
-                pass
-        threading.Thread(target=_worker, daemon=True, name=f"scan-pulse-{key}").start()
-        return True
+        worker = getattr(executor, "thread", None)
+        exit_event = getattr(executor, "exit_event", None)
+        task_exit = getattr(task, "exit_event", None)
+        paused_total = getattr(task, "_paused_total", None)
+
+        def original_run():
+            return (task.executor is executor and getattr(executor, "thread", None) is worker
+                    and getattr(task, "_paused_total", None) == paused_total)
+
+        def active():
+            return (getattr(task, "enabled", False) and not getattr(task, "paused", False)
+                    and not getattr(executor, "paused", False)
+                    and (exit_event is None or not exit_event.is_set())
+                    and (task_exit is None or not task_exit.is_set())
+                    and original_run() and executor.interaction is interaction)
+
+        if not active():
+            return False
+        return submit_key_tap(interaction, key, active, exit_event, release_allowed=original_run)
     return _tap
+
+
+def submit_key_tap(interaction, key: str, active: Callable[[], bool], stop=None, *, release_allowed=None) -> bool:
+    """异步派发一次 35ms 短按，在原通道配对松键。"""
+    def _worker():
+        attempted = False
+        lock = getattr(interaction, "_input_lock", None) or nullcontext()
+        try:
+            prepare = getattr(interaction, 'prepare_keyboard', None)
+            if callable(prepare) and active():
+                prepare()
+            with lock:
+                if not active():
+                    return
+                attempted = True
+                send_timed_key_down(interaction, key, 35, activate=False)
+            if stop is None:
+                time.sleep(.035)
+            else:
+                stop.wait(.035)
+        except Exception:
+            logger.debug("Scan pulse input failed for %s", key, exc_info=True)
+        finally:
+            if attempted:
+                try:
+                    with lock:
+                        if release_allowed is None or release_allowed():
+                            interaction.send_key_up(key)
+                except Exception:
+                    logger.debug("Scan pulse release failed for %s", key, exc_info=True)
+
+    try:
+        threading.Thread(target=_worker, daemon=True, name=f"scan-pulse-{key}").start()
+    except RuntimeError:
+        logger.debug("Scan pulse worker could not start", exc_info=True)
+        return False
+    return True

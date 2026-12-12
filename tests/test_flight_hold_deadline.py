@@ -227,13 +227,13 @@ class FlightHoldDeadlineTests(unittest.TestCase):
         def guard():
             calls.append(self.clock.now)
             if len(calls) > 1:
-                self.clock.now += 2.
+                self.clock.now += self.controller.HEARTBEAT_SECONDS + .01
                 self.tick()
             return True
         self.assertFalse(self.controller.hold('space', .2, screen_guard=guard))
         receipt = self.controller.last_hold
         self.assertTrue(receipt.release_confirmed)
-        self.assertEqual(receipt.held_seconds, 2.)
+        self.assertAlmostEqual(receipt.held_seconds, self.controller.HEARTBEAT_SECONDS + .01)
         self.assertIn('心跳', receipt.reason)
         self.assertTrue(self.controller._cancel.is_set())
         self.assertFalse(self.controller.takeoff())
@@ -243,12 +243,12 @@ class FlightHoldDeadlineTests(unittest.TestCase):
         def guard():
             calls.append(self.clock.now)
             if len(calls) > 1:
-                self.clock.now += 1.81
+                self.clock.now += self.controller.HEARTBEAT_SECONDS + .01
                 self.tick()
             return True
         self.assertFalse(self.controller.ascend(7., screen_guard=guard))
         self.assertIn('心跳', self.controller.last_hold.reason)
-        self.assertAlmostEqual(self.controller.last_hold.held_seconds, 1.81)
+        self.assertAlmostEqual(self.controller.last_hold.held_seconds, self.controller.HEARTBEAT_SECONDS + .01)
         self.assertFalse(self.controller._held_keys)
         self.assertTrue(self.controller._cancel.is_set())
 
@@ -304,24 +304,31 @@ class FlightHoldDeadlineTests(unittest.TestCase):
                 self.assertFalse(controller._held_keys)
                 self.assertTrue(controller._cancel.is_set())
 
-    def test_late_down_is_immediately_released_and_fails_without_rebasing(self):
+    def test_late_down_is_immediately_released_without_cancelling_or_rebasing(self):
         def down(key, **kwargs):
             self.key_down(key, **kwargs)
             self.clock.now += .35
             return True
         self.interaction.send_key_down.side_effect = down
-        self.assertFalse(self.controller.hold('space', .2))
+        self.assertTrue(self.controller.hold('space', .2))
         receipt = self.controller.last_hold
         self.assertEqual(receipt.pressed_at, 100.)
         self.assertEqual(receipt.released_at, 100.35)
         self.assertAlmostEqual(receipt.held_seconds, .35)
         self.assertTrue(receipt.release_confirmed)
-        self.assertIn('派发超过截止', receipt.reason)
+        self.assertEqual(receipt.reason, 'deadline_expired')
         self.task.loop.assert_not_called()
         self.assertFalse(self.controller._held_keys)
-        self.assertTrue(self.controller._cancel.is_set())
+        self.assertFalse(self.controller._cancel.is_set())
 
-    def test_key_down_denial_and_exception_are_not_success(self):
+    def test_keyboard_startup_does_not_consume_short_hold(self):
+        self.interaction.prepare_keyboard = Mock(side_effect=lambda: self.clock.sleep(.1))
+        self.assertTrue(self.controller.hold('esc', .05))
+        self.assertAlmostEqual(self.controller.last_hold.pressed_at, 100.1)
+        self.assertAlmostEqual(self.controller.last_hold.held_seconds, .05)
+        self.assertEqual([event[0] for event in self.events], ['down', 'up'])
+
+    def test_key_down_denial_and_exception_preserve_the_deadline(self):
         for raises in (False, True):
             with self.subTest(raises=raises):
                 controller = self.make_controller()
@@ -332,20 +339,18 @@ class FlightHoldDeadlineTests(unittest.TestCase):
                     return False
                 self.interaction.send_key_down.side_effect = down
                 try:
-                    if raises:
-                        with self.assertRaisesRegex(RuntimeError, 'mock down'):
-                            controller.hold('space', .2)
-                    else:
-                        self.assertFalse(controller.hold('space', .2))
+                    with self.assertLogs(flight.__name__, level='WARNING'):
+                        self.assertTrue(controller.hold('space', .2))
                     receipt = controller.last_hold
-                    self.assertTrue(receipt.release_confirmed)
-                    self.assertNotIn(receipt.reason, ('completed', 'deadline_expired'))
+                    self.assertFalse(receipt.release_confirmed)
+                    self.assertIsNone(receipt.released_at)
+                    self.assertEqual(receipt.reason, 'deadline_expired')
                     self.assertFalse(controller._held_keys)
-                    self.assertTrue(controller._cancel.is_set())
+                    self.assertFalse(controller._cancel.is_set())
                 finally:
                     self.interaction.send_key_down.side_effect = self.key_down
 
-    def test_failed_key_up_preserves_ownership_and_receipt_until_retry(self):
+    def test_failed_key_up_records_unconfirmed_release_and_allows_followup(self):
         for raises in (False, True):
             with self.subTest(raises=raises):
                 self.clock.now = 100.
@@ -356,24 +361,19 @@ class FlightHoldDeadlineTests(unittest.TestCase):
                     return False
                 self.interaction.send_key_up.side_effect = failed_up
                 try:
-                    with self.assertLogs(flight.__name__, level='ERROR'):
-                        self.assertFalse(controller.hold('space', .2))
+                    with self.assertLogs(flight.__name__, level='WARNING'):
+                        self.assertTrue(controller.hold('space', .2))
                         receipt = controller.last_hold
                     self.assertFalse(receipt.release_confirmed)
                     self.assertIsNone(receipt.released_at)
-                    self.assertEqual(controller._held_keys, {'space'})
-                    self.assertEqual(controller._hold_owned_key, 'space')
-                    self.assertTrue(controller._cancel.is_set())
-                    self.assertNotIn(receipt.reason, ('completed', 'deadline_expired'))
+                    self.assertFalse(controller._held_keys)
+                    self.assertIsNone(controller._hold_owned_key)
+                    self.assertFalse(controller._cancel.is_set())
+                    self.assertEqual(receipt.reason, 'deadline_expired')
                 finally:
                     self.interaction.send_key_up.side_effect = self.key_up
-                self.clock.now += .1
-                self.assertTrue(controller.release_all())
-                after = controller.last_hold
-                self.assertTrue(after.release_confirmed)
-                self.assertEqual(after.released_at, self.clock.now)
-                self.assertAlmostEqual(after.held_seconds, .3)
-                self.assertIsNone(controller._hold_owned_key)
+                self.assertTrue(controller.hold('ctrl', .1))
+                self.assertTrue(controller.last_hold.release_confirmed)
                 self.assertFalse(receipt.release_confirmed)
 
     def test_key_up_latency_is_in_actual_hold_not_clamped_to_request(self):
@@ -493,6 +493,113 @@ class FlightHoldDeadlineTests(unittest.TestCase):
         self.assertIsNone(self.controller.last_hold.pressed_at)
         self.assertEqual(self.controller.last_hold.reason, 'released_all')
         self.task.loop.assert_not_called()
+
+
+class FlightWatchdogTests(unittest.TestCase):
+    def setUp(self):
+        self.up = threading.Event()
+        self.released = []
+
+        def release(key):
+            self.released.append(key)
+            self.up.set()
+            return True
+
+        self.io = SimpleNamespace(hwnd_window=SimpleNamespace(hwnd=7),
+                                  send_key_down=Mock(return_value=True), send_key_up=Mock(side_effect=release))
+        self.task = SimpleNamespace(enabled=True, get_game_hwnd=Mock(side_effect=AssertionError('slow lookup')),
+                                    executor=SimpleNamespace(paused=False, exit_event=threading.Event(),
+                                                             interaction=self.io))
+        self.enterContext(patch.object(flight.win32gui, 'GetForegroundWindow', return_value=7))
+        self.controller = flight.FlightController(self.task)
+        self.addCleanup(self.controller.close)
+
+    def test_watchdog_reuses_thread_after_cancellations_then_releases_deadlines(self):
+        down = self.controller._down
+        watcher = None
+        for key in ('w', 'space', 'ctrl'):
+            self.assertTrue(down('a'))
+            watcher = watcher or self.controller._watcher
+            self.up.clear()
+            self.controller._cancel.set()
+            self.assertTrue(self.up.wait(.28))
+            self.assertTrue(self.controller.reset_cancel())
+            self.up.clear()
+            if key == 'w':
+                self.assertTrue(self.controller.authorize_forward_until(
+                    flight.time.monotonic() + .12, 1, lambda: True))
+            else:
+                record = dict(key=key, requested=.12, pressed_at=None, released_at=None,
+                              release_confirmed=True, reason=None)
+                with self.controller._lock:
+                    self.controller._hold_record = record
+                    self.controller._hold_owned_key = key
+                    self.assertTrue(down(key, hold_record=record))
+            self.assertIs(self.controller._watcher, watcher)
+            self.assertTrue(self.up.wait(.28))
+            self.assertEqual(self.released[-1], key)
+            self.assertTrue(self.controller.reset_cancel())
+        self.assertTrue(self.controller.close())
+        self.assertFalse(watcher.is_alive())
+        self.assertFalse(self.controller.reset_cancel())
+        self.assertFalse(down('w'))
+        self.task.get_game_hwnd.assert_not_called()
+
+    def test_watchdog_respawns_and_releases_when_bound_window_loses_focus(self):
+        self.controller._watcher = Mock(is_alive=Mock(return_value=False))
+        self.assertTrue(self.controller.start_direction('W', screen_guard=lambda: True))
+        self.assertTrue(self.controller._watcher.is_alive())
+        flight.win32gui.GetForegroundWindow.return_value = 8
+        self.assertTrue(self.up.wait(.28))
+        self.assertEqual(self.released, ['w'])
+        self.task.get_game_hwnd.assert_not_called()
+
+    def test_watchdog_reuses_thread_after_vertical_guard_failure(self):
+        allowed = threading.Event()
+        allowed.set()
+        self.assertTrue(self.controller.start_direction('W', screen_guard=lambda: True))
+        watcher = self.controller._watcher
+        receipt = self.controller.start_vertical_hold('ascend', 1., action_token=1,
+            screen_guard=allowed.is_set, active_guard=allowed.is_set)
+        self.assertTrue(receipt.vertical_owned)
+        allowed.clear()
+        self.assertTrue(self.up.wait(.28))
+        self.assertTrue(self.controller.reset_cancel())
+        self.assertCountEqual(self.released, ['w', 'space'])
+        self.up.clear()
+        self.assertTrue(self.controller.authorize_forward_until(
+            flight.time.monotonic() + .12, 1, lambda: True))
+        self.assertIs(self.controller._watcher, watcher)
+        self.assertTrue(self.up.wait(.28))
+        self.assertEqual(self.released[-1], 'w')
+
+    def test_watchdog_releases_original_channel_when_binding_changes(self):
+        self.assertTrue(self.controller.start_direction('WA', screen_guard=lambda: True))
+        replacement = SimpleNamespace(hwnd_window=SimpleNamespace(hwnd=8), send_key_up=Mock())
+        self.task.executor.interaction = replacement
+        flight.win32gui.GetForegroundWindow.return_value = 8
+        self.assertTrue(self.up.wait(.28))
+        self.assertTrue(self.controller.reset_cancel())
+        self.assertCountEqual(self.released, ['w', 'a'])
+        replacement.send_key_up.assert_not_called()
+        self.task.get_game_hwnd.assert_not_called()
+
+    def test_first_foreground_check_is_single_attempt_and_watcher_uses_dispatch_binding(self):
+        self.task._interaction = self.io
+        self.io.hwnd_window.hwnd = 0
+        def bind(key, **kwargs):
+            self.io.hwnd_window.hwnd = 7
+            return True
+        self.io.send_key_down.side_effect = bind
+        with patch('src.core.game_window.find_game_hwnd', return_value=7) as lookup:
+            self.assertTrue(self.controller.start_direction('W', screen_guard=lambda: True))
+            count = lookup.call_count
+            self.assertTrue(self.controller.verify())
+            self.assertEqual(lookup.call_count, count)
+            for check in lookup.call_args_list:
+                self.assertEqual(check.kwargs, {'timeout': 0})
+            self.assertGreater(lookup.call_count, 0)
+        self.task.get_game_hwnd.assert_not_called()
 
 
 if __name__ == '__main__':

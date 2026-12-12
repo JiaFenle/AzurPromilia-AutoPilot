@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -20,8 +21,11 @@ namespace ApapNativeInput
         private const int INPUT_MOUSE = 0;
         private const int INPUT_KEYBOARD = 1;
         private const uint MOUSEEVENTF_MOVE = 0x0001;
+        private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_SCANCODE = 0x0008;
+        private const uint MAPVK_VK_TO_VSC_EX = 4;
+        private const int LIVE_FOCUS_POLL_MS = 20;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct RAWINPUTDEVICE
@@ -204,6 +208,130 @@ namespace ApapNativeInput
             inp[0].type = INPUT_KEYBOARD;
             inp[0].u.ki = new KEYBDINPUT { wVk = 0, wScan = (ushort)scan, dwFlags = flags, time = 0, dwExtraInfo = UIntPtr.Zero };
             SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        private struct LiveKey
+        {
+            public KEYBDINPUT Input;
+            public long Deadline;
+        }
+
+        private static KEYBDINPUT MapLiveKey(int vk)
+        {
+            uint scan = MapVirtualKeyW((uint)vk, MAPVK_VK_TO_VSC_EX);
+            uint prefix = scan >> 8;
+            if (scan == 0 || prefix == 0xE1) return new KEYBDINPUT { wVk = (ushort)vk };
+            return new KEYBDINPUT
+            {
+                wScan = (ushort)(scan & 0xFF),
+                dwFlags = KEYEVENTF_SCANCODE | (prefix == 0xE0 ? KEYEVENTF_EXTENDEDKEY : 0u)
+            };
+        }
+
+        private static bool SendLiveKey(KEYBDINPUT key, bool down)
+        {
+            if (!down) key.dwFlags |= KEYEVENTF_KEYUP;
+            INPUT[] input = { new INPUT { type = INPUT_KEYBOARD, u = new INPUTUNION { ki = key } } };
+            try { return SendInput(1, input, Marshal.SizeOf(typeof(INPUT))) == 1; }
+            catch (Exception) { return false; }
+        }
+
+        private static void ReleaseLiveKey(KEYBDINPUT key)
+        {
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                if (SendLiveKey(key, false)) break;
+            }
+        }
+
+        private static int ReleaseLiveKeys(Dictionary<int, LiveKey> held, List<int> released, long now, bool releaseAll)
+        {
+            int waitMs = LIVE_FOCUS_POLL_MS;
+            foreach (var item in held)
+            {
+                long remaining = item.Value.Deadline - now;
+                if (releaseAll || remaining <= 0)
+                {
+                    ReleaseLiveKey(item.Value.Input);
+                    released.Add(item.Key);
+                }
+                else waitMs = (int)Math.Min(waitMs, remaining);
+            }
+            foreach (int vk in released) held.Remove(vk);
+            released.Clear();
+            return held.Count > 0 ? waitMs : Timeout.Infinite;
+        }
+
+        private static int RunLive(IntPtr targetHwnd)
+        {
+            if (targetHwnd == IntPtr.Zero) return 1;
+
+            var commands = new BlockingCollection<string>(1);
+            var held = new Dictionary<int, LiveKey>();
+            var released = new List<int>();
+            var clock = Stopwatch.StartNew();
+            var reader = new Thread(() =>
+            {
+                try
+                {
+                    string line;
+                    while ((line = Console.ReadLine()) != null && line != "STOP") commands.Add(line);
+                }
+                catch (IOException) { }
+                finally { commands.CompleteAdding(); }
+            });
+            reader.IsBackground = true;
+            reader.Start();
+
+            Console.WriteLine("READY");
+            Console.Out.Flush();
+
+            try
+            {
+                int waitMs = Timeout.Infinite;
+                while (!commands.IsAddingCompleted)
+                {
+                    string line;
+                    bool hasCommand = commands.TryTake(out line, waitMs);
+                    if (commands.IsAddingCompleted) break;
+                    bool releaseAll = line == "RELEASE_ALL";
+                    waitMs = held.Count == 0 ? Timeout.Infinite : ReleaseLiveKeys(
+                        held, released, clock.ElapsedMilliseconds, releaseAll || GetForegroundWindow() != targetHwnd);
+                    if (!hasCommand || releaseAll) continue;
+
+                    string[] parts = line.Split('\t');
+                    int vk;
+                    if (parts.Length < 2 || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out vk)
+                        || vk <= 0 || vk >= 0xFF) continue;
+
+                    LiveKey lease;
+                    if (parts.Length == 2 && parts[0] == "UP")
+                    {
+                        if (held.TryGetValue(vk, out lease))
+                        {
+                            held.Remove(vk);
+                            ReleaseLiveKey(lease.Input);
+                            if (held.Count == 0) waitMs = Timeout.Infinite;
+                        }
+                        continue;
+                    }
+
+                    int ttlMs;
+                    if (parts.Length != 3 || parts[0] != "HOLD"
+                        || !int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out ttlMs)
+                        || ttlMs <= 0 || GetForegroundWindow() != targetHwnd) continue;
+
+                    bool wasHeld = held.TryGetValue(vk, out lease);
+                    if (!wasHeld) lease.Input = MapLiveKey(vk);
+                    lease.Deadline = clock.ElapsedMilliseconds + ttlMs;
+                    held[vk] = lease;
+                    if (!wasHeld) SendLiveKey(lease.Input, true);
+                    int leaseWaitMs = Math.Min(ttlMs, LIVE_FOCUS_POLL_MS);
+                    waitMs = waitMs == Timeout.Infinite ? leaseWaitMs : Math.Min(waitMs, leaseWaitMs);
+                }
+            }
+            finally { ReleaseLiveKeys(held, released, clock.ElapsedMilliseconds, true); }
+            return 0;
         }
 
         private static void SendWholeMouse(int dx, int dy, IntPtr targetHwnd)
@@ -496,7 +624,7 @@ namespace ApapNativeInput
 
         public static int Main(string[] args)
         {
-            if (args.Length < 2) { Console.Error.WriteLine("Usage: apap_input_host.exe capture <hwnd> | play <hwnd> <tsv> [split]"); return 1; }
+            if (args.Length < 2) { Console.Error.WriteLine("Usage: apap_input_host.exe capture <hwnd> | play <hwnd> <tsv> [split] | live <hwnd>"); return 1; }
             string mode = args[0].ToLowerInvariant();
             IntPtr hwnd = new IntPtr(long.Parse(args[1], CultureInfo.InvariantCulture));
             try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; } catch { }
@@ -505,6 +633,7 @@ namespace ApapNativeInput
             try
             {
                 if (mode == "capture") return RunCapture(hwnd);
+                if (mode == "live") return RunLive(hwnd);
                 if (mode == "play" && args.Length >= 3)
                 {
                     bool split = !(args.Length >= 4 && args[3] == "0");

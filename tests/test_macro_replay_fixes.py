@@ -94,6 +94,27 @@ class _SeqArrow:
 
 
 class MacroReplayFixesTests(unittest.TestCase):
+    def test_native_playback_releases_live_keys_before_start(self):
+        task = _FakeTask()
+        task.executor.hwnd = 7
+        calls = []
+
+        def release():
+            calls.append('release')
+            return False
+
+        def play(*args, **kwargs):
+            calls.append('play')
+            return True, 2, 0, .2, ''
+
+        task.executor.interaction.release_all = release
+        with patch.object(mr, '_macro_can_continue', return_value=True), \
+             patch('src.interaction.native_input.find_native_input_host', return_value=Path('host.exe')), \
+             patch('src.interaction.native_input.run_native_macro_playback', side_effect=play):
+            result = mr.run_macro_route(task, [], {'events': []}, {})
+        self.assertEqual(result['status'], 'complete')
+        self.assertEqual(calls, ['release', 'play'])
+
     def test_a_within_8deg_does_not_move_mouse(self):
         task = _FakeTask()
         seq = _SeqArrow([6.5])

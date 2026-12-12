@@ -971,9 +971,10 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             "t": gk["mount"],
         }
         actual_key = act_map.get(str(key).lower(), key)
+        duration = max(0.03, float(hold_s))
         try:
-            task.send_key_down(actual_key, activate=False)
-            time.sleep(max(0.03, float(hold_s)))
+            task.send_key_down(actual_key, activate=False, ttl_ms=math.ceil(duration * 1000))
+            time.sleep(duration)
             return True
         except Exception:
             return False
@@ -983,18 +984,22 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             except Exception:
                 pass
 
-    def _keep_walking(lease_s: float = 1.2) -> None:
-        """直通持续按住 W 奔跑：彻底绕开飞行控制器 opt-in 拒签与看门狗自动松键。"""
+    def _keep_walking(lease_s: float = 1.0) -> None:
+        """在地面守卫允许时按住或续期前进键。"""
         nonlocal is_walking
-        if callable(world_guard) and world_guard() is False:
+        if not _alive() or (callable(world_guard) and world_guard() is False):
             _stop_walking()
             return
-        if not is_walking:
-            try:
-                if task.send_key_down(fwd_key, activate=False):
-                    is_walking = True
-            except Exception:
-                pass
+        ttl_ms = math.ceil(lease_s * 1000)
+        try:
+            if is_walking:
+                renew = getattr(task.interaction, 'renew_key', None)
+                if callable(renew):
+                    renew(fwd_key, ttl_ms=ttl_ms)
+            else:
+                is_walking = task.send_key_down(fwd_key, activate=False, ttl_ms=ttl_ms)
+        except OSError as exc:
+            task.log_debug(f'前进键派发异常：{exc}')
 
     def _stop_walking() -> None:
         nonlocal is_walking
@@ -1230,7 +1235,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             held_now: list[str] = []
             try:
                 for k in keys:
-                    task.send_key_down(k, activate=False)
+                    task.send_key_down(k, activate=False, ttl_ms=max(1, math.ceil((t_end - time.perf_counter()) * 1000)))
                     held_now.append(k)
                 while time.perf_counter() < t_end:
                     if not _alive():
@@ -1661,8 +1666,9 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 if callable(world_guard) and world_guard() is False:
                     return
                 try:
-                    task.send_key_down(fwd_key, activate=False)
-                    time.sleep(max(0.06, min(0.22, float(hold_s))))
+                    duration = max(0.06, min(0.22, float(hold_s)))
+                    task.send_key_down(fwd_key, activate=False, ttl_ms=math.ceil(duration * 1000))
+                    time.sleep(duration)
                 except Exception:
                     pass
                 finally:
@@ -2979,7 +2985,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             still_locked_local = locked
             # 起步前先用 A/D 把锁定点横向居中，避免一按 W 就斜着绕圈
             _center_lockon_strafe(max_steps=2)
-            _keep_walking(max_s + 0.3)
+            _keep_walking()
             while _alive() and time.perf_counter() < t_lim:
                 time.sleep(0.14)
                 f_chk = _grab_world()

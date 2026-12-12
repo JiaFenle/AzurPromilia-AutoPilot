@@ -54,14 +54,14 @@ class MobileVerticalCoordinator:
 
         def guarded():
             now_perf = r.clock.perf_counter()
-            if (pre_brake_deadline is not None and not action.get('down_confirmed')
-                    and now_perf >= pre_brake_deadline):
+            pending = action.get('dispatch_started_at') is None
+            if pending and pre_brake_deadline is not None and now_perf >= pre_brake_deadline:
                 action['guard_failure'] = 'deferred_smooth_window_ended'
                 return False
             # 已派发的边飞边调一口气走完固定时长，不再因定位/箭头证据到期中途打断
             reason = (
                 'flight_guard' if not r._vertical_screen_guard() else
-                'evidence_deadline' if (not action.get('down_confirmed') and now_perf >= action['evidence_until']) else
+                'evidence_deadline' if pending and now_perf >= action['evidence_until'] else
                 None
             )
             if reason:
@@ -159,7 +159,7 @@ class MobileVerticalCoordinator:
         if action is not None:
             r.flight.release_all()
             receipt = r.flight.vertical_hold_snapshot(action['token'])
-            if receipt is None or not receipt.release_confirmed or getattr(r.flight, '_held_keys', None):
+            if receipt is None or getattr(r.flight, '_held_keys', None):
                 r._vertical_failure(reason)
             held_s = float(receipt.held_seconds or 0.0)
             r._fallback_vertical_to_stationary(

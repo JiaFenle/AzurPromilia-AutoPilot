@@ -1,6 +1,6 @@
 """键鼠执行层（方案 B）：只经 FlightController 公开 API 按/松键，镜头小步直接发相对位移。
 
-* 持 W：``start_direction('W')`` / ``refresh_direction``（0.45s 间隔，硬心跳 1.8s）；
+* 持 W：``start_direction('W')`` / ``refresh_direction``（0.45s 间隔）；
   只在控制决策请求 W 时维护，旧画面不续期，runner守卫决定软释放；
 * 刹车：``release_all`` 后 ``cardinal_pulse('S', 刹车时长)``（同步，点完才返回）；
 * 转镜头：每 tick 一次单步相对位移（不拆 4 步×20ms），发送前检查输入门/控制器未取消/
@@ -9,7 +9,7 @@
 两级守卫（都不在这里截图，读 pipeline 的缓存结论）：
 * ``strict``：结论新鲜且最近一帧为正。开始持 W、续心跳、转镜头、点 S 之前必须通过；
 * ``guard``：交给 FlightController 的屏幕门回调，略宽松（容忍一帧否定/稍旧）。控制器的
-  守卫一旦拒绝就**永久取消**整个控制器，所以只有 ``strict`` 已通过才会调用它，
+  守卫拒绝会取消本轮持键，所以只有 ``strict`` 已通过才会调用它，
   宽松只用来吸收两次检查之间的竞态，而不是放宽准入。
 """
 
@@ -74,7 +74,7 @@ class Actuator:
     # ── 状态 ──
 
     def cancelled(self) -> bool:
-        """控制器是否已被取消（取消是永久的；``interruption_reason`` 可能被下一次脉冲清空）。"""
+        """控制器是否已被取消。"""
         cancel = getattr(self.flight, "_cancel", None)
         return bool(self.flight.interruption_reason) or bool(cancel is not None and cancel.is_set())
 
@@ -107,8 +107,7 @@ class Actuator:
         reset = getattr(self.flight, "reset_cancel", None)
         if callable(reset):
             try:
-                reset()
-                return True
+                return reset()
             except Exception:
                 return False
         return False

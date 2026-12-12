@@ -229,14 +229,15 @@ class FlightPulseDeadlineTests(unittest.TestCase):
             return True
 
         self.interaction.send_key_down.side_effect = down
-        self.assertIsNone(self.controller.diagonal_pulse(
+        self.assertIsNotNone(self.controller.diagonal_pulse(
             'WD', .2, max_wall_seconds=.5, screen_guard=lambda: True))
         self.assertEqual(self.dispatch_deadlines[0], self.dispatch_deadlines[1])
         self.assertEqual([e[:2] for e in self.events],
                          [('down', 'w'), ('down', 'd'), ('up', 'd'), ('up', 'w')])
         self.assertAlmostEqual(self.controller.last_pulse.pressed_at, 100.)
         self.assertAlmostEqual(self.controller.last_pulse.held_seconds, .18)
-        self.assertIn('派发返回超过计划松键时限', self.controller.last_pulse.interruption_reason)
+        self.assertIsNone(self.controller.last_pulse.interruption_reason)
+        self.assertEqual(self.controller.last_pulse.timing_quality, 'schedule_deviation')
         self.assertTrue(self.controller.last_pulse.release_confirmed)
         self.task.loop.assert_not_called()
         self.assert_clean()
@@ -257,51 +258,53 @@ class FlightPulseDeadlineTests(unittest.TestCase):
         self.assertLessEqual(pulse.released_at, 100.12)
         self.assert_clean()
 
-    def test_send_return_after_planned_release_fails_and_releases_immediately(self):
+    def test_send_return_after_planned_release_releases_immediately(self):
         def down(key, **kwargs):
             self.key_down(key, **kwargs)
             self.clock.now += .13
             return True
 
         self.interaction.send_key_down.side_effect = down
-        self.assertIsNone(self.pulse())
+        self.assertIsNotNone(self.pulse())
         receipt = self.controller.last_pulse
         self.assertAlmostEqual(receipt.pressed_at, 100.)
         self.assertAlmostEqual(receipt.released_at, 100.13)
         self.assertAlmostEqual(receipt.held_seconds, .13)
-        self.assertIn('派发返回超过计划松键时限', receipt.interruption_reason)
+        self.assertIsNone(receipt.interruption_reason)
+        self.assertEqual(receipt.timing_quality, 'schedule_deviation')
         self.assertTrue(receipt.release_confirmed)
         self.task.loop.assert_not_called()
         self.assert_clean()
 
-    def test_send_crossing_hard_wall_remains_failure_and_latches_cancel(self):
+    def test_send_crossing_hard_wall_ends_press_without_latching_cancel(self):
         def down(key, **kwargs):
             self.key_down(key, **kwargs)
             self.clock.now += .51
             return True
 
         self.interaction.send_key_down.side_effect = down
-        self.assertIsNone(self.pulse())
-        self.assertEqual(self.controller.last_pulse.interruption_reason, '超过按键硬性时限')
+        self.assertIsNotNone(self.pulse())
+        self.assertIsNone(self.controller.last_pulse.interruption_reason)
+        self.assertEqual(self.controller.last_pulse.timing_quality, 'schedule_deviation')
         self.assertAlmostEqual(self.controller.last_pulse.held_seconds, .51)
         self.assertTrue(self.controller.last_pulse.release_confirmed)
-        self.assertTrue(self.controller._cancel.is_set())
+        self.assertFalse(self.controller._cancel.is_set())
         self.task.loop.assert_not_called()
         self.assert_clean()
 
-    def test_send_crossing_heartbeat_keeps_1_8s_limit_without_renewal(self):
+    def test_send_crossing_heartbeat_does_not_renew_it(self):
+        delay = self.controller.HEARTBEAT_SECONDS + .01
         def down(key, **kwargs):
             self.key_down(key, **kwargs)
-            self.clock.now += 1.81
+            self.clock.now += delay
             return True
 
         self.interaction.send_key_down.side_effect = down
-        self.assertIsNone(self.pulse())
-        self.assertEqual(self.controller.HEARTBEAT_SECONDS, 1.8)
+        self.assertIsNotNone(self.pulse())
         self.assertEqual(self.controller._verified_at, 100.)
-        self.assertIn('心跳超时', self.controller.interruption_reason)
-        self.assertTrue(self.controller._cancel.is_set())
-        self.assertAlmostEqual(self.controller.last_pulse.held_seconds, 1.81)
+        self.assertIsNone(self.controller.interruption_reason)
+        self.assertFalse(self.controller._cancel.is_set())
+        self.assertAlmostEqual(self.controller.last_pulse.held_seconds, delay)
         self.task.loop.assert_not_called()
         self.assert_clean()
 
@@ -379,33 +382,33 @@ class FlightPulseDeadlineTests(unittest.TestCase):
         self.assertTrue(self.controller.last_pulse.release_confirmed)
         self.assert_clean()
 
-    def test_send_rejection_cannot_be_accepted_as_brake(self):
+    def test_send_rejection_is_logged_without_skipping_paired_release(self):
         self.interaction.send_key_down.return_value = False
         self.interaction.send_key_down.side_effect = None
-        self.assertIsNone(self.pulse())
-        self.assertIn('派发被拒绝', self.controller.last_pulse.interruption_reason)
+        with self.assertLogs(flight.__name__, level='WARNING'):
+            self.assertIsNotNone(self.pulse())
+        self.assertIsNone(self.controller.last_pulse.interruption_reason)
         self.interaction.send_key_up.assert_called_once_with('s')
         self.assert_clean()
 
-    def test_send_exception_releases_and_propagates(self):
+    def test_send_exception_is_logged_without_skipping_paired_release(self):
         self.interaction.send_key_down.side_effect = RuntimeError('fake send failed')
-        with self.assertRaisesRegex(RuntimeError, 'fake send failed'):
-            self.pulse()
+        with self.assertLogs(flight.__name__, level='ERROR'):
+            self.assertIsNotNone(self.pulse())
         self.interaction.send_key_up.assert_called_once_with('s')
-        self.assertIn('脉冲异常', self.controller.last_pulse.interruption_reason)
+        self.assertIsNone(self.controller.last_pulse.interruption_reason)
         self.assert_clean()
 
-    def test_failed_release_preserves_ownership_for_cleanup_retry(self):
+    def test_failed_release_preserves_diagnostics_and_allows_next_pulse(self):
         self.interaction.send_key_up.side_effect = None
         self.interaction.send_key_up.return_value = False
-        with self.assertLogs(flight.__name__, level='ERROR'):
-            self.assertIsNone(self.pulse())
-        self.assertEqual(self.controller._held_keys, {'s'})
+        with self.assertLogs(flight.__name__, level='WARNING'):
+            self.assertIsNotNone(self.pulse())
         self.assertFalse(self.controller.last_pulse.release_confirmed)
         self.assertIsNone(self.controller.last_pulse.released_at)
-        self.assertTrue(self.controller._cancel.is_set())
+        self.assertFalse(self.controller._cancel.is_set())
         self.interaction.send_key_up.side_effect = self.key_up
-        self.assertTrue(self.controller.release_all())
+        self.assertTrue(self.pulse().release_confirmed)
         self.assert_clean()
 
     def test_w_to_s_does_not_create_w_motion_and_following_hold_keeps_own_deadline(self):

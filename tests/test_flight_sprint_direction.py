@@ -204,8 +204,8 @@ class SprintDirectionTests(unittest.TestCase):
         self.clock.now = 101.6
         self.tick()
         self.assertTrue(self.controller.forward_held)
-        self.clock.now = 101.9
-        self.assertFalse(self.sprint(102.5))
+        self.clock.now = 100. + self.controller.HEARTBEAT_SECONDS + .01
+        self.assertFalse(self.sprint(self.clock.now + .6))
         self.assertFalse(self.controller.forward_held)
         self.assertIn('心跳', self.controller.interruption_reason)
 
@@ -217,7 +217,7 @@ class SprintDirectionTests(unittest.TestCase):
         guard = Mock(return_value=True)
         self.assertFalse(self.sprint(101.5, guard=guard))
         guard.assert_not_called()
-        self.clock.now = 101.9
+        self.clock.now = 100. + self.controller.HEARTBEAT_SECONDS + .01
         self.controller.sprint_snapshot()
         self.assertFalse(self.controller.forward_held)
         self.assertIn('心跳', self.controller.interruption_reason)
@@ -372,7 +372,7 @@ class SprintDirectionTests(unittest.TestCase):
                 self.assertNotIn('shift', self.controller._held_keys)
                 self.controller.release_all()
 
-    def test_release_failure_keeps_ownership_tail_and_failcloses(self):
+    def test_release_failure_records_unconfirmed_tail_and_preserves_w(self):
         for raises in (False, True):
             with self.subTest(raises=raises):
                 self.clock.now = 100.
@@ -388,22 +388,22 @@ class SprintDirectionTests(unittest.TestCase):
                 self.interaction.send_key_up.side_effect = fail_up
                 try:
                     self.clock.now = 101.1
-                    with self.assertLogs(flight.__name__, level='ERROR'):
+                    with self.assertLogs(flight.__name__, level='WARNING'):
                         self.tick()
                         receipt = self.controller.sprint_snapshot()
                     self.assertFalse(receipt.release_confirmed)
                     self.assertIsNone(receipt.released_at)
-                    self.assertTrue(receipt.sprint_owned)
+                    self.assertFalse(receipt.sprint_owned)
                     self.assertTrue(receipt.late)
-                    self.assertTrue(self.controller._cancel.is_set())
-                    self.assertNotIn('w', self.controller._held_keys)
+                    self.assertFalse(self.controller._cancel.is_set())
+                    self.assertIn('w', self.controller._held_keys)
                 finally:
                     self.interaction.send_key_up.side_effect = self.key_up
                 self.clock.now = 101.2
                 self.assertTrue(self.controller.release_all())
-                self.assertEqual(self.controller.sprint_snapshot().released_at, 101.2)
+                self.assertIsNone(self.controller.sprint_snapshot().released_at)
                 motion = self.controller.drain_direction_motion()
-                self.assertAlmostEqual(sum(item.held_seconds for item in motion), 1.1)
+                self.assertAlmostEqual(sum(item.held_seconds for item in motion), 1.2)
                 self.assertTrue(motion[-1].release_confirmed)
                 self.assertFalse(self.sprint(102.))
 
@@ -423,15 +423,12 @@ class SprintDirectionTests(unittest.TestCase):
                     return False
                 self.interaction.send_key_down.side_effect = down
                 try:
-                    if mode == 'exception':
-                        with self.assertRaisesRegex(RuntimeError, 'mock key down'):
-                            self.sprint()
-                    else:
-                        self.assertFalse(self.sprint())
+                    self.assertEqual(self.sprint(), mode != 'late')
+                    self.clock.now = 101.1
                     receipt = self.controller.sprint_snapshot()
                     self.assertEqual(receipt.pressed_at, 100.)
-                    self.assertTrue(receipt.release_confirmed)
-                    self.assertEqual(self.controller._cancel.is_set(), mode != 'late')
+                    self.assertEqual(receipt.release_confirmed, mode == 'late')
+                    self.assertFalse(self.controller._cancel.is_set())
                 finally:
                     self.interaction.send_key_down.side_effect = self.key_down
                 self.controller.release_all()

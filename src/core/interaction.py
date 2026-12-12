@@ -1,7 +1,7 @@
 """输入交互基类。
 
 职责：面向游戏窗口的**底层输入通道**——鼠标消息（PostMessage 后台点击）、
-键盘（前台 pynput）、以及大地图的光标停放。
+键盘（前台原生主机或 pynput）、以及大地图的光标停放。
 
 坐标系约定：``click`` / ``mouse_*`` 收到的 x/y 均为**游戏客户区像素**。
 键盘输入依赖窗口处于前台；``send_key_down(activate=True)`` 会先尝试把窗口
@@ -21,6 +21,7 @@ from pynput.keyboard import Controller, Key, KeyCode
 
 from src.core.game_window import find_game_hwnd
 from src.core.logger import Logger
+from src.interaction.native_input import NativeLiveKeyboard
 
 logger = Logger.get_logger(__name__)
 
@@ -47,16 +48,15 @@ class _HwndWindowStub:
 
 
 class NativeInteraction:
-    """基于 Windows PostMessage 与 pynput 的游戏输入交互层。"""
+    """游戏窗口消息与前台键盘交互层。"""
 
     def __init__(self, hwnd: int | None = None, *, keyboard=None):
         self._hwnd = hwnd or 0
         self.hwnd_window = _HwndWindowStub(self._hwnd)
         self.keyboard = keyboard if keyboard is not None else Controller()
+        self._live = NativeLiveKeyboard() if keyboard is None else None
         self._input_lock = threading.RLock()
         self._pressed_buttons = {}
-        # 已成功按下的按键计数（规范化身份 -> 次数）；松键只释放按下过的键，
-        # 避免向别的应用发送未配对的释放事件。
         self._pressed_keys: dict[str, int] = {}
         self._pressed_objects: dict[str, Any] = {}
 
@@ -174,7 +174,7 @@ class NativeInteraction:
             wparam = (int(delta) & 0xFFFF) << 16
             return self.post(win32con.WM_MOUSEWHEEL, wparam, self._make_lparam(x, y))
 
-    # ── 键盘（前台 pynput）+ 鼠标侧键（mouse_event）────────
+    # ── 前台键盘和鼠标侧键 ───────────────────────────────
 
     _MOUSE_XBUTTON_DATA = {"xbutton1": 0x0001, "xbutton2": 0x0002}
     _MOUSEEVENTF_XDOWN = 0x0080
@@ -203,76 +203,133 @@ class NativeInteraction:
         character = getattr(converted, "char", None)
         return str(character if character is not None else converted).lower()
 
-    def send_key_down(self, key: Any, activate: bool = True) -> bool:
-        """按下按键（支持键盘键及鼠标侧键 xbutton1/xbutton2）。
+    @staticmethod
+    def _virtual_key(key):
+        if isinstance(key, Key):
+            return key.value.vk
+        if isinstance(key, KeyCode):
+            if key.vk is not None:
+                return key.vk
+            key = key.char
+        if isinstance(key, str) and len(key) == 1:
+            if key.isascii() and key.isalnum():
+                return ord(key.upper())
+            code = win32api.VkKeyScan(key)
+            if 0 <= code < 255:
+                return code
+        return None
 
-        Args:
-            key: 键名（``"w"`` / ``"space"`` / ``"lshift"`` / ``"xbutton1"`` …）。
-            activate: 为 True 时先确保窗口在前台（失败返回 False）；
-                调用方若已自行验证前台，可传 False 跳过检查。
+    def prepare_keyboard(self):
+        if self._live is None:
+            return
+        with self._input_lock:
+            if not self._hwnd or not win32gui.IsWindow(self._hwnd):
+                self._hwnd = find_game_hwnd(timeout=0) or 0
+                self.hwnd_window.hwnd = self._hwnd
+            if self._live.hwnd != self._hwnd:
+                if self._live.hwnd:
+                    self.close()
+                if self._hwnd:
+                    self._live.start(self._hwnd)
 
-        Returns:
-            bool: 是否成功发送。
-        """
+    def send_key_down(self, key: Any, activate: bool = True, *, ttl_ms: int = 1000) -> bool:
         if activate and not self.in_foreground() and not self.activate():
             logger.warning("按键按下被拒绝：窗口未能置前 key=%s", key)
             return False
         xb = self._mouse_xbutton(key)
+        identity = self._key_identity(key)
         with self._input_lock:
-            try:
-                if xb is not None:
-                    win32api.mouse_event(self._MOUSEEVENTF_XDOWN, 0, 0, self._MOUSE_XBUTTON_DATA[xb], 0)
-                    pressed_obj: Any = xb
-                else:
-                    pressed_obj = convert_key(key)
-                    self.keyboard.press(pressed_obj)
-            except Exception as e:
-                logger.warning("按键按下失败 key=%s: %s", key, e)
-                return False
-            identity = self._key_identity(key)
+            pressed_obj = xb or convert_key(key)
+            if self._live:
+                self.prepare_keyboard()
+                if xb is None and self._live.active:
+                    pressed_obj = self._virtual_key(pressed_obj) or pressed_obj
+                if not self._hwnd or win32gui.GetForegroundWindow() != self._hwnd:
+                    return False
+            if identity in self._pressed_objects:
+                pressed_obj = self._pressed_objects[identity]
             self._pressed_keys[identity] = self._pressed_keys.get(identity, 0) + 1
             self._pressed_objects[identity] = pressed_obj
-            return True
+            try:
+                if isinstance(pressed_obj, int):
+                    if self._pressed_keys[identity] > 1:
+                        return True
+                    sent = self._live.send(f'HOLD\t{pressed_obj}\t{max(1, int(ttl_ms))}')
+                elif xb is not None:
+                    sent = win32api.mouse_event(self._MOUSEEVENTF_XDOWN, 0, 0, self._MOUSE_XBUTTON_DATA[xb], 0)
+                else:
+                    sent = self.keyboard.press(pressed_obj)
+                if sent is not False:
+                    return True
+            except Exception as e:
+                logger.warning("按键按下失败 key=%s: %s", key, e)
+            self.send_key_up(key)
+            return False
+
+    def renew_key(self, key: Any, ttl_ms: int = 1000) -> bool:
+        with self._input_lock:
+            pressed_obj = self._pressed_objects.get(self._key_identity(key))
+            if isinstance(pressed_obj, int):
+                return self._live.send(f'HOLD\t{pressed_obj}\t{max(1, int(ttl_ms))}')
+            return pressed_obj is not None
 
     def send_key_up(self, key: Any) -> bool:
         """松开按键；只释放确实按下过的键（配对保护）。"""
         identity = self._key_identity(key)
-        xb = self._mouse_xbutton(key)
         with self._input_lock:
-            if self._pressed_keys.get(identity, 0) <= 0:
+            if identity not in self._pressed_keys:
                 return True
-            try:
-                if xb is not None:
-                    win32api.mouse_event(self._MOUSEEVENTF_XUP, 0, 0, self._MOUSE_XBUTTON_DATA[xb], 0)
-                else:
-                    self.keyboard.release(convert_key(key))
-            except Exception as e:
-                logger.warning("按键松开失败 key=%s: %s", key, e)
-                return False
+            pressed_obj = self._pressed_objects[identity]
             self._pressed_keys[identity] -= 1
-            if self._pressed_keys[identity] <= 0:
+            if not self._pressed_keys[identity]:
                 del self._pressed_keys[identity]
-                self._pressed_objects.pop(identity, None)
-            return True
+                del self._pressed_objects[identity]
+            if isinstance(pressed_obj, int):
+                return identity in self._pressed_keys or self._live.send(f'UP\t{pressed_obj}')
+            for _ in range(4):
+                try:
+                    if identity in self._MOUSE_XBUTTON_DATA:
+                        sent = win32api.mouse_event(self._MOUSEEVENTF_XUP, 0, 0, self._MOUSE_XBUTTON_DATA[identity], 0)
+                    else:
+                        sent = self.keyboard.release(pressed_obj)
+                    if sent is not False:
+                        return True
+                except Exception:
+                    continue
+            logger.warning("按键松开未确认 key=%s", key)
+            return False
 
     def release_all(self) -> bool:
-        """Best-effort owned cleanup; unsuccessful records remain retryable."""
+        """先通知实时主机释放，再逐一处理其他通道持有的键。"""
         with self._input_lock:
             ok = True
+            if self._live and self._live.active:
+                ok = self._live.send('RELEASE_ALL')
             for identity, count in tuple(self._pressed_keys.items()):
                 key = self._pressed_objects[identity]
+                if isinstance(key, int):
+                    del self._pressed_keys[identity]
+                    del self._pressed_objects[identity]
+                    continue
                 for _ in range(count):
                     if not self.send_key_up(key):
                         ok = False
-                        break
             for button, (x, y) in tuple(self._pressed_buttons.items()):
                 if not self.mouse_up(x, y, button):
                     ok = False
             return ok
 
-    def key_press(self, key: Any, down_time: float = 0.02) -> bool:
+    def close(self) -> bool:
+        with self._input_lock:
+            try:
+                return self.release_all()
+            finally:
+                if self._live:
+                    self._live.close()
+
+    def key_press(self, key: Any, down_time: float = 0.02, *, activate: bool = True) -> bool:
         """单击一次（按下 → 短暂停顿 → 松开）。"""
-        if not self.send_key_down(key):
+        if not self.send_key_down(key, activate=activate, ttl_ms=round(down_time * 1000)):
             return False
         try:
             if down_time > 0:

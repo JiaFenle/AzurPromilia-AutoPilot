@@ -580,6 +580,10 @@ def run_macro_route(task, route, macro_track: dict, report: dict) -> dict:
                 )
 
             report['motion_model'] = 'macro_track_v5: native-csharp-host accel-restored + world guard + passive trace'
+            try:
+                interaction.release_all()
+            except Exception as exc:
+                task.log_info(f'宏回放前释放实时按键异常：{exc}')
             ok, n_exec, n_f, n_elapsed, abort_reason = run_native_macro_playback(
                 game_hwnd, scaled_rows, _guard_ok, on_loot=_on_loot, split=not accel_ok,
             )
