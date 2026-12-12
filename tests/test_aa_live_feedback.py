@@ -5,15 +5,17 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from src.autopilot.aa_brain import AABrain
 from src.autopilot.aa_runner import AAPatrolRunner
+from src.autopilot.actuator import Actuator
 from src.autopilot.brain import ALIGN, CRUISE, FAILED, PIVOT, BrainConfig, Command, Waypoint
 from src.autopilot.estimator import NavState
 from src.autopilot.guidance import GuidanceConfig
 from src.autopilot.pipeline import GuardState
 from tests.test_autopilot_runtime import FakeClock
+from src.interaction import flight
 
 
 def state(now, *, camera=0., arrow=0., captured=None, holding=False):
@@ -23,9 +25,85 @@ def state(now, *, camera=0., arrow=0., captured=None, holding=False):
                     arrow_sigma=2.)
 
 
+class AAVerticalCompletionTests(unittest.TestCase):
+    def test_running_vertical_keeps_screen_guard_after_admission_deadline(self):
+        runner = AAPatrolRunner.__new__(AAPatrolRunner)
+        runner.clock = FakeClock()
+        runner._vertical_screen_guard = Mock(return_value=True)
+        action = runner._vertical = dict(evidence_until=100.4)
+        guard = runner._vertical_coord().build_active_guard(action, pre_brake_deadline=100.2)
+        self.assertTrue(guard())
+        action['dispatch_started_at'] = runner.clock.monotonic()
+        runner.clock.t += .5
+        self.assertTrue(guard())
+        runner._vertical_screen_guard.return_value = False
+        self.assertFalse(guard())
+        self.assertEqual(action['guard_failure'], 'flight_guard')
+
+    def test_actuator_returns_controller_reset_result(self):
+        owner = SimpleNamespace(enabled=True, executor=SimpleNamespace(paused=False))
+        controller = SimpleNamespace(reset_cancel=Mock(return_value=False))
+        actuator = Actuator(owner, controller, lambda: True)
+        self.assertFalse(actuator._soft_reset_cancel())
+        controller.reset_cancel.return_value = True
+        self.assertTrue(actuator._soft_reset_cancel())
+
+    def test_ascent_and_descent_keep_forward_held_after_post_confirmation(self):
+        for direction, key, sign in (('ascend', 'space', 1), ('descend', 'ctrl', -1)):
+            for confirmed in (True, False):
+                with self.subTest(direction=direction, release_confirmed=confirmed):
+                    clock = FakeClock()
+                    io = SimpleNamespace(send_key_down=Mock(return_value=True), renew_key=Mock(return_value=True),
+                                         send_key_up=Mock(side_effect=lambda pressed: pressed == 'w' or confirmed))
+                    owner = SimpleNamespace(enabled=True, log_info=Mock(), _patrol_altitude_done=set(),
+                                            executor=SimpleNamespace(paused=False, interaction=io))
+                    with (patch.object(flight, 'game_input_allowed', return_value=True),
+                          patch.object(flight.time, 'monotonic', clock.monotonic)):
+                        controller = flight.FlightController(owner)
+                        controller._watcher = Mock()
+                        self.addCleanup(controller.close)
+                        actuator = Actuator(owner, controller, lambda: True, clock=clock,
+                                            input_allowed=lambda _: True)
+                        self.assertTrue(actuator.hold(clock.t))
+                        self.assertEqual(controller._direction, 'W')
+                        clock.t += .45 + .001
+                        self.assertTrue(actuator.hold(clock.t))
+                        io.renew_key.assert_called_once_with('w', ttl_ms=1000)
+                        receipt = controller.start_vertical_hold(direction, .12, action_token=1,
+                            screen_guard=lambda: True, active_guard=lambda: True, guard_after_release=True)
+                        self.assertTrue(receipt.vertical_owned)
+                        clock.t = receipt.deadline
+                        controller.vertical_hold_snapshot(1)
+                        clock.t += .05
+                        runner = AAPatrolRunner.__new__(AAPatrolRunner)
+                        runner.clock, runner.task, runner.flight, runner.act = clock, owner, controller, actuator
+                        runner.brain = SimpleNamespace(phase=CRUISE)
+                        runner.guard = SimpleNamespace(verdict=lambda: SimpleNamespace(stamp=clock.t))
+                        runner._control_frame_stamp = clock.t
+                        runner._terrain_alt = None
+                        runner._vertical_screen_guard = lambda: True
+                        runner._renew_vertical_evidence = Mock()
+                        runner._live_vertical_evidence = Mock(return_value=None)
+                        runner._publish_deferred_passes = Mock()
+                        runner._event = Mock()
+                        record = dict(hold_receipt={'direction_epoch': receipt.direction_epoch})
+                        runner._vertical = dict(token=1, epoch=1, cursor=0, seconds=sign * .12, record=record,
+                            evidence_until=clock.t + 1., pause=None, release_seen_at=clock.t - .01,
+                            is_terrain_boost=True)
+                        runner._poll_vertical(clock.t, None)
+                        self.assertTrue(actuator.holding)
+                        self.assertEqual(controller._direction_epoch, receipt.direction_epoch)
+                        self.assertIsNone(controller._vertical_tail)
+                        self.assertEqual(record['status'], 'completed')
+                        self.assertEqual(record['release_confirmed'], confirmed)
+                        io.send_key_up.assert_called_once_with(key)
+                        self.assertEqual(io.send_key_down.call_args_list, [
+                            call('w', activate=False, ttl_ms=1000), call(key, activate=False, ttl_ms=120)])
+
+
 class AAFeedbackTests(unittest.TestCase):
     def brain(self):
-        return AABrain([Waypoint(100., 0., 10.)], BrainConfig(), GuidanceConfig(), now=0.)
+        return AABrain([Waypoint(100., 0., 10.)], BrainConfig(units=2.), GuidanceConfig(units=2.), now=0.)
 
     def test_measured_arrow_cannot_be_bypassed_by_predicted_alignment(self):
         brain = self.brain()
@@ -48,13 +126,14 @@ class AAFeedbackTests(unittest.TestCase):
         brain._aligned_since = 0.
         brain.tick(.2, state(.2), [])
         self.assertEqual(brain.phase, CRUISE)
-        for captured in (-1., 2.):
+        for captured in (-2., 2.):
             with self.subTest(captured=captured):
                 brain = self.brain()
                 brain._aligned_since = 0.
                 brain.tick(.2, state(.2, captured=captured), [])
                 deadline = brain._alignment_deadline
-                self.assertEqual(brain.phase, ALIGN)
+                self.assertEqual(brain.phase, PIVOT)
+                self.assertTrue(brain.tick(.3, state(.3, captured=captured), []).hold)
                 brain._set(ALIGN, .5)
                 result = brain.tick(deadline + .01, state(deadline+.01, captured=0.), [])
                 self.assertEqual(brain.phase, ALIGN)
@@ -89,7 +168,7 @@ class AAFeedbackTests(unittest.TestCase):
     def test_alignment_burst_and_displacement_are_bounded(self):
         brain = self.brain()
         brain.note_yaw(1350, 15.)
-        cmd = brain.tick(.1, state(.1, camera=110., arrow=110.), [])
+        cmd = brain.tick(.1, state(.1, camera=110., arrow=110., holding=True), [])
         self.assertEqual(brain.phase, PIVOT)
         self.assertEqual(cmd.yaw_pixels, 0)
         self.assertTrue(cmd.hold)
@@ -165,7 +244,8 @@ class AAFeedbackTests(unittest.TestCase):
                     cmd = brain.tick(at, replace(state(at, camera=277., arrow=354.),
                                         position=(111., 0.) if mode == 'drift' else (90., 0.)), fixes)
                 if brain.phase != FAILED:
-                    cmd = brain.tick(2.71, replace(state(2.71), position=(90., 0.)), [])
+                    at = brain._reconfirm['deadline'] + .01
+                    cmd = brain.tick(at, replace(state(at), position=(90., 0.)), [])
                 self.assertEqual(cmd.request, 'fail')
                 self.assertFalse(cmd.hold)
                 self.assertEqual(cmd.yaw_pixels, 0)
@@ -193,7 +273,7 @@ class AAFeedbackTests(unittest.TestCase):
         arrows = [(1.+k*.1, (359.+k*.5)%360., 2.) for k in range(5)]
         fixes = [dict(source='sift', captured_at=1.+k*.2, position=(0., 0.), sigma=1.) for k in range(3)]
         self.assertIsNotNone(aa_stationary_evidence(1.4, 1., arrows, fixes, 1.))
-        for bad in ([(t, h, 8.) for t, h, _ in arrows],
+        for bad in ([(t, h, 9.) for t, h, _ in arrows],
                     [(t, k*15., s) for k, (t, _, s) in enumerate(arrows)],
                     [(t, float('nan'), s) for t, _, s in arrows],
                     [(t+1., h, s) for t, h, s in arrows]):
@@ -211,7 +291,8 @@ class AAFeedbackTests(unittest.TestCase):
             self.assertFalse(cmd.hold)
             self.assertEqual(cmd.yaw_pixels, 0)
             self.assertIsNotNone(brain._reconfirm)
-        cmd = brain.tick(2.71, replace(state(2.71, holding=True), position=(90., 0.)), [])
+        at = brain._reconfirm['deadline'] + .01
+        cmd = brain.tick(at, replace(state(at, holding=True), position=(90., 0.)), [])
         self.assertEqual(cmd.request, 'fail')
         self.assertFalse(cmd.hold)
 
@@ -220,7 +301,9 @@ class AAFeedbackTests(unittest.TestCase):
         runner = AAPatrolRunner.__new__(AAPatrolRunner)
         runner.clock = clock
         runner.settled_course_enabled = False
-        runner.brain = SimpleNamespace(cursor=1)
+        runner.task = SimpleNamespace()
+        runner.brain = SimpleNamespace(cursor=1, target=None)
+        runner._vcoord = Mock()
         runner.est = SimpleNamespace(heading=SimpleNamespace(holding=held), on_mouse=Mock(), on_hold=Mock())
         runner._event = Mock()
         order = []
@@ -236,10 +319,10 @@ class AAFeedbackTests(unittest.TestCase):
 
     def test_existing_hold_renews_before_yaw_but_new_w_still_starts_after_yaw(self):
         runner, order = self.runner()
-        runner._actuate(100., None, Command(hold=True, yaw_pixels=13))
+        runner._actuate(100., state(100., holding=True), Command(hold=True, yaw_pixels=13))
         self.assertEqual(order[:2], ['renew', 'yaw'])
         runner, order = self.runner(held=False)
-        runner._actuate(100., None, Command(hold=True, yaw_pixels=13))
+        runner._actuate(100., state(100.), Command(hold=True, yaw_pixels=13))
         self.assertEqual(order[:2], ['yaw', 'start'])
 
     def test_reconfirm_command_actuation_releases_w_and_resets_old_course_epoch(self):
@@ -253,7 +336,7 @@ class AAFeedbackTests(unittest.TestCase):
         runner.act.brake = Mock(return_value=True)
         runner.brake_seconds = .1
         cmd = Command(hold=False, brake=True)
-        runner._actuate(.2, None, cmd)
+        runner._actuate(.2, state(.2, holding=True), cmd)
         self.assertEqual(order, [])  # 未在释放前续持W或再转镜头。
         runner.act.brake.assert_called_once()
         self.assertFalse(runner.est.heading.holding)
@@ -304,13 +387,13 @@ class AAFeedbackTests(unittest.TestCase):
         rows = [dict(type='meta', units=3.2768, speed=29.72, departure=[0., 0.],
                      waypoints=[dict(x=100., y=0., radius=10.)]),
                 dict(type='event', event='pivot_start', at=0., cursor=0)]
-        for at, x in ((0., 0.), (3.43, 84.2)):
+        for at, x in ((0., 0.), (3.43, 130.)):
             rows.append(dict(type='tick', t=at, stamp=at, x=x, y=0., vx=20., vy=0., sigma=1.,
                 speed=20., camera=277.267, camera_sigma=2., character=354., character_sigma=2.,
                 turn_rate=90., gain=1., ppd=15., holding=True,
                 arrow=dict(heading=353.987, sigma_deg=2., reason=''), fix=None))
         rows.append(dict(type='event', event='aa_pivot_unconfirmed', at=3.43, cursor=0,
-                         distance_m=25.7, gap=76.72))
+                         distance_m=130./3.2768, gap=76.72))
         with TemporaryDirectory() as directory:
             path = Path(directory)/'trace.jsonl'
             raw = '\n'.join(json.dumps(row) for row in rows).encode()
@@ -330,14 +413,15 @@ class AAFeedbackTests(unittest.TestCase):
         rows = [dict(type='meta', units=1., speed=9., departure=[0., 0.],
                      waypoints=[dict(x=100., y=0., radius=10.)]),
                 dict(type='event', event='aa_pivot_reconfirm_start', at=0., cursor=0)]
-        for at in (0., .1, .3, .5, .7, 2.55):
+        timeout = AABrain.RECONFIRM_MAX_S + .05
+        for at in (0., .1, .3, .5, .7, timeout):
             rows.append(dict(type='tick', t=at, stamp=at, x=1., y=0., vx=0., vy=0., sigma=1.,
                 speed=0., camera=277., camera_sigma=2., character=354., character_sigma=2.,
                 turn_rate=90., gain=1., ppd=15., holding=at == 0.,
                 arrow=dict(heading=354., sigma_deg=2., reason=''),
                 fix=dict(captured_at=at, accepted=False, reason='query_mask_too_small',
                          keypoints=0, backend='sift')))
-        rows.append(dict(type='event', event='aa_pivot_recovery_failed', at=2.55, cursor=0))
+        rows.append(dict(type='event', event='aa_pivot_recovery_failed', at=timeout, cursor=0))
         with TemporaryDirectory() as directory:
             path = Path(directory)/'trace.jsonl'
             raw = '\n'.join(json.dumps(row) for row in rows).encode()
@@ -352,7 +436,8 @@ class AAFeedbackTests(unittest.TestCase):
 
     def test_reconfirm_failure_diagnostics_distinguish_timeout_and_drift(self):
         brain = self.exhaust()
-        cmd = brain.tick(2.71, replace(state(2.71), position=(90., 0.)), [])
+        at = brain._reconfirm['deadline'] + .01
+        cmd = brain.tick(at, replace(state(at), position=(90., 0.)), [])
         failure = next(e for e in reversed(brain.events) if e['event'] == 'aa_pivot_recovery_failed')
         self.assertEqual(failure['code'], 'reconfirm_timeout')
         self.assertTrue(failure['diagnostics']['gates']['drift'])
@@ -366,7 +451,7 @@ class AAFeedbackTests(unittest.TestCase):
 
     def test_stationary_diagnostics_report_all_evidence_gates_without_relaxation(self):
         from src.autopilot.camera_course import aa_stationary_evidence
-        arrows = [(1.+k*.1, 10.+k*10., 5.) for k in range(5)]
+        arrows = [(1.+k*.1, 10.+k*10., 9.) for k in range(5)]
         fixes = [dict(source='sift', captured_at=1.+k*.2, position=(k*3., 0.), sigma=4.) for k in range(3)]
         diagnostics = {}
         self.assertIsNone(aa_stationary_evidence(1.4, 1., arrows, fixes, 1., diagnostics=diagnostics))
@@ -473,7 +558,6 @@ class AAFeedbackTests(unittest.TestCase):
         runner = self.reconfirm_runner()
         runner.est = NavEstimator(EstimatorConfig(units=runner.units, speed=29.72,
             camera_course_sync=True), (90., 0.), 1., .2, camera_yaw=277.)
-        # 松键后仍带旧速度；没有VO或新SIFT时，2.5s内不会自行低于停稳门。
         runner.est.pos.latest.x[2] = 9.
         runner.brain._reconfirm['released_since'] = None
         runner.brain._reconfirm['quiet_since'] = None
@@ -535,7 +619,8 @@ class AAFeedbackTests(unittest.TestCase):
             self.assertIsNone(brain._reconfirm['quiet_since'])
             self.assertEqual(brain._reconfirm['released_since'], .3)
             self.assertFalse(brain._reconfirm['diagnostics']['gates']['stop_speed'])
-        cmd = brain.tick(2.71, replace(state(2.71), position=(90., 0.), speed=9.), [])
+        at = brain._reconfirm['deadline'] + .01
+        cmd = brain.tick(at, replace(state(at), position=(90., 0.), speed=9.), [])
         self.assertEqual(cmd.request, 'fail')
         self.assertFalse(cmd.hold)
         self.assertEqual(brain._recovery_deadline, hard)
@@ -555,8 +640,8 @@ class AAFeedbackTests(unittest.TestCase):
             self.assertFalse(runner._on_fix(result))
             fused.assert_not_called()
         self.assertEqual(runner.brain._recovery_deadline, hard)
-        self.assertEqual(AABrain.RECONFIRM_MAX_S, 2.5)
-        self.assertEqual(AABrain.RECOVERY_MAX_S, 9.)
+        self.assertEqual(recovery['deadline'], recovery['started'] + AABrain.RECONFIRM_MAX_S)
+        self.assertEqual(hard, recovery['started'] + AABrain.RECOVERY_MAX_S)
 
     def test_short_positive_window_does_not_hide_aging_input_heartbeat(self):
         runner, _ = self.runner()
@@ -569,7 +654,7 @@ class AAFeedbackTests(unittest.TestCase):
         runner.clock.t = 101.4
         runner.guard.update(101.3, 'world', 'airborne')
         runner.clock.t = 101.95  # 源已过0.6秒；last_fresh只过0.55秒。
-        runner.act.heartbeat_snapshot = lambda: {'heartbeat_age': 1.3}
+        runner.act.heartbeat_snapshot = lambda: {'heartbeat_age': runner.GUARD_STALE_RELEASE + .1}
         runner._guard_check(runner.clock.t)
         runner._release.assert_called_once_with(runner.clock.t, 'aa_renewal_stale')
 

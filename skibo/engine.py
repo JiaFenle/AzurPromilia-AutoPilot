@@ -602,7 +602,7 @@ class EngineRuntime:
             self._accumulated += max(0.0, (time.monotonic() - self._running_since)) if self._running_since is not None else 0.0
             self._running_since = None
             if not completed:
-                raise RuntimeError('任务仍在停止或输入释放未确认；禁止重新启动')
+                raise RuntimeError('任务线程仍在运行或截图资源尚未关闭，请稍后重试')
             if egg_run is not None:
                 if getattr(self.task, '_egg_thief_once', None) is egg_run:
                     self.task._egg_thief_once = None
@@ -717,10 +717,11 @@ class EngineRuntime:
             if runner is not None:
                 completed = runner.stop()
                 if not completed:
-                    logger.error('engine shutdown: task/input cleanup not confirmed')
+                    logger.error('engine shutdown: task or capture cleanup pending')
         except Exception:
             logger.exception('engine shutdown error')
-        for close in (manual[1] if manual else None, recording[1] if recording else None,
+        interaction = getattr(task, '_interaction', None)
+        for close in (getattr(interaction, 'close', None), manual[1] if manual else None, recording[1] if recording else None,
                       panic.stop if panic else None, start_hk.stop if start_hk else None):
             if close is not None:
                 try:

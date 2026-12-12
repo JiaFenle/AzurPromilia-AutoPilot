@@ -807,6 +807,55 @@ class TaskIntegrationTests(unittest.TestCase):
         task._minimap_matcher.locate.assert_not_called()
         self.assertGreater(flight.position.x, 45.)
 
+    def smooth_altitude_fixture(self, seconds):
+        task, controller, learning, flight, origin, route = self.route_fixture()
+        task.config.update({SCHEME_CONFIG_KEY: module.SCHEME_LEGACY, '小地图可信分数': .6, '小地图警戒分数': .5})
+        task._minimap_matcher.locate.side_effect = lambda frame, **kwargs: (
+            tuple(map(float, frame[0, 0, :2])), 1., 'NCC')
+        route.insert(1, {'point_id': 'vertical', 'x': 32., 'y': 0., 'kind': 'waypoint', 'altitude_seconds': seconds})
+        flight.ascend_key, flight.descend_key = 'space', 'ctrl'
+        return task, controller, learning, flight, origin, route
+
+    def test_smooth_altitude_hold_has_its_own_deadline_and_keeps_forward_motion(self):
+        task, controller, learning, flight, origin, route = self.smooth_altitude_fixture(.2)
+        interaction = SimpleNamespace(send_key_down=Mock(), send_key_up=Mock(return_value=False), renew_key=Mock())
+        task.executor = SimpleNamespace(interaction=interaction)
+        interaction.send_key_down.side_effect = lambda *args, **kwargs: self.assertIn('W', flight._held_keys)
+        interaction.send_key_up.side_effect = lambda *args: self.assertIn('W', flight._held_keys) or False
+        result = task._patrol_follow_route(controller, learning, route, origin, 1., start_counter=0)
+        self.assertEqual(result['status'], 'complete')
+        interaction.send_key_down.assert_called_once_with('space', activate=False, ttl_ms=200)
+        interaction.send_key_up.assert_called_once_with('space')
+        record = task._first_report['altitude_actions'][0]
+        self.assertEqual(record['actual_hold_seconds'], .2)
+        self.assertIs(record['release_confirmed'], False)
+
+    def test_smooth_altitude_releases_original_channel_on_batch_exception(self):
+        task, controller, learning, flight, origin, route = self.smooth_altitude_fixture(-.2)
+        from src.core.interaction import NativeInteraction
+
+        keyboard = Mock(spec=['press', 'release'])
+        interaction = NativeInteraction(7, keyboard=keyboard)
+        replacement = SimpleNamespace(send_key_up=Mock())
+        task.executor = SimpleNamespace(interaction=interaction)
+
+        run_segment = task._patrol_direction_hold_segment
+
+        def fail_segment(*args):
+            if keyboard.press.called:
+                task.executor.interaction = replacement
+                raise NavigationError('batch cancelled')
+            return run_segment(*args)
+
+        task._patrol_direction_hold_segment = fail_segment
+        with self.assertRaisesRegex(NavigationError, 'batch cancelled'):
+            task._patrol_follow_route(controller, learning, route, origin, 1., start_counter=0)
+        keyboard.press.assert_called_once()
+        keyboard.release.assert_called_once_with(keyboard.press.call_args.args[0])
+        self.assertFalse(interaction._pressed_keys)
+        replacement.send_key_up.assert_not_called()
+        self.assertFalse(flight._held_keys)
+
     def test_ground_leg_waits_released_for_async_fix_then_keeps_fixed_heading(self):
         task, controller, _learning, flight, origin, route = self.route_fixture()
         task._patrol_strategy_cfg = task._patrol_strategy_config()

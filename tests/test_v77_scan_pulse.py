@@ -2,18 +2,95 @@
 from __future__ import annotations
 
 import math
+import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from src.autopilot.scan_pulse import (
     ScanPulseController,
     corridor_half_width,
     effective_sphere_ground_radius,
+    make_nonblocking_key_tap,
     parse_party_keys,
     project_3d_distance_to_horizontal,
 )
 
 
 class V77ScanPulseTests(unittest.TestCase):
+    def tap_task(self):
+        self.interaction = SimpleNamespace(send_key_down=Mock(return_value=True), send_key_up=Mock(),
+                                           renew_key=Mock(), _input_lock=threading.RLock())
+        self.executor = SimpleNamespace(interaction=self.interaction, paused=False,
+                                        exit_event=threading.Event(), thread=object())
+        self.task = SimpleNamespace(enabled=True, paused=False, executor=self.executor,
+                                    exit_event=threading.Event(), _paused_total=0.)
+        return make_nonblocking_key_tap(self.task)
+
+    def test_queued_tap_obeys_pause_stop_and_original_task_run(self):
+        for state in ('paused', 'task_exit', 'disabled', 'restarted', 'resumed'):
+            with self.subTest(state=state):
+                tap = self.tap_task()
+                with patch('src.autopilot.scan_pulse.threading.Thread') as thread:
+                    self.assertTrue(tap('1'))
+                    worker = thread.call_args.kwargs['target']
+                if state == 'paused':
+                    self.executor.paused = True
+                elif state == 'task_exit':
+                    self.task.exit_event.set()
+                elif state == 'disabled':
+                    self.task.enabled = False
+                elif state == 'restarted':
+                    self.executor.thread = object()
+                else:
+                    self.task._paused_total += .1
+                worker()
+                self.interaction.send_key_down.assert_not_called()
+                self.interaction.send_key_up.assert_not_called()
+
+    def test_tap_pairs_original_key_when_down_raises_or_stop_arrives(self):
+        for outcome in ('false', 'exception', 'stop'):
+            with self.subTest(outcome=outcome):
+                tap = self.tap_task()
+
+                def down(*args, **kwargs):
+                    if outcome == 'exception':
+                        raise OSError('mock down failed after dispatch')
+                    if outcome == 'stop':
+                        self.executor.exit_event.set()
+                    return outcome == 'stop'
+
+                self.interaction.send_key_down.side_effect = down
+                with patch('src.autopilot.scan_pulse.threading.Thread') as thread:
+                    self.assertTrue(tap('2'))
+                    thread.call_args.kwargs['target']()
+                self.interaction.send_key_down.assert_called_once_with('2', activate=False, ttl_ms=35)
+                self.interaction.send_key_up.assert_called_once_with('2')
+
+    def test_tap_wait_releases_transport_lock_and_old_cleanup_skips_new_run(self):
+        tap = self.tap_task()
+
+        def restart(_delay):
+            acquired = threading.Event()
+
+            def release_old_inputs():
+                with self.interaction._input_lock:
+                    acquired.set()
+
+            cleanup = threading.Thread(target=release_old_inputs, daemon=True)
+            cleanup.start()
+            self.assertTrue(acquired.wait(.5))
+            cleanup.join(.5)
+            self.executor.thread = object()
+
+        with patch('src.autopilot.scan_pulse.threading.Thread') as thread:
+            self.assertTrue(tap('2'))
+            worker = thread.call_args.kwargs['target']
+        with patch.object(self.executor.exit_event, 'wait', side_effect=restart):
+            worker()
+        self.interaction.send_key_down.assert_called_once_with('2', activate=False, ttl_ms=35)
+        self.interaction.send_key_up.assert_not_called()
+
     def test_sphere_ground_radius_and_corridor_width(self):
         # 离地 35m 时 100m 球面地面半径 = 93.67m，4.5s (40.5m) 步距下走廊半宽 = 91.46m
         rg = effective_sphere_ground_radius(35.0)

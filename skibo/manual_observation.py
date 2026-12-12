@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import logging
 import math
 import threading
 import time
 from uuid import uuid4
 
 from skibo.recording_observer import POSITION_TTL
+
+logger = logging.getLogger(__name__)
 
 # 常驻坐标用于边跑图边切回软件编辑路线，保留最近一次已确认坐标，不因切后台或短时无新帧而撤点。
 MANUAL_PERSIST_TTL = 3600.0
@@ -199,6 +202,9 @@ class ManualObservationService:
 
     def _run(self, lease, source_factory, observer_factory, scanner_factory, generation):
         source = observer = scanner = None
+        refresh_input = None
+        done = self.done
+
         def checkpoint():
             if generation != self.generation:
                 raise _Cancelled
@@ -232,14 +238,20 @@ class ManualObservationService:
                         _ar_iv = self._refresh_interval_s
                         _ar_keys = self._party_keys
                     if _ar_on:
-                        from skibo.persistent_scanner import _tap_digit_key_win32
+                        from skibo.persistent_scanner import _tap_foreground_digit
                         from src.autopilot.scan_pulse import parse_party_keys
                         _keys = parse_party_keys(_ar_keys)
                         _now_mono = time.monotonic()
                         if _keys and (_now_mono - self._last_refresh_at) >= _ar_iv:
-                            _k = _keys[self._refresh_idx % len(_keys)]
-                            self._refresh_idx = (self._refresh_idx + 1) % len(_keys)
-                            if _tap_digit_key_win32(_k):
+                            def refresh_allowed(expected=binding):
+                                return (not done.is_set() and generation == self.generation
+                                        and self._auto_refresh and self.binding == expected)
+
+                            key = _keys[self._refresh_idx % len(_keys)]
+                            refresh_input, submitted = _tap_foreground_digit(
+                                refresh_input, binding[0], key, refresh_allowed, done)
+                            if submitted:
+                                self._refresh_idx = (self._refresh_idx + 1) % len(_keys)
                                 self._last_refresh_at = _now_mono
                     frame, stamp = source.frame(binding)
                     checkpoint()
@@ -254,7 +266,6 @@ class ManualObservationService:
                                 scanner = scanner_factory()
                             if scanner is not None:
                                 with self.lock:
-                                    ar_on = self._auto_refresh
                                     ar_iv = self._refresh_interval_s
                                     ar_keys = self._party_keys
                                     cov_mode = self._coverage_mode
@@ -296,6 +307,11 @@ class ManualObservationService:
             self.done.set()
             self._withdraw(self.stage)
             cleaned = True
+            try:
+                if refresh_input is not None:
+                    refresh_input.close()
+            except Exception:
+                logger.debug('Manual observation refresh input cleanup failed', exc_info=True)
             try:
                 if scanner is not None:
                     scanner.close()

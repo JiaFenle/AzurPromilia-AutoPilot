@@ -1,8 +1,4 @@
-"""原生 C# 高精度输入主机（apap_input_host.exe）Python 桥接层。
-
-将对时序最敏感的两大实时模块（高频键鼠 Raw Input 录制 + 绝对时钟微秒级宏回放）
-隔离到独立原生进程运行，彻底摆脱 Python GIL 与 GC 偶发停顿。
-"""
+"""原生 C# 输入主机的实时键盘、Raw Input 录制和宏回放接口。"""
 from __future__ import annotations
 
 import os
@@ -21,6 +17,89 @@ def find_native_input_host() -> Path | None:
     here = Path(__file__).resolve()
     cand = here.parents[2] / 'native' / 'apap_input_host.exe'
     return cand if cand.is_file() else None
+
+
+def send_timed_key_down(interaction, key, ttl_ms, **kwargs):
+    """支持租期的通道接收毫秒期限，其他通道仍由调用方配对松键。"""
+    if callable(getattr(interaction, 'renew_key', None)):
+        kwargs['ttl_ms'] = ttl_ms
+    return interaction.send_key_down(key, **kwargs)
+
+
+class NativeLiveKeyboard:
+    """由调用方的输入锁串行派发，主机独立负责按键到期与失焦释放。"""
+
+    def __init__(self):
+        self.hwnd = 0
+        self.proc: subprocess.Popen | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, hwnd: int) -> bool:
+        if self.hwnd == hwnd:
+            return self.active
+        self.close()
+        self.hwnd = hwnd
+        exe = find_native_input_host()
+        if not exe or not hwnd:
+            return False
+        try:
+            proc = subprocess.Popen(
+                [str(exe), 'live', str(hwnd)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, encoding='ascii', bufsize=1,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+        ready = False
+
+        def read_ready():
+            nonlocal ready
+            try:
+                with proc.stdout:
+                    ready = proc.stdout.readline().strip() == 'READY'
+            except (OSError, UnicodeError):
+                pass
+
+        reader = threading.Thread(target=read_ready, daemon=True)
+        reader.start()
+        reader.join(timeout=1.0)
+        if not ready or proc.poll() is not None:
+            try:
+                proc.stdin.close()
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return False
+        self.proc = proc
+        return True
+
+    def send(self, command: str) -> bool:
+        if self.proc is None:
+            return False
+        try:
+            self.proc.stdin.write(command + '\n')
+            self.proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def close(self) -> None:
+        self.hwnd = 0
+        if self.proc is None:
+            return
+        self.send('STOP')
+        proc, self.proc = self.proc, None
+        try:
+            proc.stdin.close()
+            proc.wait(timeout=0.5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 class NativeMacroCapture:

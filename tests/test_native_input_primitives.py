@@ -1,6 +1,7 @@
 """物理输入原语离线合同：模块依赖、系统 API、控制器及等待全部隔离。"""
 import ctypes
 import importlib.util
+import io
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -8,6 +9,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from pynput.keyboard import Key, KeyCode
+from src.interaction import native_input
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -288,20 +290,90 @@ class NativeKeyboardPrimitiveTests(unittest.TestCase):
         self.assertIs(self.native.release_all(), True)
         self.assertEqual(self.keyboard.release.call_count, 2)
 
-    def test_failed_down_never_waits_or_releases(self):
-        self.keyboard.press.side_effect = RuntimeError("按下失败")
+    def test_down_exception_still_pairs_the_attempted_press(self):
+        def fail(key):
+            self.assertEqual(self.native._pressed_keys, {'w': 1})
+            raise RuntimeError('按下失败')
+
+        self.keyboard.press.side_effect = fail
         self.assertIs(self.native.key_press("w"), False)
         self.module.time.sleep.assert_not_called()
-        self.keyboard.release.assert_not_called()
+        self.keyboard.release.assert_called_once_with('w')
         self.assertEqual(self.native._pressed_keys, {})
 
-    def test_failed_up_returns_false_and_retains_cleanup_ownership(self):
-        self.keyboard.release.side_effect = RuntimeError("释放失败")
-        self.assertIs(self.native.key_press("w", down_time=0), False)
-        self.assertEqual(self.native._pressed_keys, {"w": 1})
-        self.keyboard.release.side_effect = None
+    def test_release_all_caps_attempts_per_key_and_continues(self):
+        self.native.send_key_down('w')
+        self.native.send_key_down('space')
+        self.keyboard.release.side_effect = [False, OSError(), False, False, None]
+        self.assertIs(self.native.release_all(), False)
+        self.assertIs(self.native.send_key_up('w'), True)
         self.assertIs(self.native.release_all(), True)
+        self.assertEqual(self.keyboard.release.call_args_list, [call('w')] * 4 + [call(Key.space)])
         self.assertEqual(self.native._pressed_keys, {})
+
+    def test_side_button_uses_the_same_bounded_release(self):
+        api = self.module.win32api
+        api.mouse_event = Mock(side_effect=[None, False, None])
+        self.assertTrue(self.native.send_key_down('mouse4'))
+        self.assertTrue(self.native.send_key_up('xbutton1'))
+        self.assertEqual(api.mouse_event.call_args_list, [call(128, 0, 0, 1, 0)] + [call(256, 0, 0, 1, 0)] * 2)
+
+    def test_live_keyboard_routes_hold_renew_tap_and_panic_release_once(self):
+        proc = Mock(stdin=io.StringIO(), stdout=io.StringIO('READY\n'))
+        proc.poll.return_value = None
+        with patch.object(self.module, 'Controller', return_value=self.keyboard), \
+             patch.object(native_input, 'find_native_input_host', return_value=Path('host.exe')), \
+             patch.object(native_input.subprocess, 'Popen', return_value=proc) as launch:
+            channel = self.module.NativeInteraction(7)
+            self.assertTrue(channel.send_key_down('W', activate=False))
+            self.assertTrue(channel.renew_key('w', ttl_ms=450))
+            self.assertEqual(channel._pressed_keys, {'w': 1})
+            self.assertTrue(channel.send_key_down('rctrl', ttl_ms=120))
+            self.assertTrue(channel.send_key_up('ctrl_r'))
+            self.assertTrue(channel.key_press('2', down_time=.035))
+            self.assertTrue(channel.release_all())
+            self.assertTrue(channel.send_key_up('w'))
+            self.assertFalse(channel.renew_key('w'))
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0], ['host.exe', 'live', '7'])
+            self.assertEqual(proc.stdin.getvalue().splitlines(), [
+                'HOLD\t87\t1000', 'HOLD\t87\t450', 'HOLD\t163\t120', 'UP\t163',
+                'HOLD\t50\t35', 'UP\t50', 'RELEASE_ALL'])
+            self.assertFalse(channel._pressed_keys)
+            self.assertTrue(channel.close())
+            self.assertTrue(proc.stdin.closed)
+        self.keyboard.press.assert_not_called()
+        self.keyboard.release.assert_not_called()
+
+    def test_unavailable_host_falls_back_before_press_only(self):
+        for exe in (None, Path('host.exe')):
+            with self.subTest(exe=exe), patch.object(self.module, 'Controller', return_value=self.keyboard), \
+                 patch.object(native_input, 'find_native_input_host', return_value=exe), \
+                 patch.object(native_input.subprocess, 'Popen', side_effect=OSError()):
+                self.keyboard.reset_mock()
+                channel = self.module.NativeInteraction(7)
+                self.assertTrue(channel.send_key_down('w'))
+                self.assertTrue(channel.renew_key('w'))
+                self.assertTrue(channel.release_all())
+                self.keyboard.press.assert_called_once_with('w')
+                self.keyboard.release.assert_called_once_with('w')
+
+    def test_host_exit_cannot_reroute_a_paired_release_to_pynput(self):
+        proc = Mock(stdin=io.StringIO(), stdout=io.StringIO('READY\n'))
+        proc.poll.return_value = None
+        with patch.object(self.module, 'Controller', return_value=self.keyboard), \
+             patch.object(native_input, 'find_native_input_host', return_value=Path('host.exe')), \
+             patch.object(native_input.subprocess, 'Popen', return_value=proc):
+            channel = self.module.NativeInteraction(7)
+            self.assertTrue(channel.send_key_down('w'))
+            proc.poll.return_value = 1
+            proc.stdin.close()
+            self.assertFalse(channel.send_key_up('w'))
+            self.assertTrue(channel.key_press('2'))
+            self.keyboard.press.assert_called_once_with('2')
+            self.keyboard.release.assert_called_once_with('2')
+            self.assertFalse(channel._pressed_keys)
+            channel.close()
 
 
 if __name__ == "__main__":

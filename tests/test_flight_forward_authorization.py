@@ -3,7 +3,7 @@ import dataclasses
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 with patch.dict('sys.modules', {'win32gui': Mock()}):
     from src.interaction import flight
@@ -242,7 +242,7 @@ class ForwardAuthorizationTests(unittest.TestCase):
         self.assertEqual(self.snapshot().deadline, 101.)
         self.assertFalse(self.controller.forward_held)
 
-    def test_release_failure_preserves_actual_ownership_and_failcloses(self):
+    def test_release_failure_consumes_old_authorization_and_allows_new_one(self):
         self.assertTrue(self.authorize())
         self.task.executor.interaction.send_key_up.side_effect = None
         self.task.executor.interaction.send_key_up.return_value = False
@@ -250,15 +250,15 @@ class ForwardAuthorizationTests(unittest.TestCase):
         receipt = self.snapshot()
         self.assertFalse(receipt.release_confirmed)
         self.assertIsNone(receipt.released_at)
-        self.assertTrue(receipt.forward_owned)
+        self.assertFalse(receipt.forward_owned)
         self.assertTrue(receipt.late)
-        self.assertTrue(self.controller._cancel.is_set())
+        self.assertFalse(self.controller._cancel.is_set())
         motion = self.controller.drain_direction_motion()
         self.assertTrue(motion)
         self.assertFalse(any(item.release_confirmed for item in motion))
         self.task.executor.interaction.send_key_up.return_value = True
-        self.assertTrue(self.controller.release_all())
-        self.assertTrue(self.snapshot().release_confirmed)
+        self.assertTrue(self.authorize(102., 2))
+        self.assertFalse(self.snapshot(1).release_confirmed)
 
     def test_frontground_denial_releases_w_and_does_not_dispatch_mouse(self):
         self.assertTrue(self.authorize())
@@ -272,7 +272,7 @@ class ForwardAuthorizationTests(unittest.TestCase):
         self.assertTrue(self.authorize(110.))
         self.clock.now = 101.
         self.snapshot()
-        self.clock.now = 101.9
+        self.clock.now = 100. + self.controller.HEARTBEAT_SECONDS + .01
         self.assertFalse(self.controller.forward_held)
         self.assertIn('心跳', self.controller.interruption_reason)
         self.assertNotIn(('down', 's'), self.events)
@@ -284,6 +284,17 @@ class ForwardAuthorizationTests(unittest.TestCase):
         self.clock.now = 102.
         self.assertTrue(self.controller.forward_held)
         self.assertEqual(self.snapshot().deadline, 110.)
+
+    def test_direction_changes_renew_shared_key_without_renewing_obsolete_key(self):
+        io = self.task.executor.interaction
+        io.renew_key = Mock(return_value=True)
+        self.assertTrue(self.controller.start_direction('W', screen_guard=lambda: True))
+        self.clock.now += .45
+        self.assertTrue(self.controller.start_direction('WA', screen_guard=lambda: True))
+        self.clock.now += .45
+        self.assertTrue(self.controller.start_direction('WD', screen_guard=lambda: True))
+        self.assertEqual(io.renew_key.call_args_list, [call('w', ttl_ms=1000)] * 2)
+        self.assertEqual(self.events, [('down', 'w'), ('down', 'a'), ('up', 'a'), ('down', 'd')])
 
     def test_invalid_parameters_failclosed(self):
         for deadline, sequence, guard in ((float('nan'), 2, lambda: True),
@@ -299,34 +310,30 @@ class ForwardAuthorizationTests(unittest.TestCase):
                 self.assertFalse(controller.forward_held)
                 self.assertFalse(controller.authorize_forward_until(105., 3, lambda: True))
 
-    def test_authorization_key_down_rejection_or_exception_failcloses(self):
+    def test_authorization_key_down_rejection_or_exception_does_not_cancel(self):
         for raises in (False, True):
             with self.subTest(raises=raises):
                 controller = flight.FlightController(self.task)
                 self.addCleanup(controller.close)
                 self.task.executor.interaction.send_key_down.side_effect = (
                     RuntimeError('mock key down') if raises else lambda *a, **kw: False)
-                if raises:
-                    with self.assertRaisesRegex(RuntimeError, 'mock key down'):
-                        controller.authorize_forward_until(101., 1, lambda: True)
-                else:
-                    self.assertFalse(controller.authorize_forward_until(101., 1, lambda: True))
-                self.assertTrue(controller.forward_authorization_snapshot().release_confirmed)
-                self.assertFalse(controller.forward_held)
-                self.assertFalse(controller.authorize_forward_until(102., 2, lambda: True))
+                with self.assertLogs(flight.__name__, level='WARNING'):
+                    self.assertTrue(controller.authorize_forward_until(101., 1, lambda: True))
+                self.assertFalse(controller._cancel.is_set())
+                self.assertTrue(controller.forward_held)
+                self.assertTrue(controller.authorize_forward_until(102., 2, lambda: True))
 
-    def test_authorization_key_up_exception_consumes_id_before_propagating(self):
+    def test_authorization_passes_through_a_key_up_exception_on_direction_change(self):
         self.assertTrue(self.authorize())
         self.assertTrue(self.controller.start_direction('S', screen_guard=lambda: True))
         self.task.executor.interaction.send_key_up.side_effect = RuntimeError('mock key up')
         with self.assertLogs(flight.__name__, level='ERROR'):
-            with self.assertRaisesRegex(RuntimeError, 'mock key up'):
-                self.authorize(101., 2)
+            self.assertTrue(self.authorize(101., 2))
         self.task.executor.interaction.send_key_up.side_effect = self.key_up
         self.assertTrue(self.controller.release_all())
         self.assertNotEqual(self.snapshot(2).status, 'checking')
-        self.assertFalse(self.authorize(102., 3))
-        self.assertEqual(self.events.count(('down', 'w')), 1)
+        self.assertTrue(self.authorize(102., 3))
+        self.assertEqual(self.events.count(('down', 'w')), 3)
 
     def test_guard_denial_and_exception_release_and_latch_cancel(self):
         for exception in (False, True):

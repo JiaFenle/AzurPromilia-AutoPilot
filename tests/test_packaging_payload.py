@@ -85,6 +85,7 @@ class BundlePayloadContracts(PackagingFixture):
         self.assert_failure(self.inspect(), '入口缺失或未列入清单')
 
     def test_every_native_host_must_exist_and_be_listed(self):
+        self.assertIn('native/apap_input_host.exe', builder.NATIVE_HOSTS)
         for relative in builder.NATIVE_HOSTS:
             name = '_internal/' + relative
             path = self.bundle / name

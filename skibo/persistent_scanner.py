@@ -9,12 +9,14 @@ import logging
 import math
 import os
 from pathlib import Path
-import sys
 import tempfile
 import threading
 import time
 
-from src.autopilot.scan_pulse import DEFAULT_INTERVAL_S, MIN_SWITCH_CD_S, parse_party_keys
+from src.autopilot.scan_pulse import DEFAULT_INTERVAL_S, MIN_SWITCH_CD_S, parse_party_keys, submit_key_tap
+from src.core.game_window import find_game_hwnd
+from src.core.interaction import NativeInteraction
+from src.interaction.foreground import is_foreground
 from src.map.daily_patrol import (
     DailyPatrolStore,
     SCAN_RADIUS_METERS,
@@ -33,26 +35,19 @@ TRAIL_STEP_METERS = 5.0
 MAX_TRAIL_POINTS = 2000
 
 
-def _tap_digit_key_win32(key: str) -> bool:
-    """在游戏前台异步短按数字键 1~4（35ms），使用硬件扫描码兼容游戏输入。"""
-    if sys.platform != 'win32' or key not in ('1', '2', '3', '4'):
-        return False
-    scan_map = {'1': 0x02, '2': 0x03, '3': 0x04, '4': 0x05}
-    vk = ord(key)
-    sc = scan_map[key]
-
-    def _worker():
-        try:
-            import ctypes
-            user32 = ctypes.windll.user32
-            user32.keybd_event(vk, sc, 0, 0)
-            time.sleep(0.035)
-            user32.keybd_event(vk, sc, 2, 0)  # KEYEVENTF_KEYUP
-        except Exception:
-            pass
-
-    threading.Thread(target=_worker, daemon=True, name=f'persistent-refresh-{key}').start()
-    return True
+def _tap_foreground_digit(interaction, hwnd, key, active, stop):
+    """返回供下次刷新复用的通道，以及本次是否已提交给线程。"""
+    if not hwnd or not is_foreground(hwnd):
+        return interaction, False
+    try:
+        if interaction is None or interaction.hwnd_window.hwnd != hwnd:
+            if interaction is not None:
+                interaction.close()
+            interaction = NativeInteraction(hwnd)
+        return interaction, submit_key_tap(interaction, key, lambda: active() and is_foreground(hwnd), stop)
+    except Exception:
+        logger.debug('Persistent refresh input unavailable', exc_info=True)
+        return interaction, False
 
 
 class PersistentScanner:
@@ -96,6 +91,8 @@ class PersistentScanner:
         self._party_keys = parse_party_keys(party_keys)
         self._refresh_idx = 0
         self._last_refresh_at = 0.0
+        self._refresh_input = None
+        self._closed = threading.Event()
 
         self._catalog = load_patrol_points(world)
         self._patrol_stores: dict[int, DailyPatrolStore] = {}
@@ -273,11 +270,19 @@ class PersistentScanner:
     def observe(self, frame, stamp: float, position: tuple[float, float]) -> None:
         now = time.monotonic()
         # 0. 若开启自动刷新且处于游戏前台，按通用间隔切人刷新扫描
-        if self._auto_refresh and (now - self._last_refresh_at) >= self._refresh_interval_s:
-            key = self._party_keys[self._refresh_idx % len(self._party_keys)]
-            self._refresh_idx = (self._refresh_idx + 1) % len(self._party_keys)
-            if _tap_digit_key_win32(key):
-                self._last_refresh_at = now
+        if (self._auto_refresh and not self._closed.is_set()
+                and (now - self._last_refresh_at) >= self._refresh_interval_s):
+            try:
+                hwnd = find_game_hwnd(timeout=0.)
+                key = self._party_keys[self._refresh_idx % len(self._party_keys)]
+                self._refresh_input, submitted = _tap_foreground_digit(
+                    self._refresh_input, hwnd, key,
+                    lambda: self._auto_refresh and not self._closed.is_set(), self._closed)
+                if submitted:
+                    self._refresh_idx = (self._refresh_idx + 1) % len(self._party_keys)
+                    self._last_refresh_at = now
+            except Exception:
+                logger.debug('Persistent scan refresh input unavailable', exc_info=True)
 
         if now - self._last_scan < SCAN_INTERVAL_SECONDS:
             return
@@ -425,6 +430,13 @@ class PersistentScanner:
                 logger.debug('PersistentScanner flush failed: %s', exc)
 
     def close(self) -> None:
+        self._closed.set()
+        if self._refresh_input is not None:
+            try:
+                self._refresh_input.close()
+            except Exception:
+                logger.debug('Persistent scan refresh input cleanup failed', exc_info=True)
+            self._refresh_input = None
         if self._world_range is not None:
             try:
                 self._world_range.close()

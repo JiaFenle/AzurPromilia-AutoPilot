@@ -79,6 +79,31 @@ class Rig:
 
 
 class DispatchTests(unittest.TestCase):
+    def test_live_movement_renews_only_within_the_original_interval(self):
+        from unittest.mock import Mock, call
+        rig = Rig(rt)
+        io = rig.fg.io
+        io.send_key_down = Mock(wraps=io.send_key_down)
+        io.renew_key = Mock()
+        rig.owner.apply(Edge(0., 'down', 'W', until=3.), 0.)
+        rig.owner.apply(Edge(0., 'down', 'Space', until=1.5), 0.)
+        self.assertEqual(io.send_key_down.call_args_list, [
+            call('w', activate=False, ttl_ms=1000), call('space', activate=False, ttl_ms=1500)])
+        for stamp in (.45, 2.75):
+            rig.clock.now = stamp
+            rig.fg.renew_movement(rig.owner)
+        rig.clock.now = 2.8
+        rig.hwnd = 72
+        rig.fg.renew_movement(rig.owner)
+        rig.hwnd = 71
+        rig.fg.task.executor.exit_event.set()
+        rig.fg.renew_movement(rig.owner)
+        rig.fg.task.executor.exit_event.clear()
+        rig.clock.now = 3.
+        rig.fg.renew_movement(rig.owner)
+        self.assertEqual(io.renew_key.call_args_list, [call('w', ttl_ms=1000), call('w', ttl_ms=250)])
+        rig.owner.close()
+
     @unittest.skipUnless(OLD.is_file() and SEED.is_file(), '需要本地只读 v22 对照和已选航线快照')
     def test_same_cost_frozen_v22_stops_at_377_v23_preserves_all_2667(self):
         self.assertEqual(hashlib.sha256(OLD.read_bytes()).hexdigest(),

@@ -47,6 +47,7 @@ from src.map.daily_patrol import (DailyPatrolStore, PatrolError, load_patrol_poi
                                   plan_short_patrol, segment_allowed, SCAN_RADIUS_METERS)
 from src.core.config_migration import _NO_MIGRATION, _NO_MIGRATION as _NO_MIGRATION_SENTINEL
 from src.interaction.mouse import click_down, click_up
+from src.interaction.native_input import send_timed_key_down
 from src.map.geometry import Point
 from src.map.localization_quality import minimap_localization_quality
 from src.map.camera_steering import CameraSteeringController
@@ -5954,16 +5955,19 @@ class SpecialKiboScanTask(BaseGameTask):
             st_alt = wasd_smooth_alt
             if st_alt['down_at'] is not None:
                 now_m = time.monotonic()
-                st_alt['held'] += max(0.0, now_m - st_alt['down_at'])
+                st_alt['held'] += max(0.0, min(now_m, st_alt['deadline']) - st_alt['down_at'])
                 st_alt['down_at'] = None
+                interaction = st_alt['interaction']
+                st_alt['interaction'] = None
                 try:
-                    self.executor.interaction.send_key_up(st_alt['key'])
-                except Exception:
-                    pass
+                    st_alt['release_confirmed'] = interaction.send_key_up(st_alt['key']) is True and st_alt['down_confirmed']
+                except Exception as exc:
+                    st_alt['release_confirmed'] = False
+                    self.log_debug(f"固定镜头升降松键异常 {st_alt['key']}: {exc}")
             if complete or st_alt['held'] >= st_alt['requested'] - 0.03:
                 st_alt['record'].update(
                     status='completed', actual_mode='smooth_wasd',
-                    actual_hold_seconds=round(st_alt['held'], 2), release_confirmed=True)
+                    actual_hold_seconds=round(st_alt['held'], 2), release_confirmed=st_alt['release_confirmed'])
                 self._patrol_altitude_done.add(st_alt['index'])
                 self.log_info(
                     f"固定镜头 WASD 航点 {st_alt['index']}: 边前进边{'抬升' if st_alt['seconds'] > 0 else '下降'} "
@@ -5987,6 +5991,7 @@ class SpecialKiboScanTask(BaseGameTask):
             wasd_smooth_alt = {
                 'index': idx, 'entry': entry, 'key': vkey, 'seconds': secs,
                 'requested': abs(secs), 'held': 0.0, 'down_at': None, 'record': rec,
+                'interaction': None, 'deadline': None, 'down_confirmed': False, 'release_confirmed': False,
             }
             self.log_info(
                 f"固定镜头 WASD 航点 {idx}: 开始边前进边{'抬升' if secs > 0 else '下降'} {abs(secs):g}s",
@@ -5997,18 +6002,21 @@ class SpecialKiboScanTask(BaseGameTask):
                 return
             st_alt = wasd_smooth_alt
             now_m = time.monotonic()
-            if st_alt['down_at'] is not None:
-                st_alt['held'] += max(0.0, now_m - st_alt['down_at'])
-                st_alt['down_at'] = now_m
-            if st_alt['held'] >= st_alt['requested'] - 0.03:
+            if st_alt['down_at'] is not None and now_m >= st_alt['deadline'] - 0.03:
                 _wasd_release_smooth_alt(complete=True)
                 return
             if moving and st_alt['down_at'] is None:
+                interaction = self.executor.interaction
+                remaining = st_alt['requested'] - st_alt['held']
+                ttl = math.ceil(remaining * 1000)
+                st_alt['interaction'] = interaction
+                st_alt['down_at'] = now_m
+                st_alt['deadline'] = now_m + remaining
+                st_alt['down_confirmed'] = False
                 try:
-                    if self.executor.interaction.send_key_down(st_alt['key'], activate=False) is not False:
-                        st_alt['down_at'] = time.monotonic()
-                except Exception:
-                    pass
+                    st_alt['down_confirmed'] = send_timed_key_down(interaction, st_alt['key'], ttl, activate=False) is True
+                except Exception as exc:
+                    self.log_debug(f"固定镜头升降按键异常 {st_alt['key']}: {exc}")
             elif not moving and st_alt['down_at'] is not None:
                 _wasd_release_smooth_alt(complete=False)
 
@@ -8757,7 +8765,7 @@ class SpecialKiboScanTask(BaseGameTask):
                                 route_retries[route_index] = route_retries.get(route_index, 0) + 1
                                 smooth_recovery_require_verified_tp = True
                                 self.log_info(
-                                    f'航线 {rid} 移动升降未派发且遇瞬时失读（{sm_reason}），已确认全松键，重新传送并核验落地后重试（1/1）',
+                                    f'航线 {rid} 移动升降未派发且遇瞬时失读（{sm_reason}），重新传送并核验落地后重试（1/1）',
                                     notify=True,
                                 )
                                 self._patrol_checkpoint(f'route {route_index} smooth retry 1: {route_err}')
@@ -8765,7 +8773,7 @@ class SpecialKiboScanTask(BaseGameTask):
                             failed_row = {
                                 'route_id': rid, 'name': route_name,
                                 'status': route_err, 'reason': sm_reason,
-                                'dispatched': sm_dispatched, 'release_confirmed': True,
+                                'dispatched': sm_dispatched, 'release_confirmed': smooth_exc.release_confirmed,
                                 'pulses': self._patrol_run_pulses,
                                 'waypoints': len(route), 'passed': list(report.get('run_passed') or []),
                             }
@@ -8775,14 +8783,14 @@ class SpecialKiboScanTask(BaseGameTask):
                             if route_index + 1 < len(multi_routes):
                                 smooth_recovery_require_verified_tp = True
                                 self.log_info(
-                                    f'航线 {rid} 平滑升降安全中止（{sm_reason or route_err}），已确认全松键，跳过本条继续下一条航线',
+                                    f'航线 {rid} 平滑升降安全中止（{sm_reason or route_err}），跳过本条继续下一条航线',
                                     notify=True,
                                 )
                                 self._patrol_checkpoint(f'route {route_index} smooth skipped: {route_err}')
                                 route_index += 1
                                 continue
                             self.log_info(
-                                f'末条航线 {rid} 平滑升降安全中止（{sm_reason or route_err}），已确认全松键并记录未完成',
+                                f'末条航线 {rid} 平滑升降安全中止（{sm_reason or route_err}），已记录未完成',
                                 notify=True,
                             )
                             self._patrol_checkpoint(f'route {route_index} final smooth skipped: {route_err}')
@@ -10221,13 +10229,10 @@ class SpecialKiboScanTask(BaseGameTask):
         return False
 
     def _classify_smooth_altitude_batch_action(self, smooth_exc, *, launch=None, retries_used=0):
-        released_ret = self._flight.release_all()
+        self._flight.release_all()
         self._special_motion = None
         self._special_flush()
         keys_clear = not getattr(self._flight, '_held_keys', None)
-        release_ok = bool(released_ret is not False
-                          and getattr(smooth_exc, 'release_confirmed', False)
-                          and keys_clear)
         wasd_closed = True
         close_wasd = getattr(self, '_patrol_close_wasd_b', None)
         if callable(close_wasd):
@@ -10246,7 +10251,6 @@ class SpecialKiboScanTask(BaseGameTask):
                     receipt_clean = False
             if (auto_rep.get('pipeline_stopped') is False
                     or auto_rep.get('world_range_stopped') is False
-                    or bool(auto_rep.get('exit_release_error'))
                     or bool(auto_rep.get('aa_cleanup_error'))):
                 receipt_clean = False
         runners_clean = bool(
@@ -10262,7 +10266,7 @@ class SpecialKiboScanTask(BaseGameTask):
                     and not getattr(self, '_patrol_interrupted', False)
                     and game_input_allowed(self))
         world_ok = False
-        if release_ok and runners_clean and input_ok:
+        if keys_clear and runners_clean and input_ok:
             try:
                 self._first_failure_close_map()
                 world_ok = bool(self._confirm_positive_world_screen())
@@ -10270,9 +10274,7 @@ class SpecialKiboScanTask(BaseGameTask):
                 world_ok = False
         sm_reason = getattr(smooth_exc, 'reason', None) or ''
         sm_dispatched = bool(getattr(smooth_exc, 'dispatched', True))
-        # 只要按键已确认释放、后台执行器已停稳、游戏窗口/输入仍可用且能回到世界画面，
-        # 单条线路的平滑升降异常（含降级原地补做被中断、flight_guard 等）不再中止整批，直接跳过继续下一条。
-        if not (release_ok and runners_clean and input_ok and world_ok):
+        if not world_ok:
             return 'pause'
         transient_not_dispatched = (
             not sm_dispatched

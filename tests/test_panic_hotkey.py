@@ -152,10 +152,10 @@ class ApiConfigTests(unittest.TestCase):
         api._vd = lambda: SimpleNamespace(maps={})  # 本组只测热键，不读地图记录链
         return api
 
-    def test_schema_types_hotkey_in_safety_category(self):
+    def test_schema_types_hotkey_in_keybindings_category(self):
         schema = self.api(Runtime()).config_schema()
-        safety = next(c for c in schema['categories'] if c['key'] == 'safety')
-        self.assertEqual([(i['key'], i['type'], i['value']) for i in safety['items']], [('急停热键', 'hotkey', '')])
+        bindings = next(c for c in schema['categories'] if c['key'] == 'keybindings')
+        self.assertEqual([(i['key'], i['type'], i['value']) for i in bindings['items']], [('急停热键', 'hotkey', '')])
 
     def test_bind_saves_canonical_and_reset_unbinds(self):
         runtime = Runtime()

@@ -271,28 +271,71 @@ class RuntimeTestCase(unittest.TestCase):
         self.assertTrue(runner.stop())
         self.assertIsNone(runner.thread)
 
-    def test_runner_finally_releases_failed_input_and_start_retries(self):
-        keyboard = FakeKeyboard(failures=2)
+    def test_failed_releases_do_not_prevent_stop_or_restart(self):
+        keyboard = FakeKeyboard(failures=20)
         interaction = NativeInteraction(keyboard=keyboard)
+
         class TinyTask(BaseTask):
             def run(self):
                 self.interaction.send_key_down('w', activate=False)
+
         task = self.task(TinyTask, interaction=interaction)
         runner = TaskRunner(task)
+        for attempt in (1, 2):
+            self.assertTrue(runner.start())
+            runner.thread.join(1)
+            self.assertTrue(runner.stop())
+            self.assertIsNone(runner.cleanup_error)
+            self.assertEqual(len(keyboard.releases), 4 * attempt)
+            self.assertFalse(interaction._pressed_keys)
+
+    def test_capture_cleanup_blocks_restart_independently_of_input_exception(self):
+        capture = Mock()
+        capture.close.side_effect = [False, False, True, True]
+        interaction = SimpleNamespace(release_all=Mock(side_effect=OSError('input')))
+        task = self.task(capture=capture, interaction=interaction)
+        task.run = Mock()
+        runner = TaskRunner(task)
+        self.assertFalse(runner.stop())
+        self.assertFalse(runner.start())
+        self.assertIn('截图', runner.cleanup_error)
         self.assertTrue(runner.start())
         runner.thread.join(1)
-        self.assertIsNotNone(runner.cleanup_error)
-        self.assertFalse(runner.start())
-        self.assertIn('w', interaction._pressed_keys)
+        self.assertIsNone(runner.cleanup_error)
+        task.run.assert_called_once()
+
+    def test_panic_sends_live_release_before_queued_stop(self):
+        runtime = EngineRuntime(self.root)
+        live = Mock(hwnd=7, active=True)
+        live.send.return_value = True
+        channel = NativeInteraction(7, keyboard=FakeKeyboard())
+        channel._live = live
+        task = runtime.task = self.task(interaction=channel)
+        task.enabled = True
+        runtime.runner = TaskRunner(task)
+        runtime._run_action = Mock()
+        with patch('src.core.interaction.win32gui.GetForegroundWindow', return_value=7), \
+             patch('src.core.interaction.win32gui.IsWindow', return_value=True):
+            self.assertTrue(channel.send_key_down('w', activate=False))
+        self.assertTrue(runtime.panic_stop())
+        self.assertEqual([event.args[0] for event in live.send.call_args_list], ['HOLD\t87\t1000', 'RELEASE_ALL'])
+        self.assertTrue(task.exit_event.is_set())
+        self.assertFalse(channel._pressed_keys)
+        runtime._run_action.assert_called_once()
+
+    def test_stop_ignores_unconfirmed_live_cleanup(self):
+        channel = SimpleNamespace(release_all=Mock(return_value=False))
+        task = self.task(interaction=channel)
+        runner = TaskRunner(task)
         self.assertTrue(runner.stop())
-        self.assertFalse(interaction._pressed_keys)
+        self.assertIsNone(runner.cleanup_error)
 
     def test_native_release_failure_retry_and_alias_key_objects(self):
         keyboard = FakeKeyboard(failures=1)
         interaction = NativeInteraction(keyboard=keyboard)
         self.assertTrue(interaction.send_key_down('escape', activate=False))
-        self.assertFalse(interaction.send_key_up(Key.esc))
-        self.assertEqual(sum(interaction._pressed_keys.values()), 1)
+        self.assertTrue(interaction.send_key_up(Key.esc))
+        self.assertFalse(interaction._pressed_keys)
         self.assertTrue(interaction.send_key_up('esc'))
         self.assertFalse(interaction._pressed_keys)
         self.assertEqual(len(keyboard.releases), 2)
@@ -317,26 +360,26 @@ class RuntimeTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             interaction.mouse_down(1, 2, 'unknown')
 
-    def test_flight_release_failure_remains_owned_until_close_retry(self):
-        keyboard = FakeKeyboard(failures=1)
+    def test_flight_failed_release_exhausts_only_one_budget(self):
+        keyboard = FakeKeyboard(failures=10)
         interaction = NativeInteraction(keyboard=keyboard)
-        interaction.send_key_down('w', activate=False)
         task = self.task(interaction=interaction)
         task.executor = TaskRunner(task)
         flight = FlightController(task)
-        flight._held_keys.add('w')
-        flight._pressed_at['w'] = time.monotonic()
-        self.assertFalse(flight.release_all())
-        self.assertIn('w', flight._held_keys)
+        with patch('src.interaction.flight.game_input_allowed', return_value=True):
+            self.assertTrue(flight._down('w'))
+            self.assertTrue(flight.release_all())
+        self.assertFalse(flight._cancel.is_set())
         self.assertNotIn('w', flight._released_at)
         self.assertTrue(flight.close())
+        self.assertEqual(keyboard.releases, ['w'] * 4)
         self.assertFalse(flight._held_keys)
         self.assertFalse(interaction._pressed_keys)
 
     def test_send_key_cleans_up_when_sleep_is_cancelled(self):
         interaction = NativeInteraction(keyboard=FakeKeyboard())
         task = self.task(interaction=interaction)
-        with patch.object(task, 'send_key_down', side_effect=lambda key: interaction.send_key_down(key, activate=False)), patch.object(task, 'sleep', side_effect=TaskDisabledException):
+        with patch.object(interaction, 'in_foreground', return_value=True), patch.object(task, 'sleep', side_effect=TaskDisabledException):
             with self.assertRaises(TaskDisabledException):
                 task.send_key('w')
         self.assertFalse(interaction._pressed_keys)
@@ -538,7 +581,7 @@ class RuntimeTestCase(unittest.TestCase):
                 order.append('resume')
                 task.paused = False
                 return True
-            def stop(self):
+            def stop(self, timeout=1.):
                 order.append('stop')
                 task.enabled = False
                 self.current_task = None

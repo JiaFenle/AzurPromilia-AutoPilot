@@ -272,7 +272,7 @@ class LegacySprintDirectionTests(unittest.TestCase):
         def guard():
             calls.append(self.clock.now)
             if len(calls) > 1:
-                self.clock.now += 2.
+                self.clock.now += self.controller.HEARTBEAT_SECONDS + .01
                 self.tick()
             return True
         self.assertFalse(self.sprint(guard=guard))
@@ -320,7 +320,7 @@ class LegacySprintDirectionTests(unittest.TestCase):
                 self.controller.stop_forward()
                 self.assert_motion(self.controller.drain_direction_motion(), .1, epoch)
 
-    def test_failed_shift_release_keeps_tail_ownership_and_failcloses(self):
+    def test_failed_shift_release_keeps_w_and_receipt_unconfirmed(self):
         for raises in (False, True):
             with self.subTest(raises=raises):
                 self.clock.now = 100.
@@ -335,23 +335,23 @@ class LegacySprintDirectionTests(unittest.TestCase):
                     return self.key_up(key)
                 self.interaction.send_key_up.side_effect = failed_up
                 try:
-                    with self.assertLogs(flight.__name__, level='ERROR'):
-                        self.assertFalse(self.sprint(.5))
+                    with self.assertLogs(flight.__name__, level='WARNING'):
+                        self.assertTrue(self.sprint(.5))
                         receipt = self.controller.sprint_snapshot()
                     self.assertFalse(receipt.release_confirmed)
                     self.assertIsNone(receipt.released_at)
-                    self.assertTrue(receipt.sprint_owned)
-                    self.assertEqual(self.controller._held_keys, {'shift'})
-                    self.assertTrue(self.controller._cancel.is_set())
+                    self.assertFalse(receipt.sprint_owned)
+                    self.assertEqual(self.controller._held_keys, {'w'})
+                    self.assertFalse(self.controller._cancel.is_set())
                 finally:
                     self.interaction.send_key_up.side_effect = self.key_up
                 self.clock.now += .1
                 self.assertTrue(self.controller.release_all())
                 receipt = self.controller.sprint_snapshot()
-                self.assertTrue(receipt.release_confirmed)
-                self.assertEqual(receipt.released_at, self.clock.now)
+                self.assertFalse(receipt.release_confirmed)
+                self.assertIsNone(receipt.released_at)
                 self.assertAlmostEqual(receipt.late_seconds, .1)
-                self.assert_motion(self.controller.drain_direction_motion(), .5, epoch)
+                self.assert_motion(self.controller.drain_direction_motion(), .6, epoch)
                 self.assertFalse(self.sprint())
 
     def test_shift_release_latency_is_accounted_without_ending_w(self):
@@ -443,7 +443,7 @@ class LegacySprintDirectionTests(unittest.TestCase):
         motion = self.controller.drain_direction_motion()
         self.assert_motion([item for item in motion if item.key == 'W'], calls[-1] - 100., epoch)
 
-    def test_shift_dispatch_failure_or_exception_cleans_up(self):
+    def test_shift_dispatch_failure_or_exception_preserves_w(self):
         for raises in (False, True):
             with self.subTest(raises=raises):
                 self.clock.now = 100.
@@ -456,14 +456,11 @@ class LegacySprintDirectionTests(unittest.TestCase):
                     return False
                 self.interaction.send_key_down.side_effect = failed_down
                 try:
-                    if raises:
-                        with self.assertRaisesRegex(RuntimeError, 'mock shift down'):
-                            self.sprint()
-                    else:
-                        self.assertFalse(self.sprint())
-                    self.assertFalse(self.controller._held_keys)
-                    self.assertTrue(self.controller._cancel.is_set())
-                    self.assertTrue(self.controller.sprint_snapshot().release_confirmed)
+                    with self.assertLogs(flight.__name__, level='WARNING'):
+                        self.assertTrue(self.sprint())
+                    self.assertEqual(self.controller._held_keys, {'w'})
+                    self.assertFalse(self.controller._cancel.is_set())
+                    self.assertFalse(self.controller.sprint_snapshot().release_confirmed)
                 finally:
                     self.interaction.send_key_down.side_effect = self.key_down
 

@@ -46,6 +46,32 @@ class ManualObservationTests(unittest.TestCase):
             time.sleep(.01)
         self.fail('替身状态未按期到达')
 
+    def test_refresh_uses_foreground_bound_native_input_and_closes_with_owner(self):
+        engine, source = runtime(), ImageSource()
+        observer = NS(reset=Mock(), observe=Mock(return_value=Observation(position=(4, 9))))
+        service = ManualObservationService(engine)
+        self.addCleanup(service.close)
+        service.set_auto_refresh(True)
+        focus = Mock(return_value=False)
+        interaction = NS(send_key_down=Mock(return_value=True), send_key_up=Mock(),
+                         renew_key=Mock(), close=Mock(), _input_lock=threading.RLock(),
+                         hwnd_window=NS(hwnd=11))
+        scanner = NS(set_auto_refresh=Mock(), observe=Mock(), stats=Mock(return_value={}), close=Mock())
+        with patch('skibo.persistent_scanner.is_foreground', focus), \
+             patch('skibo.persistent_scanner.NativeInteraction', return_value=interaction) as native:
+            self.assertTrue(service.start('sprout_valley', lambda: source, lambda check: observer,
+                                          scanner_factory=lambda: scanner, scan_enabled=True))
+            self.wait(lambda: service.status()['current'] is not None)
+            native.assert_not_called()
+            focus.return_value = True
+            self.wait(lambda: interaction.send_key_up.called)
+            self.assertTrue(service.stop())
+        native.assert_called_once_with(11)
+        interaction.send_key_down.assert_called_once_with('1', activate=False, ttl_ms=35)
+        interaction.send_key_up.assert_called_once_with('1')
+        interaction.close.assert_called_once()
+        scanner.set_auto_refresh.assert_called_with(False, interval_s=4.5, party_keys=('1', '2', '3'))
+
     def test_image_only_focus_loss_withdraws_and_recording_handoff_waits_for_close(self):
         engine, source = runtime(), ImageSource()
         observer = NS(reset=Mock(), observe=Mock(return_value=Observation(position=(4, 9), heading=30)))
