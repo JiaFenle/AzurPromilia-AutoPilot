@@ -201,6 +201,8 @@ const deferred = () => {
 {
   const writes = []
   const resets = []
+  let accepted = false
+  let prompts = 0
   const { ConfigControl, ConfigRow } = await load('../src/features/config/ConfigField.tsx', {
     react,
     'react/jsx-runtime': { jsx, jsxs: jsx },
@@ -219,6 +221,13 @@ const deferred = () => {
       useConfigReset: () => ({ mutate: (key) => resets.push(key), error: null }),
     },
     '@/lib/utils': { cn: (...classes) => classes.filter(Boolean).join(' ') },
+    '@/lib/dialogs': {
+      hasDialog: () => false,
+      confirmAction: async () => {
+        prompts++
+        return accepted
+      },
+    },
     '@/stores/routeDraft': { confirmRouteLeave: async () => true },
   })
   let scaleItem = item('B转身点按时长倍率')
@@ -320,6 +329,16 @@ const deferred = () => {
   assert.deepEqual(captureItem, originalCapture)
 
   const escRecovery = { ...item(visibility.ESC_RECOVERY_CONFIG_KEY, false), type: 'bool' }
+  const bypass = { ...escRecovery, key: visibility.ESC_BYPASS_CONFIG_KEY }
+  const before = writes.length
+  await dropdown(bypass).props.onValueChange('on')
+  assert.equal(writes.length, before)
+  accepted = true
+  await dropdown(bypass).props.onValueChange('on')
+  assert.deepEqual(structuredClone(writes.pop()), { key: bypass.key, value: true })
+  await dropdown({ ...bypass, value: true }).props.onValueChange('off')
+  assert.deepEqual(structuredClone(writes.pop()), { key: bypass.key, value: false })
+  assert.equal(prompts, 2)
   const escControl = dropdown(escRecovery)
   assert.equal(escControl.type, 'segmented')
   assert.equal(escControl.props.value, 'off')

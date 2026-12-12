@@ -1,5 +1,6 @@
 import type { ConfigItem, ConfigSchema } from './types'
 
+export const ESC_BYPASS_CONFIG_KEY = '跳过 Esc 熔断（实验）'
 export const ESC_RECOVERY_CONFIG_KEY = '报错时校验 Esc 菜单'
 
 // 只过滤设置页的展示；后端 schema、默认值与已有配置继续保留兼容。
@@ -176,12 +177,13 @@ export const settingsGroups: readonly {
     key: 'error-control',
     title: '报错控制',
     desc: '设置部分传送故障的恢复校验。',
-    subgroups: [{ title: '传送故障恢复', keys: [ESC_RECOVERY_CONFIG_KEY] }],
+    subgroups: [{ title: '传送故障恢复', keys: [ESC_RECOVERY_CONFIG_KEY, ESC_BYPASS_CONFIG_KEY] }],
   },
 ]
 
 const advancedConfigKeys = new Set([
   ESC_RECOVERY_CONFIG_KEY,
+  ESC_BYPASS_CONFIG_KEY,
   '飞行速度(单位)',
   '地面速度(单位)',
   '刹车点按时长(秒)',
@@ -258,6 +260,10 @@ const productCopy: Record<string, [string, string]> = {
   '按键_星鸣技': ['星鸣技', '角色星鸣技按键（默认 E）。'],
   '按键_星决技': ['星决技', '角色星决技 / 大招按键（默认 R）。'],
   '按键_奇波技能': ['奇波技能', '奇波技能按键（默认 Q）。'],
+  [ESC_BYPASS_CONFIG_KEY]: [
+    ESC_BYPASS_CONFIG_KEY,
+    '默认关闭。需先开启上方的传送故障恢复。Esc 校验未通过时，出发失败仍先重试一次，再失败跳过本线。落点未确认则直接跳过。输入异常仍会停机。',
+  ],
   [ESC_RECOVERY_CONFIG_KEY]: [
     '传送故障恢复（Esc 校验）',
     '默认关闭，按原流程处理报错。开启后，适用于允许跳线的已保存航线。' +

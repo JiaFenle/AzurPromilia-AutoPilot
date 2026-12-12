@@ -17,7 +17,7 @@ from src.autopilot.brain import ALIGN, CRUISE, STOPPING, Command
 from src.autopilot.geometry import bearing, unit
 from src.interaction import mouse as mouse_mod
 from src.map.geometry import Point
-from src.map.patrol_recovery import ESC_RECOVERY_KEY, PatrolDepartureError, PatrolLandingError, RouteExecutionFailure
+from src.map.patrol_recovery import ESC_RECOVERY_KEY, ESC_BYPASS_KEY, PatrolDepartureError, PatrolLandingError, RouteExecutionFailure
 from src.map.wasd_navigation import Measurement, NavigationError, SmoothAltitudeInterrupted
 from src.tasks.esc_menu import EscMenuText, read_esc_menu_text, read_world_action_hotkeys
 from src.tasks.onetime.special_kibo_scan_task import SpecialKiboScanTask
@@ -504,6 +504,19 @@ class PatrolEscProbeTests(unittest.TestCase):
         self.assertEqual(self.task._patrol_probe_esc('route failure')['status'], 'blocked')
         self.task._flight.hold.assert_not_called()
 
+    def test_esc_bypass_zero_attempts_still_requires_confirmed_release(self):
+        task = self.task
+        task.config = {ESC_BYPASS_KEY: True}
+        task._flight.release_all.return_value = False
+        probe = task._patrol_probe_esc('route failure')
+        self.assertEqual((probe['status'], probe['attempts']), ('blocked', 0))
+        self.assertTrue(probe['retry_input_check'])
+        with self.assertRaises(NavigationError):
+            task._patrol_check_retry_input()
+        task._flight.hold.assert_not_called()
+        task._flight.release_all.return_value = True
+        task._patrol_check_retry_input()
+
     def test_window_change_during_probe_stops_further_presses(self):
         self.task.loop = lambda **_: iter([None])
 
@@ -665,6 +678,30 @@ class Phase1RealProductionBatchLoopTests(unittest.TestCase):
                 self.assertEqual([row['route_id'] for row in report['skipped_routes']], ['206'])
                 self.assertNotIn('priority', report['routes_failed'][0])
                 self.assertEqual([row['route_id'] for row in report['routes_completed']], ['207'])
+
+    def test_experimental_esc_bypass_preserves_retry_then_skip(self):
+        for probe in ({'status': 'unconfirmed'}, {'status': 'blocked', 'retry_input_check': True}):
+            with self.subTest(probe=probe):
+                task = self._build_batch_task([self._make_route('206', 'r206'), self._make_route('207', 'r207')])
+                task.config.update({ESC_RECOVERY_KEY: True, ESC_BYPASS_KEY: True})
+                task._patrol_probe_esc = Mock(return_value=probe)
+                trip = State(position=Point(0., 0.), source='minimap', verified=True, frame_id='f1')
+                error = PatrolDepartureError('TP panel not found')
+                self._run_batch(task, tp_side_effect=[error, error, (trip, 1.)],
+                                follow_side_effect=[{'status': 'complete', 'pulses': 0, 'waypoints': 2, 'passed': []}])
+                self.assertEqual(task._patrol_probe_esc.call_count, 2)
+                self.assertTrue(probe['fuse_bypassed'])
+                self.assertEqual([c.args[0]['name'] for c in task._patrol_teleport.call_args_list],
+                                 ['tp-206', 'tp-206', 'tp-207'])
+                self.assertNotIn('priority', task._first_report['routes_failed'][0])
+
+    def test_experimental_esc_bypass_does_not_ignore_window_failure(self):
+        task = self._build_batch_task([self._make_route('206', 'r206')])
+        task.config.update({ESC_RECOVERY_KEY: True, ESC_BYPASS_KEY: True})
+        task._patrol_probe_esc = Mock(return_value={'status': 'blocked', 'detail': '未找到可确认的游戏窗口'})
+        with self.assertRaises(PatrolDepartureError):
+            self._run_batch(task, tp_side_effect=[PatrolDepartureError('TP panel not found')], follow_side_effect=[])
+        task._patrol_teleport.assert_called_once()
 
     def test_successful_departure_retry_finishes_the_current_route(self):
         routes = [self._make_route('206', 'r206'), self._make_route('207', 'r207')]

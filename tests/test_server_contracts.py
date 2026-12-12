@@ -456,7 +456,12 @@ class ServerContracts(unittest.TestCase):
         self.assertEqual(self.disk_snapshot(), before)
 
     def test_esc_recovery_is_off_by_default_and_can_be_saved_and_reset(self):
-        from src.map.patrol_recovery import ESC_RECOVERY_KEY
+        from src.map.patrol_recovery import ESC_RECOVERY_KEY, ESC_BYPASS_KEY
+        for key in (ESC_RECOVERY_KEY, ESC_BYPASS_KEY):
+            with self.subTest(key=key):
+                self.check_esc_setting(key)
+
+    def check_esc_setting(self, key):
         from src.tasks.onetime.special_kibo_scan_task import SpecialKiboScanTask
 
         metadata = SpecialKiboScanTask(metadata_only=True)
@@ -464,29 +469,29 @@ class ServerContracts(unittest.TestCase):
             with self.subTest(readonly=readonly):
                 client, app, _ = self.open_client(readonly=readonly)
                 task = app.state.api._meta_task
-                task.default_config[ESC_RECOVERY_KEY] = metadata.default_config[ESC_RECOVERY_KEY]
-                task.config_type[ESC_RECOVERY_KEY] = metadata.config_type[ESC_RECOVERY_KEY]
+                task.default_config[key] = metadata.default_config[key]
+                task.config_type[key] = metadata.config_type[key]
                 before = self.disk_snapshot()
                 schema = client.get('/api/config/schema').json()
                 item = next(i for category in schema['categories'] for i in category['items']
-                            if i['key'] == ESC_RECOVERY_KEY)
+                            if i['key'] == key)
                 self.assertIs(item['value'], False)
                 self.assertIs(item['default'], False)
                 self.assertEqual(item['type'], 'bool')
                 self.assertEqual(item['applicability']['status'], 'applicable')
 
                 result = client.post('/api/config', headers=HEADERS,
-                                     json={'key': ESC_RECOVERY_KEY, 'value': 'true'}).json()
+                                     json={'key': key, 'value': 'true'}).json()
                 self.assertFalse(result['ok'], result)
                 result = client.post('/api/config', headers=HEADERS,
-                                     json={'key': ESC_RECOVERY_KEY, 'value': True}).json()
+                                     json={'key': key, 'value': True}).json()
                 self.assertTrue(result['ok'], result)
-                self.assertIs(self.config_values(client)[ESC_RECOVERY_KEY], True)
+                self.assertIs(self.config_values(client)[key], True)
                 if not readonly:
-                    self.assertIs(dict(task.config)[ESC_RECOVERY_KEY], True)
-                result = client.post('/api/config/reset', headers=HEADERS, json={'key': ESC_RECOVERY_KEY}).json()
+                    self.assertIs(dict(task.config)[key], True)
+                result = client.post('/api/config/reset', headers=HEADERS, json={'key': key}).json()
                 self.assertTrue(result['ok'], result)
-                self.assertIs(self.config_values(client)[ESC_RECOVERY_KEY], False)
+                self.assertIs(self.config_values(client)[key], False)
                 if readonly:
                     self.assertEqual(self.disk_snapshot(), before)
 

@@ -75,7 +75,7 @@ from src.map.map_data import MapDataError, MapRegistry
 from src.map.bigmap_registrar import BigMapRegistrar
 from src.map.planner import PlanError, plan_cruise
 from src.map.patrol_routes import LANDING_SECONDS_MAX, consume_departure, effective_altitude_mode, plan_authored_departure
-from src.map.patrol_recovery import (Candidate, ESC_RECOVERY_KEY, PatrolDepartureError, PatrolLandingError,
+from src.map.patrol_recovery import (Candidate, ESC_RECOVERY_KEY, ESC_BYPASS_KEY, PatrolDepartureError, PatrolLandingError,
                                      PatrolObservationError, POLICY_KEY, POLICY_LABELS, Policy, RouteExecutionFailure,
                                      policy_for, policy_steps)
 from src.autopilot import (BACKGROUND_CONFIG_KEY, CAMERA_COURSE_CONFIG_KEY, HUD_CONFIG_KEY,
@@ -483,6 +483,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "按键_冲刺": "shift",
             POLICY_KEY: '',  # 空值只用于兼容旧保存；没有旧选择时默认按「失败原地接回 → 再失败跳过本线」执行。
             ESC_RECOVERY_KEY: False,
+            ESC_BYPASS_KEY: False,
             '看门狗自恢复次数': 4,
             "小地图朝向算法": "legacy",
         }
@@ -585,6 +586,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "按键_奇波技能": "奇波技能按键（默认 Q）。",
             "按键_冲刺": "陆行与飞行冲刺按键（默认 Shift）。",
             POLICY_KEY: '仅对停稳且输入释放已确认的航线取证失败生效。前两项停止后手动继续；近场接回未获安全验证时改走起点传送。第三项先执行剩余计划，失败项不记完成。',
+            ESC_BYPASS_KEY: '实验性功能。Esc 校验未通过时仍按原传送故障策略处理。',
             ESC_RECOVERY_KEY: '已保存航线遇到部分传送故障时，确认 Esc 菜单开关正常后才允许重试或跳过本线。',
             "小地图朝向算法": '选择现有朝向识别、实验识别或仅记录差异的影子对照。',
         }
@@ -609,6 +611,7 @@ class SpecialKiboScanTask(BaseGameTask):
             PIVOT_TAP_SCALE_CONFIG_KEY: {"type": "float", "min": 0.60, "max": 1.60, "step": 0.05},
             POLICY_KEY: {'type': 'drop_down', 'options': list(POLICY_LABELS), 'option_labels': POLICY_LABELS},
             ESC_RECOVERY_KEY: {'type': 'bool'},
+            ESC_BYPASS_KEY: {'type': 'bool'},
             '看门狗自恢复次数': {'type': 'int', 'min': 0, 'max': 10},
             "小地图朝向算法": {"type": "drop_down", "options": ["legacy", "experimental", "shadow"]},
             "刷闪浮标识别档位": {
@@ -8641,16 +8644,22 @@ class SpecialKiboScanTask(BaseGameTask):
                             raise
                         message = str(exc)
                         self._patrol_freeze_failure(message)
-                        if self._patrol_probe_esc(message)['status'] != 'confirmed':
+                        probe = self._patrol_probe_esc(message)
+                        bypass = probe['status'] != 'confirmed'
+                        if bypass and not (self.config.get(ESC_BYPASS_KEY) is True and (
+                                probe['status'] == 'unconfirmed' or probe.get('retry_input_check'))):
                             raise
 
                         self._patrol_check_retry_input()
+                        if bypass:
+                            probe['fuse_bypassed'] = True
+                        esc_result = 'Esc 校验未通过，已跳过熔断（实验）' if bypass else '通过 Esc 校验'
                         self._patrol_write_failure()
                         rid = self._patrol_active_route_id
                         departure_failed = isinstance(exc, PatrolDepartureError)
                         if departure_failed and route_index not in esc_departure_retries:
                             esc_departure_retries.add(route_index)
-                            self.log_info(f'航线 {rid} 出发失败，通过 Esc 校验，重试本线（1/1，{message}）', notify=True)
+                            self.log_info(f'航线 {rid} 出发失败，{esc_result}，重试本线（1/1，{message}）', notify=True)
                             self._patrol_checkpoint(f'route {route_index} departure retry: {message}')
                             self._patrol_release_route_memory()
                             continue
@@ -8664,7 +8673,7 @@ class SpecialKiboScanTask(BaseGameTask):
                             route_id=rid, name=name, status=message, pulses=self._patrol_run_pulses,
                             waypoints=len(route), passed=[]))
                         report['skipped_routes'].append(dict(route_id=rid, name=name, reason=message))
-                        self.log_info(f'航线 {rid} 通过 Esc 校验，跳过本线（{message}）', notify=True)
+                        self.log_info(f'航线 {rid} {esc_result}，跳过本线（{message}）', notify=True)
                         self._patrol_checkpoint(f'route {route_index} TP skipped: {message}')
                         self._patrol_release_route_memory()
                         route_index += 1
@@ -9375,6 +9384,10 @@ class SpecialKiboScanTask(BaseGameTask):
                     or autopilot.get('exit_release_error')
                     or self._flight.interruption_reason
                     or self._flight.release_all() is not True):
+                # Only bypass the Esc probe. The route's normal input/release check remains mandatory.
+                if (self.config.get(ESC_BYPASS_KEY) is True and not autopilot.get('exit_release_error')
+                        and input_allowed()):
+                    probe['retry_input_check'] = True
                 probe['detail'] = '巡航执行器未停稳或按键未确认释放'
                 return probe
 

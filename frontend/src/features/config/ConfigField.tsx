@@ -8,7 +8,8 @@ import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tip } from '@/components/ui/tooltip'
 import { captureGameKey, captureGameMouseButton, captureHotkey, formatGameKeyLabel } from '@/lib/hotkey'
-import { ESC_RECOVERY_CONFIG_KEY } from '@/lib/config-visibility'
+import { confirmAction, hasDialog } from '@/lib/dialogs'
+import { ESC_RECOVERY_CONFIG_KEY, ESC_BYPASS_CONFIG_KEY } from '@/lib/config-visibility'
 import { useConfigReset, useConfigSet } from '@/lib/queries'
 import type { ConfigItem } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -71,13 +72,23 @@ function ControlValue({
       )
     }
     case 'bool':
-      if (item.key === ESC_RECOVERY_CONFIG_KEY) {
+      if (item.key === ESC_RECOVERY_CONFIG_KEY || item.key === ESC_BYPASS_CONFIG_KEY) {
         return (
           <Segmented
             aria-label={item.label}
             className={className}
             value={item.value === true ? 'on' : 'off'}
-            onValueChange={(value) => save(value === 'on')}
+            onValueChange={async (value) => {
+              if (item.key === ESC_BYPASS_CONFIG_KEY && value === 'on') {
+                if (item.value === true || hasDialog()) return
+                const accepted = await confirmAction(
+                  '这是实验性功能。即使 Esc 校验未通过，程序也可能在界面状态未知时继续操作。出发失败会重试一次，再失败跳过本线。落点未确认则直接跳过。设置会保留，直到你手动关闭。',
+                  { title: '启用 跳过 Esc 熔断？', confirmText: '确认启用' },
+                )
+                if (!accepted) return
+              }
+              save(value === 'on')
+            }}
             options={[
               { value: 'off', label: '关闭' },
               { value: 'on', label: '开启' },
