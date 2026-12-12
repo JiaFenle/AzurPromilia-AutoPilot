@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="frontend/public/apap-icon.png" alt="APAP Logo" width="120" />
+<img src="assets/brand/banner.svg" alt="AzurPromilia-AutoPilot Banner" width="100%" />
 
 # AzurPromilia-AutoPilot (APAP)
 
