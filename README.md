@@ -2,6 +2,8 @@
 
 <img src="assets/brand/banner.svg" alt="AzurPromilia-AutoPilot Banner" width="100%" />
 
+<img src="frontend/public/apap-icon.png" alt="APAP Logo" width="120" />
+
 # AzurPromilia-AutoPilot (APAP)
 
 _飞遍星原，记录每一次特别的发现。_
