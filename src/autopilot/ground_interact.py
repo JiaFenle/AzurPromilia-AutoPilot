@@ -98,15 +98,16 @@ def pick_ground_recovery_key(
     axes,
     *,
     arrow_heading: float | None = None,
+    force_directional: bool = False,
     cfg: GroundInteractConfig = GroundInteractConfig(),
 ) -> str:
     """Select ground recovery tap key:
-    - attempt 0: directional tap toward target using analytically calibrated camera axes + ground minimap arrow
-    - attempt >= 1: 4-directional clockwise WASD sweep (W/D/S/A) to orbit/face around target
+    - attempt 0 (or force_directional when still far from target): directional tap toward target
+    - attempt >= 1 near target: 4-directional clockwise WASD sweep (W/D/S/A) to orbit/face around target
     """
-    if attempt <= 0 and axes is not None:
+    if (attempt <= 0 or force_directional) and axes is not None:
         from src.autopilot.precision_arrival import pick_facing_key
-        key = pick_facing_key(pos, target_xy, axes, arrow_heading=arrow_heading, attempt=attempt)
+        key = pick_facing_key(pos, target_xy, axes, arrow_heading=arrow_heading, attempt=0 if force_directional else attempt)
         if key:
             return key
     idx = max(0, int(attempt) - 1) % len(cfg.four_dir_keys)

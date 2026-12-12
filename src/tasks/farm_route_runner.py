@@ -245,48 +245,97 @@ def _build_localizer_for_farm(task, route_id: str, map_id: str):
         return None
 
 
+SHINY_BUOY_DEFAULT_LEVEL = "2"
+
 SHINY_BUOY_LEVELS: dict[str, dict[str, Any]] = {
-    "low": {
-        "label": "标准（低）",
-        "min_confidence": 0.90,
-        "min_margin": 0.54,
-        "min_template_score": 0.83,
+    "1": {
+        "level": 1,
+        "label": "1档",
+        "min_confidence": 0.950,
+        "min_margin": 0.70,
+        "min_template_score": 0.88,
+        "min_frames": 3,
+        "min_span_s": 0.60,
+    },
+    "2": {
+        "level": 2,
+        "label": "2档",
+        "min_confidence": 0.970,
+        "min_margin": 0.76,
+        "min_template_score": 0.92,
         "min_frames": 4,
         "min_span_s": 1.00,
     },
-    "medium": {
-        "label": "严苛（中）",
-        "min_confidence": 0.94,
-        "min_margin": 0.66,
-        "min_template_score": 0.88,
+    "3": {
+        "level": 3,
+        "label": "3档",
+        "min_confidence": 0.980,
+        "min_margin": 0.82,
+        "min_template_score": 0.94,
         "min_frames": 5,
-        "min_span_s": 1.25,
+        "min_span_s": 1.30,
     },
-    "high": {
-        "label": "极严（高）",
-        "min_confidence": 0.97,
-        "min_margin": 0.76,
-        "min_template_score": 0.92,
+    "4": {
+        "level": 4,
+        "label": "4档",
+        "min_confidence": 0.988,
+        "min_margin": 0.87,
+        "min_template_score": 0.955,
         "min_frames": 6,
         "min_span_s": 1.60,
     },
+    "5": {
+        "level": 5,
+        "label": "5档",
+        "min_confidence": 0.993,
+        "min_margin": 0.91,
+        "min_template_score": 0.970,
+        "min_frames": 7,
+        "min_span_s": 1.90,
+    },
+    "6": {
+        "level": 6,
+        "label": "6档",
+        "min_confidence": 0.996,
+        "min_margin": 0.94,
+        "min_template_score": 0.980,
+        "min_frames": 8,
+        "min_span_s": 2.20,
+    },
+}
+
+_LEGACY_BUOY_LEVEL_MAP: dict[str, str] = {
+    "low": "1",
+    "medium": "2",
+    "strict": "2",
+    "high": "2",
+    "ultra": "3",
 }
 
 
 def _resolve_buoy_level(raw: Any) -> str:
-    val = str(raw or "medium").strip().lower()
-    if val == "strict":
-        return "medium"
-    if val == "ultra":
-        return "high"
-    return val if val in SHINY_BUOY_LEVELS else "medium"
+    if isinstance(raw, bool) or raw is None:
+        return SHINY_BUOY_DEFAULT_LEVEL
+    if isinstance(raw, (int, float)) and math.isfinite(float(raw)):
+        clamped = max(1, min(6, int(round(float(raw)))))
+        return str(clamped)
+    val = str(raw).strip().lower()
+    if val in _LEGACY_BUOY_LEVEL_MAP:
+        return _LEGACY_BUOY_LEVEL_MAP[val]
+    if val in SHINY_BUOY_LEVELS:
+        return val
+    try:
+        clamped = max(1, min(6, int(round(float(val)))))
+        return str(clamped)
+    except (TypeError, ValueError):
+        return SHINY_BUOY_DEFAULT_LEVEL
 
 
-def _probe_shiny(frame, *, buoy_level: str = "medium") -> tuple[bool, float, str]:
+def _probe_shiny(frame, *, buoy_level: Any = SHINY_BUOY_DEFAULT_LEVEL) -> tuple[bool, float, str]:
     """纯 3D 浮标刷闪检测：与巡航共用最新 3D 浮标 CNN + 互斥复核策略，不看小地图图标。"""
     if frame is None or getattr(frame, "ndim", 0) != 3:
         return False, 0.0, ""
-    cfg = SHINY_BUOY_LEVELS.get(_resolve_buoy_level(buoy_level), SHINY_BUOY_LEVELS["medium"])
+    cfg = SHINY_BUOY_LEVELS.get(_resolve_buoy_level(buoy_level), SHINY_BUOY_LEVELS[SHINY_BUOY_DEFAULT_LEVEL])
     ov = None
     ov_on = False
     try:
@@ -301,7 +350,11 @@ def _probe_shiny(frame, *, buoy_level: str = "medium") -> tuple[bool, float, str
     best_score = 0.0
     detail = ""
     try:
-        from src.image.minimap_special_icon import detect_world_marker, world_buoy_matches_kind
+        from src.image.minimap_special_icon import (
+            detect_world_marker,
+            world_buoy_has_active_model,
+            world_buoy_matches_kind,
+        )
         hits = detect_world_marker(
             frame,
             world_visible=True,
@@ -309,10 +362,15 @@ def _probe_shiny(frame, *, buoy_level: str = "medium") -> tuple[bool, float, str
             min_margin=float(cfg["min_margin"]),
             min_template_score=float(cfg["min_template_score"]),
         )
+        # 四分类模型（3D 浮标 CNN / 新-int8 / 新-fp32）激活时 detect_world_marker 已完成四分类互斥，
+        # 仅在纯模板回退模式下额外调用双模板互斥复核，避免对同一候选重复跑两遍模型。
+        need_extra_kind_check = not world_buoy_has_active_model()
         for hit in hits:
             center = hit[0]
             score = float(hit[1]) if len(hit) > 1 else 0.0
-            if not world_buoy_matches_kind(frame, center, "special", min_confidence=float(cfg["min_confidence"])):
+            if need_extra_kind_check and not world_buoy_matches_kind(
+                frame, center, "special", min_confidence=float(cfg["min_confidence"]),
+            ):
                 continue
             if ov_on:
                 cx, cy = float(center[0]), float(center[1])
@@ -323,7 +381,7 @@ def _probe_shiny(frame, *, buoy_level: str = "medium") -> tuple[bool, float, str
                         48.0,
                         48.0,
                         f"3D特殊浮标 {score:.2f}",
-                        COLOR_RED if score >= float(SHINY_BUOY_LEVELS["high"]["min_confidence"]) else COLOR_YELLOW,
+                        COLOR_RED if score >= float(cfg["min_confidence"]) else COLOR_YELLOW,
                     )
                 )
             if score > best_score:
@@ -458,11 +516,21 @@ def _filter_farm_hp_bars(hp_bars, lock_stars, *, in_combat_already: bool = False
 _COMBAT_CROP_STORAGE_ROOT: str | None = None
 
 
-def _detect_combat_target(frame, *, target_name: str = "", ocr=None, in_combat_already: bool = False) -> dict[str, Any] | None:
-    """基于「鼠标中键锁定米字星 + 进战红血条 + 高精奇波环」的零 OCR 索敌（已剔除高误检的敌对红名检测）。"""
+def _detect_combat_target(
+    frame,
+    *,
+    target_name: str = "",
+    ocr=None,
+    in_combat_already: bool = False,
+    allow_boss_hp: bool = False,
+    suppress_normal_hp: bool = False,
+    read_boss_name: bool = False,
+) -> dict[str, Any] | None:
+    """基于「鼠标中键锁定米字星 + 进战红血条/Boss固定血条 + 高精奇波环」的零 OCR 索敌（已剔除高误检的敌对红名检测）。"""
     if frame is None or getattr(frame, "ndim", 0) != 3:
         return None
     from src.perception.combat_target import (
+        detect_boss_hud,
         detect_enemy_hp_bars,
         detect_kibo_nameplates,
         detect_lockon_star,
@@ -471,8 +539,9 @@ def _detect_combat_target(frame, *, target_name: str = "", ocr=None, in_combat_a
 
     fw = float(frame.shape[1])
     lock_stars = detect_lockon_star(frame)
-    raw_hp_bars = detect_enemy_hp_bars(frame)
-    hp_bars = _filter_farm_hp_bars(raw_hp_bars, lock_stars, in_combat_already=in_combat_already)
+    raw_hp_bars = [] if suppress_normal_hp else detect_enemy_hp_bars(frame)
+    hp_bars = _filter_farm_hp_bars(raw_hp_bars, lock_stars, in_combat_already=in_combat_already) if raw_hp_bars else []
+    boss_status = detect_boss_hud(frame, ocr_engine=ocr, read_name=read_boss_name) if allow_boss_hp else None
     ov = None
     ov_on = False
     try:
@@ -501,6 +570,18 @@ def _detect_combat_target(frame, *, target_name: str = "", ocr=None, in_combat_a
             for s in lock_stars[:2]:
                 bx, by, bw, bh = s.bbox
                 cboxes.append(OverlayBox(float(bx), float(by), float(bw), float(bh), "锁定米字星", COLOR_YELLOW))
+            if boss_status is not None:
+                bx, by, bw, bh = boss_status.hp_bbox
+                b_lbl = boss_status.boss_name or "Boss"
+                fury_tag = " · FURY" if boss_status.is_furious else ""
+                cboxes.append(OverlayBox(
+                    float(bx),
+                    float(by),
+                    float(bw),
+                    float(bh),
+                    f"{b_lbl} {boss_status.bars_remaining}/{boss_status.total_bars}条 {int(boss_status.hp_ratio * 100)}% 破刃{int(boss_status.break_ratio * 100)}%{fury_tag}",
+                    COLOR_RED,
+                ))
             for b in hp_bars[:6]:
                 bx, by, bw, bh = b.bbox
                 cboxes.append(OverlayBox(float(bx), float(by), float(max(16, bw)), float(max(8, bh)), f"血条 {int(round(float(b.hp_ratio) * 100))}% · {int(b.total_width)}px", COLOR_RED))
@@ -510,20 +591,33 @@ def _detect_combat_target(frame, *, target_name: str = "", ocr=None, in_combat_a
             ov.update_layer("farm_combat", cboxes)
         except Exception:
             pass
-    hp_w = int(hp_bars[0].total_width) if hp_bars else 0
+    hp_w = int(hp_bars[0].total_width) if hp_bars else (int(boss_status.hp_total_width) if boss_status is not None else 0)
     # 游戏中同时只能锁定一个目标：若检测到 >=2 个“锁定米字星”，其中必有残血红点/战斗受击光斑，直接判为已进战开打（不再切人引怪）
-    # 仅在真正见到红血条时才算进战并有血条宽度；禁止多星框伪造 hp_total_width=100 跳过 2 号位远程拉怪
+    # 仅在真正见到红血条/Boss血条时才算进战并有血条宽度；禁止多星框伪造 hp_total_width=100 跳过 2 号位远程拉怪
     if lock_stars:
         star = lock_stars[0]
         return {
             "found": True,
             "locked": True,
-            "in_combat": bool(hp_bars),
-            "hp_total_width": hp_w if hp_bars else 0,
+            "in_combat": bool(hp_bars or boss_status is not None),
+            "hp_total_width": hp_w if (hp_bars or boss_status is not None) else 0,
             "source": "lockon",
             "bbox": star.bbox,
             "offset_x_px": float(star.cx) - fw * 0.5,
             "ring_diameter_px": 48.0,
+            "boss": boss_status,
+        }
+    if boss_status is not None:
+        return {
+            "found": True,
+            "locked": False,
+            "in_combat": True,
+            "hp_total_width": hp_w,
+            "source": "boss",
+            "bbox": boss_status.hp_bbox,
+            "offset_x_px": 0.0,
+            "ring_diameter_px": 48.0,
+            "boss": boss_status,
         }
     if hp_bars:
         bar = hp_bars[0]
@@ -729,7 +823,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
 
     localizer = _build_localizer_for_farm(task, rid, mid)
     stop_on_shiny = bool(task.config.get("刷闪遇闪停机起飞", True))
-    buoy_level = _resolve_buoy_level(task.config.get("刷闪浮标识别档位", "medium"))
+    buoy_level = _resolve_buoy_level(task.config.get("刷闪浮标识别档位", SHINY_BUOY_DEFAULT_LEVEL))
     buoy_level_cfg = SHINY_BUOY_LEVELS[buoy_level]
     if purpose == "shiny" and stop_on_shiny:
         try:
@@ -868,6 +962,108 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
     else:
         cur_pos = [float(pts0["x"]), float(pts0["y"])]
     cur_heading = float(getattr(task, "_patrol_arrival_heading", 0.0) or 0.0)
+
+    # 加载地图大小/中/小 Boss 点位（小 Boss 黄点 + 可 TP 大中 Boss 点），用于 37m/35m 距离门控
+    _boss_world = None
+    try:
+        _reg_b = getattr(task, "_registry", None)
+        if _reg_b is not None:
+            _boss_world = _reg_b.get(task.config.get("地图")) or _reg_b.get(mid)
+    except Exception:
+        _boss_world = None
+    try:
+        from src.map.boss_sites import boss_sites as _load_boss_sites
+        _real_boss_sites = [
+            s for s in _load_boss_sites(mid, _boss_world)
+            if s.get("kind") in ("minor", "teleport")
+        ]
+    except Exception:
+        _real_boss_sites = []
+
+    BOSS_DETECT_RANGE_M = 37.0
+    BOSS_SUPPRESS_NORMAL_HP_RANGE_M = 35.0
+    boss_fight_state: dict[str, Any] = {
+        "active": False,
+        "name": "",
+        "ocr_tried": False,
+        "bars": 0,
+        "total_bars": 0,
+        "furious": False,
+        "last_log_t": 0.0,
+    }
+
+    def _boss_proximity_state() -> tuple[dict[str, Any] | None, float, bool, bool]:
+        """返回 (最近Boss点, 距离_m, 是否允许识别Boss血条<=37m, 是否关闭普通血条识别<=35m)。"""
+        if not _real_boss_sites:
+            return None, float("inf"), False, False
+        px, py = float(cur_pos[0]), float(cur_pos[1])
+        best_site = None
+        best_d2 = float("inf")
+        for s in _real_boss_sites:
+            d2 = (px - float(s["x"])) ** 2 + (py - float(s["y"])) ** 2
+            if d2 < best_d2:
+                best_d2 = d2
+                best_site = s
+        dist_m = math.sqrt(best_d2) / max(0.5, units)
+        return best_site, dist_m, (dist_m <= BOSS_DETECT_RANGE_M), (dist_m <= BOSS_SUPPRESS_NORMAL_HP_RANGE_M)
+
+    def _observe_boss_status(boss_st, nearest_boss: dict[str, Any] | None) -> None:
+        if boss_st is None:
+            if boss_fight_state["active"]:
+                bname = boss_fight_state["name"] or (nearest_boss.get("name") if nearest_boss else "") or "Boss"
+                task.log_info(f"【Boss战结束】「{bname}」血条消失")
+                boss_fight_state.update(active=False, name="", ocr_tried=False, bars=0, total_bars=0, furious=False)
+            return
+        if not boss_fight_state["name"]:
+            ocr_name = (getattr(boss_st, "boss_name", "") or "").strip()
+            site_name = (nearest_boss.get("name") if nearest_boss else "") or ""
+            boss_fight_state["name"] = ocr_name or site_name
+        if getattr(boss_st, "boss_name", ""):
+            boss_fight_state["ocr_tried"] = True
+        bname = boss_fight_state["name"] or "Boss"
+        total_b = max(int(boss_fight_state["total_bars"]), int(boss_st.total_bars))
+        bars_b = min(total_b, int(boss_st.bars_remaining)) if total_b > 0 else int(boss_st.bars_remaining)
+        eff_total_hp = (float(bars_b - 1) + float(boss_st.hp_ratio)) / float(max(1, total_b))
+        is_fur = bool(boss_st.fury_detected or eff_total_hp <= 0.50)
+
+        if not boss_fight_state["active"]:
+            boss_fight_state.update(
+                active=True,
+                bars=bars_b,
+                total_bars=total_b,
+                furious=is_fur,
+                last_log_t=time.perf_counter(),
+            )
+            task.log_info(
+                f"【Boss战】锁定「{bname}」（{bars_b}/{total_b}条血 · HP {int(round(boss_st.hp_ratio * 100))}% · 破刃 {int(round(boss_st.break_ratio * 100))}%）"
+            )
+            return
+
+        boss_fight_state["total_bars"] = total_b
+        if bars_b < int(boss_fight_state["bars"]):
+            boss_fight_state["bars"] = bars_b
+            task.log_info(f"【Boss换血】「{bname}」剩余 {bars_b}/{total_b} 条血")
+        if is_fur and not boss_fight_state["furious"]:
+            boss_fight_state["furious"] = True
+            reason_f = "检测到 FURY 标识" if boss_st.fury_detected else f"总血量 {int(round(eff_total_hp * 100))}% <= 50%"
+            task.log_info(f"【Boss狂暴】「{bname}」进入狂暴状态（{reason_f}）")
+
+    def _detect_combat_here(frame, *, in_combat_already: bool = False) -> dict[str, Any] | None:
+        nearest_b, _, allow_b, suppress_n = _boss_proximity_state()
+        need_name = bool(allow_b and not boss_fight_state["ocr_tried"])
+        ocr_eng = getattr(task, "ocr", None) if need_name else None
+        det = _detect_combat_target(
+            frame,
+            target_name="",
+            ocr=ocr_eng,
+            in_combat_already=in_combat_already,
+            allow_boss_hp=allow_b,
+            suppress_normal_hp=suppress_n,
+            read_boss_name=need_name,
+        )
+        if allow_b:
+            _observe_boss_status(det.get("boss") if isinstance(det, dict) else None, nearest_b)
+        return det
 
     task.log_info(
         f"刷闪工作站启动："
@@ -1133,8 +1329,10 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             try:
                 from src.perception.debug_overlay import get_debug_overlay
                 if get_debug_overlay().is_enabled():
-                    from src.perception.combat_target import publish_combat_ui_overlay
-                    publish_combat_ui_overlay(frame, include_targets=True)
+                    from src.perception.combat_target import detect_boss_hud, publish_combat_ui_overlay
+                    _, _, _ov_allow_b, _ov_suppress_n = _boss_proximity_state()
+                    _ov_boss = detect_boss_hud(frame) if _ov_allow_b else None
+                    publish_combat_ui_overlay(frame, include_targets=True, boss_status=_ov_boss, skip_normal_hp=_ov_suppress_n)
             except Exception:
                 pass
 
@@ -1354,14 +1552,17 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         try:
             f_sh = _grab_world()
             if f_sh is not None:
-                from src.perception.combat_target import detect_enemy_hp_bars, detect_lockon_star
+                from src.perception.combat_target import detect_boss_hud, detect_enemy_hp_bars, detect_lockon_star
+                _, _, _sh_allow_b, _sh_suppress_n = _boss_proximity_state()
                 stars_sh = detect_lockon_star(f_sh)
                 if stars_sh:
                     _dispatch_mmb(task, screen_guard=world_guard)
                     task.log_info("【遇闪保护】已停手并按中键解除目标锁定")
                     time.sleep(0.18)
                     stars_sh = []
-                if _filter_farm_hp_bars(detect_enemy_hp_bars(f_sh), stars_sh):
+                _sh_boss = detect_boss_hud(f_sh) if _sh_allow_b else None
+                _sh_hp = False if _sh_suppress_n else bool(_filter_farm_hp_bars(detect_enemy_hp_bars(f_sh), stars_sh))
+                if _sh_boss is not None or _sh_hp:
                     task.log_info("【遇闪保护】检测到仍处于战斗状态，后撤拉开尝试脱战…")
                     _tap_key("s", 1.25)
                     time.sleep(0.22)
@@ -1458,8 +1659,9 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         }
         return "stop"
 
-    shiny_streak: dict[str, Any] = {"count": 0, "first_t": 0.0, "last_t": 0.0, "miss": 0}
+    shiny_streak: dict[str, Any] = {"hits": []}
     shiny_triggered_flag = False
+    SHINY_WINDOW_S = 4.0
 
     def _consume_shiny_probe(matched: bool, detail: str, frame, *, now_s: float | None = None) -> bool:
         nonlocal shiny_triggered_flag
@@ -1468,28 +1670,18 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         if purpose != "shiny" or not stop_on_shiny:
             return False
         t_now = time.perf_counter() if now_s is None else float(now_s)
-        if t_now - shiny_streak["last_t"] > 2.5:
-            shiny_streak.update(count=0, first_t=0.0, last_t=0.0, miss=0)
+        # 4 秒滑动时间窗累计：容忍游戏卡帧、特效遮挡与浮标闪烁导致的短时漏检，
+        # 只要最近 4 秒内累计命中达到帧数门限且首尾跨度达到时长门限即确认停机。
+        hits: list[float] = [ts for ts in shiny_streak["hits"] if (t_now - ts) <= SHINY_WINDOW_S]
         if not matched:
-            shiny_streak["miss"] = int(shiny_streak.get("miss", 0)) + 1
-            if shiny_streak["miss"] >= 2:
-                shiny_streak.update(count=0, first_t=0.0, last_t=0.0, miss=0)
+            shiny_streak["hits"] = hits
             return False
-        shiny_streak["miss"] = 0
+        hits.append(t_now)
+        shiny_streak["hits"] = hits
         min_frames = int(buoy_level_cfg["min_frames"])
         min_span_s = float(buoy_level_cfg["min_span_s"])
-        if shiny_streak["count"] == 0:
-            shiny_streak.update(count=1, first_t=t_now, last_t=t_now)
-            if min_frames <= 1:
-                shiny_streak.update(count=0, first_t=0.0, last_t=0.0, miss=0)
-                if _handle_shiny_hit("confirmed", detail, frame=frame) == "stop":
-                    shiny_triggered_flag = True
-                    return True
-            return False
-        shiny_streak["count"] += 1
-        shiny_streak["last_t"] = t_now
-        if shiny_streak["count"] >= min_frames and (t_now - shiny_streak["first_t"]) >= min_span_s:
-            shiny_streak.update(count=0, first_t=0.0, last_t=0.0, miss=0)
+        if len(hits) >= min_frames and (hits[-1] - hits[0]) >= min_span_s:
+            shiny_streak["hits"] = []
             if _handle_shiny_hit("confirmed", detail, frame=frame) == "stop":
                 shiny_triggered_flag = True
                 return True
@@ -1552,7 +1744,14 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         if detect_lockon_star(frame):
                             combat_res = {"locked": True, "found": True}
                     else:
-                        combat_res = _detect_combat_target(frame, target_name=combat_target_name, ocr=None)
+                        _, _, _bg_allow_b, _bg_suppress_n = _boss_proximity_state()
+                        combat_res = _detect_combat_target(
+                            frame,
+                            target_name=combat_target_name,
+                            ocr=None,
+                            allow_boss_hp=_bg_allow_b,
+                            suppress_normal_hp=_bg_suppress_n,
+                        )
                 return {
                     "gen": gen,
                     "ts": ts,
@@ -1597,7 +1796,12 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         """极速战斗存活复检（<0.6ms，只查米字星与红血条，不跑 CNN/蓝环，避免打轴卡顿发呆）。"""
         if frame is None:
             return False
-        from src.perception.combat_target import detect_enemy_hp_bars, detect_lockon_star
+        from src.perception.combat_target import detect_boss_hud, detect_enemy_hp_bars, detect_lockon_star
+        _, _, _fast_allow_b, _fast_suppress_n = _boss_proximity_state()
+        if _fast_allow_b and detect_boss_hud(frame) is not None:
+            return True
+        if _fast_suppress_n:
+            return False
         stars_f = detect_lockon_star(frame)
         return bool(_filter_farm_hp_bars(detect_enemy_hp_bars(frame), stars_f, in_combat_already=True))
 
@@ -1609,6 +1813,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         """
         nonlocal active_char, actions_executed, smart_char_entered_at, smart_char_idx, last_f_break_at, smart_mash_combo_idx, smart_mash_combo_unlock_at, last_er_key
         from src.perception.combat_target import (
+            detect_boss_hud,
             detect_enemy_hp_bars,
             detect_f_break_prompt,
             detect_lockon_star,
@@ -1730,9 +1935,14 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         _update_pose(f_sm)
                         if callable(is_out_of_fence) and is_out_of_fence():
                             return False
+                    nearest_b_sm, _, allow_b_sm, suppress_n_sm = _boss_proximity_state()
+                    need_bname_sm = bool(allow_b_sm and not boss_fight_state["ocr_tried"])
+                    boss_sm = detect_boss_hud(f_sm, ocr_engine=getattr(task, "ocr", None) if need_bname_sm else None, read_name=need_bname_sm) if allow_b_sm else None
+                    if allow_b_sm:
+                        _observe_boss_status(boss_sm, nearest_b_sm)
                     stars_sm = detect_lockon_star(f_sm)
-                    raw_hps_sm = detect_enemy_hp_bars(f_sm)
-                    hps_sm = _filter_farm_hp_bars(raw_hps_sm, stars_sm, in_combat_already=True)
+                    raw_hps_sm = [] if suppress_n_sm else detect_enemy_hp_bars(f_sm)
+                    hps_sm = _filter_farm_hp_bars(raw_hps_sm, stars_sm, in_combat_already=True) if raw_hps_sm else []
                     if _COMBAT_CROP_STORAGE_ROOT and (raw_hps_sm or stars_sm):
                         try:
                             from src.perception.combat_target_cnn import collect_combat_target_crops
@@ -1747,15 +1957,15 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     party_sm = read_party_status(f_sm) if (auto_ult_switch or low_hp_switch or bool(getattr(task, "config", {}).get("识别框叠加显示", False))) else []
                     rd_sm = read_skill_readiness(f_sm)
                     c_obs_sm = combo_tracker.observe(f_sm, now_sm)
-                    publish_combat_ui_overlay(f_sm, party=party_sm or None, skill_rd=rd_sm, combo_obs=c_obs_sm, include_targets=True)
+                    publish_combat_ui_overlay(f_sm, party=party_sm or None, skill_rd=rd_sm, combo_obs=c_obs_sm, include_targets=True, boss_status=boss_sm, skip_normal_hp=suppress_n_sm)
                     # 0) 最高优先级检测「[F] 失衡击破」：亮起立刻暂停打轴，连点确认触发后再继续
                     if _try_trigger_f_break(f_sm):
                         last_hp_seen_at = time.perf_counter()
                         continue
                     in_switch_grace = now_sm < switch_grace_until
-                    if hps_sm:
+                    if hps_sm or boss_sm is not None:
                         last_hp_seen_at = now_sm
-                        if (not in_switch_grace) and callable(on_far) and int(hps_sm[0].total_width) < min_hp_width:
+                        if hps_sm and (not in_switch_grace) and callable(on_far) and int(hps_sm[0].total_width) < min_hp_width:
                             on_far(bool(stars_sm))
                     elif not in_switch_grace:
                         # COMBO 还在但看不到血条超过 1.2s：立刻退回外层重锁/转视角找怪，绝不对空气瞎打也不误判脱战
@@ -1960,9 +2170,14 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         return False
                     last_hud_frame = f_mid
                     last_hud_t = now_t
+                    nearest_b_m, _, allow_b_m, suppress_n_m = _boss_proximity_state()
+                    need_bname_m = bool(allow_b_m and not boss_fight_state["ocr_tried"])
+                    boss_m = detect_boss_hud(f_mid, ocr_engine=getattr(task, "ocr", None) if need_bname_m else None, read_name=need_bname_m) if allow_b_m else None
+                    if allow_b_m:
+                        _observe_boss_status(boss_m, nearest_b_m)
                     stars_m = detect_lockon_star(f_mid)
-                    raw_hps_m = detect_enemy_hp_bars(f_mid)
-                    hps_m = _filter_farm_hp_bars(raw_hps_m, stars_m, in_combat_already=True)
+                    raw_hps_m = [] if suppress_n_m else detect_enemy_hp_bars(f_mid)
+                    hps_m = _filter_farm_hp_bars(raw_hps_m, stars_m, in_combat_already=True) if raw_hps_m else []
                     if _COMBAT_CROP_STORAGE_ROOT and (raw_hps_m or stars_m):
                         try:
                             from src.perception.combat_target_cnn import collect_combat_target_crops
@@ -1977,9 +2192,9 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     c_obs = combo_tracker.observe(f_mid, now_t)
                     party_m = read_party_status(f_mid) if (auto_ult_switch or low_hp_switch or bool(getattr(task, "config", {}).get("识别框叠加显示", False))) else []
                     rd_m = read_skill_readiness(f_mid) if bool(getattr(task, "config", {}).get("识别框叠加显示", False)) else None
-                    publish_combat_ui_overlay(f_mid, party=party_m or None, skill_rd=rd_m, combo_obs=c_obs, include_targets=True)
+                    publish_combat_ui_overlay(f_mid, party=party_m or None, skill_rd=rd_m, combo_obs=c_obs, include_targets=True, boss_status=boss_m, skip_normal_hp=suppress_n_m)
                     in_switch_grace = now_t < switch_grace_until
-                    if hps_m:
+                    if hps_m or boss_m is not None:
                         last_hp_seen_at = now_t
                     elif not in_switch_grace:
                         miss_lim_m = 1.2 if c_obs.combo_active else 1.6
@@ -2868,7 +3083,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     f_l = _grab_world()
                     if f_l is not None:
                         _update_pose(f_l)
-                        d_l = _detect_combat_target(f_l, target_name="", ocr=None)
+                        d_l = _detect_combat_here(f_l)
                         if d_l is not None and (d_l.get("locked") or d_l.get("in_combat")):
                             return d_l
             return None
@@ -2894,7 +3109,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             # 1) 仅在连续确认当前画面确实看不到八角星且无血条时，才按一次中键解除可能残留的屏外锁定，绝不误解当前可见目标！
             if force_unlock_first:
                 f_u1 = _grab_world()
-                d_u1 = _detect_combat_target(f_u1, target_name="", ocr=None) if f_u1 is not None else None
+                d_u1 = _detect_combat_here(f_u1) if f_u1 is not None else None
                 if d_u1 is not None and (d_u1.get("locked") or d_u1.get("in_combat")):
                     return d_u1
                 _dispatch_mmb(task, screen_guard=world_guard)
@@ -2917,7 +3132,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     f_rs = _grab_world()
                     if f_rs is not None:
                         _update_pose(f_rs)
-                        d_rs = _detect_combat_target(f_rs, target_name="", ocr=None)
+                        d_rs = _detect_combat_here(f_rs)
                         if d_rs is not None and (d_rs.get("locked") or d_rs.get("in_combat")):
                             task.log_info(f"【意外脱锁重锁】第 {idx_s + 1}/3 次 60° 扇形扫查重新锁定成功")
                             return d_rs
@@ -2936,7 +3151,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     break
                 _update_pose(f_c)
                 if step_c > 0 or d_cur is None or "bbox" not in d_cur:
-                    d_new = _detect_combat_target(f_c, target_name="", ocr=None)
+                    d_new = _detect_combat_here(f_c)
                     if d_new is not None and (d_new.get("locked") or d_new.get("in_combat")):
                         d_cur = d_new
                     elif step_c > 0:
@@ -3052,7 +3267,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     _tap_key(skey_a, 0.36)
                     _keep_walking(1.2)
                     continue
-                d_chk = _detect_combat_target(f_chk, target_name="", ocr=None)
+                d_chk = _detect_combat_here(f_chk)
                 if d_chk is None or not (d_chk.get("locked") or d_chk.get("in_combat")):
                     # 未检测到目标时立刻停步，绝不按着 W 盲冲往围栏边缘跑；连续 3 帧看不到再判脱锁退出
                     _stop_walking()
@@ -3106,7 +3321,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 f_ag = _grab_world()
                 if f_ag is not None:
                     _update_pose(f_ag)
-                    d_ag = _detect_combat_target(f_ag, target_name="", ocr=None)
+                    d_ag = _detect_combat_here(f_ag)
                     if d_ag is not None and d_ag.get("in_combat"):
                         seen_hp_local = True
             return still_locked_local, seen_hp_local, last_in_ellipse_local, close_by_spin
@@ -3198,7 +3413,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                                 _ensure_unlocked()
                                 task.log_info(f"[围栏保护] 远程拉怪时超出电子围栏（R={r_m:.0f}m），解锁回巡逻环")
                                 return "out_of_fence"
-                            d_rp = _detect_combat_target(f_rp, target_name="", ocr=None)
+                            d_rp = _detect_combat_here(f_rp)
                             if d_rp is not None and d_rp.get("in_combat"):
                                 rp_hp_w = int(d_rp.get("hp_total_width", 0) or 0)
                                 if near_fence_edge and 0 < rp_hp_w < EDGE_FACE_HP_PX:
@@ -3250,7 +3465,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                                                 _ensure_unlocked()
                                                 task.log_info(f"[围栏保护] 远程拉怪迈步超出电子围栏（R={r_m:.0f}m），解锁回巡逻环")
                                                 return "out_of_fence"
-                                            d_rpm = _detect_combat_target(f_rpm, target_name="", ocr=None)
+                                            d_rpm = _detect_combat_here(f_rpm)
                                             if d_rpm is not None and d_rpm.get("in_combat"):
                                                 rpm_hp_w = int(d_rpm.get("hp_total_width", 0) or 0)
                                                 if near_fence_edge and 0 < rpm_hp_w < EDGE_FACE_HP_PX:
@@ -3357,7 +3572,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                                 return "shiny_stop"
                             combat_ax, combat_ay = cur_pos[0], cur_pos[1]
                             _set_combat_anchor(combat_ax, combat_ay, 20.0)
-                        d_post = _detect_combat_target(f_post, target_name="", ocr=None, in_combat_already=seen_hp_bar)
+                        d_post = _detect_combat_here(f_post, in_combat_already=seen_hp_bar)
                         if d_post is not None and (d_post.get("locked") or d_post.get("in_combat")):
                             rn_p, _, _ = _star_ellipse_norm(f_post, d_post)
                             last_star_in_ellipse = (rn_p <= 1.0)
@@ -3560,7 +3775,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 if now >= mmb_abandon_until and det_now is not None and det_now.get("locked"):
                     time.sleep(0.14)
                     f_lk = _grab_world()
-                    d_lk = _detect_combat_target(f_lk, target_name="", ocr=None) if f_lk is not None else None
+                    d_lk = _detect_combat_here(f_lk) if f_lk is not None else None
                     if d_lk is not None and (d_lk.get("locked") or d_lk.get("in_combat")):
                         task.log_info(f"【持续锁定】据点「{st['name']}」检测到已锁定目标，直接拉怪贴近（不重复按中键）")
                         res_e = _engage_locked_loop(d_lk)
@@ -3581,7 +3796,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     f_probe = _grab_world()
                     if f_probe is not None:
                         _update_pose(f_probe)
-                        cand = _detect_combat_target(f_probe, target_name="", ocr=None)
+                        cand = _detect_combat_here(f_probe)
                         if cand is not None and (cand.get("in_combat") or cand.get("locked")):
                             _stop_walking()
                             task.log_info(f"【中键索敌】据点「{st['name']}」绕圈中锁中目标，贴近开打")
@@ -3929,8 +4144,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 from src.perception.combat_target_cnn import get_collection_stats
                 st_cnt = get_collection_stats()
                 task.log_info(
-                    f"[战斗CNN切片采集] 本轮采集完成：血条={st_cnt.get('hp_bar', 0)}，"
-                    f"丝血={st_cnt.get('hp_bar_low', 0)}，米字星={st_cnt.get('lockon_star', 0)}，"
+                    f"[战斗CNN切片采集] 本轮采集完成：低血量={st_cnt.get('hp_bar_low', 0)}，"
                     f"蓝色奇波环={st_cnt.get('kibo_ring', 0)}"
                 )
             except Exception:

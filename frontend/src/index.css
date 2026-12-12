@@ -604,3 +604,87 @@ body:has(> #root > .game-map-overlay) { background: transparent; }
 .game-map-card-close:hover { background: var(--muted); color: var(--foreground); }
 .game-map-card-actions { display: flex; gap: 6px; }
 .game-map-card-actions button { flex: 1; }
+
+@keyframes kibo-sprite-frames {
+  from { transform: translateX(0); }
+  to { transform: translateX(-100%); }
+}
+.kibo-sprite-frame-box {
+  display: inline-block;
+  overflow: hidden;
+  position: relative;
+  line-height: 0;
+}
+.kibo-sprite-img {
+  display: block;
+  height: 100%;
+  width: auto;
+  max-width: none;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  animation: kibo-sprite-frames 1s steps(var(--kibo-frames, 8)) infinite;
+  will-change: transform;
+}
+.kibo-sprite-img--layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+@keyframes kibo-shiny-sparkle {
+  0%, 100% { opacity: 0.15; transform: scale(0.55) rotate(0deg); }
+  50% { opacity: 1; transform: scale(1.1) rotate(22deg); }
+}
+.map-player-kibo {
+  position: relative;
+  display: inline-flex;
+  width: 44px;
+  height: 44px;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
+  pointer-events: none;
+}
+.map-player-kibo .kibo-sprite-frame-box {
+  position: relative;
+  z-index: 1;
+  filter:
+    drop-shadow(1px 0 0 rgba(253, 224, 71, 0.95))
+    drop-shadow(-1px 0 0 rgba(253, 224, 71, 0.95))
+    drop-shadow(0 1px 0 rgba(253, 224, 71, 0.95))
+    drop-shadow(0 -1px 0 rgba(253, 224, 71, 0.95));
+}
+.map-player-kibo-sparkles {
+  position: absolute;
+  inset: -4px;
+  pointer-events: none;
+  z-index: 2;
+}
+.map-player-kibo-spark {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  will-change: transform, opacity;
+  animation: kibo-shiny-sparkle 1.8s ease-in-out infinite;
+}
+.map-player-kibo-spark--a {
+  top: 2px;
+  right: 1px;
+}
+.map-player-kibo-spark--b {
+  bottom: 3px;
+  left: 2px;
+  width: 8px;
+  height: 8px;
+  animation-delay: 0.9s;
+}
+.map-player-kibo-dir {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+  filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.8));
+}

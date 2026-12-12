@@ -301,8 +301,10 @@ export const api = {
   resetSpecialKiboAlarmSound: () => request<SpecialKiboAlarmSettings>('/api/special-kibo-alarm/sound', { method: 'DELETE' }),
   testSpecialKiboAlarmSound: () => post<{ ok: true }>('/api/special-kibo-alarm/test', {}),
   uiPreferences: () => request<import('./types').UiPreferencesResponse>('/api/ui-preferences', { cache: 'no-store' }),
-  setUiPreferences: (patch: Partial<Pick<import('./types').UiPreferences, 'last_map_id' | 'persistent_coordinates' | 'persistent_scan' | 'persistent_auto_refresh' | 'persistent_coverage' | 'special_icon_model' | 'game_map_overlay_enabled'>>) =>
+  setUiPreferences: (patch: Partial<Pick<import('./types').UiPreferences, 'last_map_id' | 'persistent_coordinates' | 'persistent_scan' | 'persistent_auto_refresh' | 'persistent_coverage' | 'special_icon_model' | 'game_map_overlay_enabled' | 'player_cursor'>>) =>
     post<import('./types').UiPreferencesResponse>('/api/ui-preferences', patch),
+  kiboCursorCatalog: (refresh = false) =>
+    request<import('./types').KiboCursorCatalog>(`/api/kibo-cursors/catalog${refresh ? '?refresh=1' : ''}`, { cache: 'no-store' }),
   specialIconModel: () => request<import('./types').SpecialIconModelResponse>('/api/special-icon-model', { cache: 'no-store' }),
   recordingDraft: (session_id: string, smoothing: number, signal?: AbortSignal) =>
     request<RecordingPreview>('/api/recording/draft', { method: 'POST', body: JSON.stringify({ session_id, smoothing }), signal }),
@@ -809,3 +811,5 @@ export function wsUrl() {
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
   return `${proto}://${window.location.host}/api/ws?t=${encodeURIComponent(token)}`
 }
+
+export const kiboCursorSpriteUrl = (id: string) => `/api/kibo-cursors/sprite/${encodeURIComponent(id)}`

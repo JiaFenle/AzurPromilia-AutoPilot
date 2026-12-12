@@ -339,7 +339,7 @@ def run_egg_thief(task, run, *, adapter=None):
                             raise
                         if callable(log_info):
                             log_info(
-                                f'偷蛋飞行阶段失败({getattr(exc, "code", type(exc).__name__)})，'
+                                f'偷蛋飞行阶段失败({getattr(exc, "code", type(exc).__name__)}: {exc})，'
                                 f'按安全与诊断策略「{POLICY_LABELS.get(policy, policy.value)}」'
                                 f'第 {leg_attempt + 1}/{flight_retry_budget} 次从传送点重试'
                             )
@@ -1109,8 +1109,8 @@ class PatrolEggAdapter:
             stop_radius_m=0.25 if ground else 0.22,
             max_distance_m=6.0 if ground else 26.0,
             gain=gain,
-            safe_leg=lambda a, b: self.controller.safe_leg(Point(*a), Point(*b)),
-            clearance=lambda p: self.controller.clearance(Point(*p)),
+            safe_leg=None if ground else (lambda a, b: self.controller.safe_leg(Point(*a), Point(*b))),
+            clearance=None if ground else (lambda p: self.controller.clearance(Point(*p))),
         )
         if plan is None:
             return None
@@ -1387,6 +1387,8 @@ class PatrolEggAdapter:
             pick_ground_recovery_key,
         )
         from src.autopilot.precision_arrival import (
+            _KEY_HEADING_OFFSET_DEG,
+            _wrap_angle_diff_deg,
             execute_ground_turn_tap,
             infer_camera_heading_from_step,
         )
@@ -1408,6 +1410,49 @@ class PatrolEggAdapter:
                 self.controller.heading = est
                 self.camera_heading = est
         dist_m = math.dist(obs.position, target_xy) / max(self.units, 1e-6)
+        log_info = getattr(self.task, 'log_info', None)
+
+        def _recalibrate_ground_camera(step_key, before_xy, after_xy, before_d, after_d):
+            if self.controller is None:
+                return
+            key_u = str(step_key or '').upper()
+            moved_away = after_d > before_d + 0.15
+            dx = float(after_xy[0]) - float(before_xy[0])
+            dy = float(after_xy[1]) - float(before_xy[1])
+            disp_m = math.hypot(dx, dy) / max(self.units, 1e-6)
+            axis_mismatch = False
+            if disp_m >= 0.20 and key_u in _KEY_HEADING_OFFSET_DEG and self.controller.heading is not None:
+                actual_deg = math.degrees(math.atan2(dy, dx)) % 360.0
+                expected_deg = (float(self.controller.heading) - _KEY_HEADING_OFFSET_DEG[key_u]) % 360.0
+                axis_mismatch = abs(_wrap_angle_diff_deg(actual_deg, expected_deg)) > 20.0
+            if disp_m >= 0.20 and (moved_away or axis_mismatch or not getattr(self, '_ground_heading_locked', False)):
+                prev_hdg = None if (moved_away or axis_mismatch) else self.controller.heading
+                inferred = infer_camera_heading_from_step(
+                    key_u,
+                    dx,
+                    dy,
+                    units=self.units,
+                    prev_heading=prev_hdg,
+                    min_displacement_m=0.20,
+                )
+                if inferred is not None:
+                    self.controller.heading = inferred
+                    self.camera_heading = inferred
+                    self._ground_heading_locked = True
+                    return
+            # 若受地形阻挡/短点按位移不足，用按键后小地图角色正面箭头反推真实镜头朝向
+            if key_u in _KEY_HEADING_OFFSET_DEG:
+                arrow_after = self._read_ground_arrow_heading()
+                if arrow_after is not None:
+                    arrow_cam = (float(arrow_after) + _KEY_HEADING_OFFSET_DEG[key_u]) % 360.0
+                    cur_hdg = self.controller.heading
+                    if (cur_hdg is None
+                            or not getattr(self, '_ground_heading_locked', False)
+                            or abs(_wrap_angle_diff_deg(arrow_cam, float(cur_hdg))) > 25.0):
+                        self.controller.heading = arrow_cam
+                        self.camera_heading = arrow_cam
+                        self._ground_heading_locked = True
+
         if dist_m > 0.35:
             before_pos = obs.position
             stall_cnt = int(getattr(self, '_ground_stall_count', 0))
@@ -1418,11 +1463,15 @@ class PatrolEggAdapter:
                 self.check()
                 plan = None
             if plan is not None:
+                if callable(log_info):
+                    hdg_val = getattr(self.controller, 'heading', None)
+                    hdg_s = f'{hdg_val:.1f}' if isinstance(hdg_val, (int, float)) else 'None'
+                    arr_s = f'{arrow_heading:.1f}' if isinstance(arrow_heading, (int, float)) else 'None'
+                    log_info(f'地面微调[{attempt}]: dist={dist_m:.2f}m, cam={hdg_s}, arrow={arr_s}, key={plan.key.lower()}, hop={use_jump}')
                 after_obs = self.observe(interactions=True)
                 if after_obs is not None and after_obs.active_egg:
                     return True
-                if (self.controller is not None and after_obs is not None
-                        and after_obs.position is not None):
+                if after_obs is not None and after_obs.position is not None:
                     after_dist_m = math.dist(after_obs.position, target_xy) / max(self.units, 1e-6)
                     disp_m = math.hypot(after_obs.position[0] - before_pos[0], after_obs.position[1] - before_pos[1]) / max(self.units, 1e-6)
                     if use_jump:
@@ -1431,21 +1480,7 @@ class PatrolEggAdapter:
                         self._ground_stall_count = stall_cnt + 1
                     else:
                         self._ground_stall_count = 0
-                    moved_away = after_dist_m > dist_m + 0.15
-                    if moved_away or not getattr(self, '_ground_heading_locked', False):
-                        prev_hdg = None if moved_away else self.controller.heading
-                        inferred = infer_camera_heading_from_step(
-                            plan.key,
-                            after_obs.position[0] - before_pos[0],
-                            after_obs.position[1] - before_pos[1],
-                            units=self.units,
-                            prev_heading=prev_hdg,
-                            min_displacement_m=0.15,
-                        )
-                        if inferred is not None:
-                            self.controller.heading = inferred
-                            self.camera_heading = inferred
-                            self._ground_heading_locked = True
+                    _recalibrate_ground_camera(plan.key, before_pos, after_obs.position, dist_m, after_dist_m)
                 return True
         turn_axes = (
             self.controller.movement_axes
@@ -1458,11 +1493,11 @@ class PatrolEggAdapter:
             target_xy,
             turn_axes,
             arrow_heading=arrow_heading,
+            force_directional=(dist_m > 1.0),
         )
         before = time.monotonic()
         before_pos = obs.position
         hop_turn = (attempt >= 3) and (attempt % 3 == 0) and (dist_m > 0.25)
-        log_info = getattr(self.task, 'log_info', None)
         if callable(log_info):
             hdg_val = getattr(self.controller, 'heading', None)
             hdg_s = f'{hdg_val:.1f}' if isinstance(hdg_val, (int, float)) else 'None'
@@ -1484,24 +1519,9 @@ class PatrolEggAdapter:
         after_obs = self.observe(interactions=True)
         if after_obs is not None and after_obs.active_egg:
             return True
-        if (self.controller is not None and after_obs is not None
-                and after_obs.position is not None and before_pos is not None):
+        if after_obs is not None and after_obs.position is not None and before_pos is not None:
             after_dist_m = math.dist(after_obs.position, target_xy) / max(self.units, 1e-6)
-            moved_away = after_dist_m > dist_m + 0.15
-            if moved_away or not getattr(self, '_ground_heading_locked', False):
-                prev_hdg = None if moved_away else self.controller.heading
-                inferred = infer_camera_heading_from_step(
-                    facing_key,
-                    after_obs.position[0] - before_pos[0],
-                    after_obs.position[1] - before_pos[1],
-                    units=self.units,
-                    prev_heading=prev_hdg,
-                    min_displacement_m=0.15,
-                )
-                if inferred is not None:
-                    self.controller.heading = inferred
-                    self.camera_heading = inferred
-                    self._ground_heading_locked = True
+            _recalibrate_ground_camera(facing_key, before_pos, after_obs.position, dist_m, after_dist_m)
         return True
 
     def can_continue(self, leg):

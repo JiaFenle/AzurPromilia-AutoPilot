@@ -40,6 +40,21 @@ class HpBarHit:
     bbox: tuple[int, int, int, int]  # (x, y, w, h) in full frame
 
 
+@dataclass(frozen=True)
+class BossHudStatus:
+    hp_ratio: float
+    total_hp_ratio: float
+    bars_remaining: int
+    total_bars: int
+    break_ratio: float
+    fury_detected: bool
+    is_furious: bool
+    boss_name: str
+    hp_width: int
+    hp_total_width: int
+    hp_bbox: tuple[int, int, int, int]  # (x, y, w, h) in full frame
+
+
 def _load_ring_template() -> tuple[np.ndarray, np.ndarray] | None:
     global _RING_TMPL_CACHE
     if _RING_TMPL_CACHE is not None:
@@ -241,43 +256,51 @@ def detect_enemy_hp_bars(
     cnts, _ = cv2.findContours(pr_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     rg_diff = sr - sg
+    rb_diff = sr - sb
     hits: list[HpBarHit] = []
     for c in cnts:
         bx, by, bw, bh = cv2.boundingRect(c)
-        if not (3 <= bh <= 22):
+        if not (3 <= bh <= 22) or bw < 6:
             continue
-        trough_w = 0
+        aspect = bw / max(1.0, float(bh))
+        fill = cv2.contourArea(c) / max(1.0, float(bw * bh))
+        if fill < 0.58:
+            continue
+        # 残血极短红段（bw < 24）不再依赖右侧透明空槽；只要呈规整红条矩形（aspect >= 0.55）并过深红渐变校验即放行
         if bw < 24:
-            # 残血最后一点点（8~23px）：必须右侧紧连真实暗灰空血条槽才认，彻底杜绝花草误报同时稳抓残血条
-            if bw < 5:
+            if aspect < 0.55:
                 continue
-            trough_w = _has_empty_hp_trough_right(sub, bx, by, bw, bh)
-            if trough_w < 24:
-                continue
-        else:
-            aspect = bw / max(1.0, float(bh))
-            if aspect < 2.8:
-                continue
-            fill = cv2.contourArea(c) / max(1.0, float(bw * bh))
-            if fill < 0.58:
-                continue
-        # 1) 垂直粉红->正红渐变校验（残血带空槽时略放宽至 dG>=20, top_r>=185；独立血条维持 dG>=30, top_r>=200）
+        elif aspect < 2.8:
+            continue
+        # 1) 垂直粉红->正红渐变 + 底部正红饱和度校验：
+        #    实机血条上半粉红(G≈155)->下半正红(G≈66, R-G≈130~160, R-B≈125~160)；
+        #    红花/泛红皮肤只有浅粉红、缺少深红通道（bot_g>115, p90_rg<100, 深红像素占比≈0），在此直接过滤。
         band_h = max(1, bh // 3)
         top_g = float(sg[by:by + band_h, bx:bx + bw].mean())
         bot_g = float(sg[by + bh - band_h:by + bh, bx:bx + bw].mean())
         top_r = float(sr[by:by + band_h, bx:bx + bw].mean())
-        min_dg = 20.0 if trough_w >= 24 else 30.0
-        min_tr = 185.0 if trough_w >= 24 else 200.0
-        if (top_g - bot_g) < min_dg or top_r < min_tr:
+        min_dg = 42.0 if bw < 24 else 45.0
+        min_tr = 195.0 if bw < 24 else 200.0
+        if (top_g - bot_g) < min_dg or top_r < min_tr or bot_g > 108.0:
+            continue
+        roi_r = sr[by:by + bh, bx:bx + bw]
+        roi_rg = rg_diff[by:by + bh, bx:bx + bw]
+        roi_rb = rb_diff[by:by + bh, bx:bx + bw]
+        p90_rg = float(np.percentile(roi_rg, 90))
+        p90_rb = float(np.percentile(roi_rb, 90))
+        if p90_rg < 115.0 or p90_rb < 105.0:
+            continue
+        deep_red_frac = float(((roi_r >= 175) & (roi_rg >= 105) & (roi_rb >= 95)).mean())
+        if deep_red_frac < 0.20:
             continue
         # 2) 上下边缘锐度校验：血条内部红度显著高于正上方/正下方 2px 场景背景
-        bar_rg = float(rg_diff[by:by + bh, bx:bx + bw].mean())
+        bar_rg = float(roi_rg.mean())
         edge_drops: list[float] = []
         if by >= 3:
             edge_drops.append(bar_rg - float(rg_diff[by - 3:by - 1, bx:bx + bw].mean()))
         if by + bh + 3 <= sh:
             edge_drops.append(bar_rg - float(rg_diff[by + bh + 1:by + bh + 3, bx:bx + bw].mean()))
-        if edge_drops and max(edge_drops) < (20.0 if trough_w >= 24 else 26.0):
+        if edge_drops and max(edge_drops) < (24.0 if bw < 24 else 26.0):
             continue
 
         fx = x0 + bx
@@ -1100,6 +1123,139 @@ class RedRingDodgeTracker:
         return False
 
 
+def detect_boss_hud(
+    frame: np.ndarray,
+    *,
+    ocr_engine=None,
+    read_name: bool = False,
+) -> BossHudStatus | None:
+    """检测屏幕上方固定位置的 Boss 血条、右上角剩余血条红点、下方白色破刃条、FURY 狂暴标识与 Boss 名称。"""
+    if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3:
+        return None
+    fh, fw = frame.shape[:2]
+    if fw < 640 or fh < 360:
+        return None
+
+    # 1) 固定 Boss 血条区域（1080p: x=651..1271, y=92..103）
+    x0 = max(0, int(round(fw * (651.0 / 1920.0))))
+    x1 = min(fw, int(round(fw * (1271.0 / 1920.0))))
+    y0 = max(0, int(round(fh * (92.0 / 1080.0))))
+    y1 = min(fh, int(round(fh * (103.0 / 1080.0))))
+    bar_w = x1 - x0
+    bar_h = y1 - y0
+    if bar_w < 80 or bar_h < 3:
+        return None
+
+    hp_roi = frame[y0:y1, x0:x1]
+    hb = hp_roi[:, :, 0].astype(np.int16)
+    hg = hp_roi[:, :, 1].astype(np.int16)
+    hr = hp_roi[:, :, 2].astype(np.int16)
+    red_mask = (hr >= 150) & ((hr - hg) >= 42) & ((hr - hb) >= 30)
+    col_red = red_mask.mean(axis=0) >= 0.35
+    red_cols = int(col_red.sum())
+    if red_cols < max(12, int(bar_w * 0.03)):
+        return None
+    # 血条从左向右填充，左端前 12% 必须有红条像素，防止顶部红色天空/特效误报
+    if not bool(col_red[:max(10, int(bar_w * 0.12))].any()):
+        return None
+
+    red_idx = np.where(col_red)[0]
+    rightmost_red = int(red_idx[-1]) + 1
+    hp_ratio = max(0.01, min(1.0, float(rightmost_red) / float(bar_w)))
+
+    # 2) 右上角红点计数（2条血有左/右两个点：x=1242, 1262；1条血通常无点）
+    dy0 = max(0, int(round(fh * (66.0 / 1080.0))))
+    dy1 = min(fh, int(round(fh * (77.0 / 1080.0))))
+    left_dot_x0 = max(0, int(round(fw * (1241.0 / 1920.0))))
+    left_dot_x1 = min(fw, int(round(fw * (1253.0 / 1920.0))))
+    right_dot_x0 = max(0, int(round(fw * (1261.0 / 1920.0))))
+    right_dot_x1 = min(fw, int(round(fw * (1273.0 / 1920.0))))
+
+    def _is_dot_red(dx_a: int, dx_b: int) -> bool:
+        if dy1 <= dy0 or dx_b <= dx_a:
+            return False
+        patch = frame[dy0:dy1, dx_a:dx_b]
+        pb = patch[:, :, 0].astype(np.int16)
+        pg = patch[:, :, 1].astype(np.int16)
+        pr = patch[:, :, 2].astype(np.int16)
+        return float(((pr >= 155) & ((pr - pg) >= 38) & ((pr - pb) >= 28)).mean()) >= 0.22
+
+    dot_left = _is_dot_red(left_dot_x0, left_dot_x1)
+    dot_right = _is_dot_red(right_dot_x0, right_dot_x1)
+    if dot_left and dot_right:
+        bars_remaining, total_bars = 2, 2
+    elif dot_left or dot_right:
+        bars_remaining, total_bars = 1, 2
+    else:
+        bars_remaining, total_bars = 1, 1
+
+    total_hp_ratio = max(0.0, min(1.0, (float(bars_remaining - 1) + hp_ratio) / float(total_bars)))
+
+    # 3) 血条下方白色破刃条（韧性条，1080p: y=105..107）
+    by0 = max(0, int(round(fh * (105.0 / 1080.0))))
+    by1 = min(fh, int(round(fh * (107.0 / 1080.0))))
+    break_ratio = 0.0
+    if by1 > by0:
+        brk_roi = frame[by0:by1, x0:x1]
+        bb = brk_roi[:, :, 0].astype(np.int16)
+        bg = brk_roi[:, :, 1].astype(np.int16)
+        br = brk_roi[:, :, 2].astype(np.int16)
+        bmax = np.maximum(np.maximum(bb, bg), br)
+        bmin = np.minimum(np.minimum(bb, bg), br)
+        wht_mask = (bmin >= 180) & ((bmax - bmin) <= 90)
+        col_wht = wht_mask.mean(axis=0) >= 0.45
+        if int(col_wht.sum()) >= 6:
+            break_ratio = max(0.0, min(1.0, float(int(np.where(col_wht)[0][-1]) + 1) / float(bar_w)))
+
+    # 4) 血条正下方 FURY 狂暴字样检测（1080p: x=874..1046, y=108..144）
+    fy0 = max(0, int(round(fh * (108.0 / 1080.0))))
+    fy1 = min(fh, int(round(fh * (144.0 / 1080.0))))
+    fx0 = max(0, int(round(fw * (874.0 / 1920.0))))
+    fx1 = min(fw, int(round(fw * (1046.0 / 1920.0))))
+    fury_detected = False
+    if fy1 > fy0 and fx1 > fx0:
+        f_roi = frame[fy0:fy1, fx0:fx1]
+        fb = f_roi[:, :, 0].astype(np.int16)
+        fg = f_roi[:, :, 1].astype(np.int16)
+        fr = f_roi[:, :, 2].astype(np.int16)
+        fury_px = int(((fr >= 165) & ((fr - fg) >= 55) & ((fr - fb) >= 45)).sum())
+        fury_thresh = max(45, int(round(180.0 * (float(fh) / 1080.0) ** 2)))
+        if fury_px >= fury_thresh:
+            fury_detected = True
+
+    is_furious = bool(fury_detected or (total_hp_ratio <= 0.50))
+
+    # 5) 可选 Boss 名称 OCR（1080p: x=645..1160, y=56..90）
+    boss_name = ""
+    if read_name and ocr_engine is not None:
+        ny0 = max(0, int(round(fh * (56.0 / 1080.0))))
+        ny1 = min(fh, int(round(fh * (90.0 / 1080.0))))
+        nx0 = max(0, int(round(fw * (645.0 / 1920.0))))
+        nx1 = min(fw, int(round(fw * (1160.0 / 1920.0))))
+        if ny1 > ny0 + 8 and nx1 > nx0 + 20:
+            try:
+                ncrop = frame[ny0:ny1, nx0:nx1]
+                boxes = ocr_engine.ocr(ncrop, box=None) or []
+                parts = [str(getattr(b, "name", "") or "").strip() for b in boxes if float(getattr(b, "confidence", 0) or 0) >= 0.45]
+                boss_name = " ".join(p for p in parts if p)
+            except Exception:
+                boss_name = ""
+
+    return BossHudStatus(
+        hp_ratio=round(hp_ratio, 4),
+        total_hp_ratio=round(total_hp_ratio, 4),
+        bars_remaining=bars_remaining,
+        total_bars=total_bars,
+        break_ratio=round(break_ratio, 4),
+        fury_detected=fury_detected,
+        is_furious=is_furious,
+        boss_name=boss_name,
+        hp_width=rightmost_red,
+        hp_total_width=bar_w,
+        hp_bbox=(x0, y0, bar_w, bar_h),
+    )
+
+
 def publish_combat_ui_overlay(
     frame: np.ndarray,
     *,
@@ -1107,6 +1263,8 @@ def publish_combat_ui_overlay(
     skill_rd: SkillReadiness | None = None,
     combo_obs: ComboObservation | None = None,
     include_targets: bool = False,
+    boss_status: BossHudStatus | None = None,
+    skip_normal_hp: bool = False,
 ) -> None:
     """将队伍 1/2/3 血条与大招蓝条、右下 Q/E/R 冷却状态、左侧连击 UI（及可选敌方血条/米字星）同步画到识别框叠加层。"""
     if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3:
@@ -1167,9 +1325,21 @@ def publish_combat_ui_overlay(
                 s_boxes.append(OverlayBox(bx, by, rad * 2.0, rad * 2.0, txt, col))
         ov.update_layer("farm_skills", s_boxes, frame_size=(fw, fh))
 
-        # 3) 右侧中上方 COMBO 连击 UI 框
+        # 3) COMBO 连击 UI 框（未显式传入 combo_obs 时自动检测，避免主循环同步叠加时把 COMBO 框清空）
         c_boxes: list[OverlayBox] = []
-        if combo_obs is not None and combo_obs.combo_active:
+        if combo_obs is None:
+            c_ok, c_sc, c_box = detect_combo_label(frame)
+            if c_ok and c_box is not None:
+                cbx, cby, cbw, cbh = c_box
+                c_boxes.append(OverlayBox(
+                    float(cbx),
+                    float(max(0.0, cby - cbh * 0.25)),
+                    float(cbw * 2.15),
+                    float(cbh * 1.50),
+                    f"COMBO {c_sc:.2f}",
+                    COLOR_CYAN,
+                ))
+        elif combo_obs.combo_active:
             c_txt = "COMBO 命中!" if combo_obs.hit_confirmed else "COMBO 战斗中"
             c_col = COLOR_YELLOW if combo_obs.hit_confirmed else COLOR_CYAN
             if combo_obs.box is not None:
@@ -1186,15 +1356,28 @@ def publish_combat_ui_overlay(
                 c_boxes.append(OverlayBox(fw * 0.220, fh * 0.305, fw * 0.145, fh * 0.048, c_txt, c_col))
         ov.update_layer("farm_combo", c_boxes, frame_size=(fw, fh))
 
-        # 4) 可选同步敌方血条 + 锁定米字星 + [F] 失衡击破按钮
+        # 4) 可选同步敌方血条 + Boss 血条 + 锁定米字星 + [F] 失衡击破按钮
         if include_targets:
             t_boxes: list[OverlayBox] = []
             for st in detect_lockon_star(frame)[:3]:
                 bx, by, bw, bh = st.bbox
                 t_boxes.append(OverlayBox(float(bx), float(by), float(bw), float(bh), "锁定米字星", COLOR_YELLOW))
-            for hp in detect_enemy_hp_bars(frame)[:4]:
-                bx, by, bw, bh = hp.bbox
-                t_boxes.append(OverlayBox(float(bx), float(by), float(bw), float(bh), f"血条 {int(hp.hp_ratio * 100)}%·{hp.total_width}px", COLOR_RED))
+            if boss_status is not None:
+                bx, by, bw, bh = boss_status.hp_bbox
+                b_lbl = boss_status.boss_name or "Boss"
+                fury_tag = " · FURY" if boss_status.is_furious else ""
+                t_boxes.append(OverlayBox(
+                    float(bx),
+                    float(by),
+                    float(bw),
+                    float(bh),
+                    f"{b_lbl} {boss_status.bars_remaining}/{boss_status.total_bars}条 {int(boss_status.hp_ratio * 100)}% 破刃{int(boss_status.break_ratio * 100)}%{fury_tag}",
+                    COLOR_RED,
+                ))
+            if not skip_normal_hp:
+                for hp in detect_enemy_hp_bars(frame)[:4]:
+                    bx, by, bw, bh = hp.bbox
+                    t_boxes.append(OverlayBox(float(bx), float(by), float(bw), float(bh), f"血条 {int(hp.hp_ratio * 100)}%·{hp.total_width}px", COLOR_RED))
             fb_ok, fb_sc, fb_box = detect_f_break_prompt(frame)
             if fb_ok and fb_box is not None:
                 bx, by, bw, bh = fb_box

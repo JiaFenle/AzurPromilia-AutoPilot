@@ -24,7 +24,8 @@ def _defaults():
     return dict(last_map_id=_DEFAULT_MAP, last_routes={}, persistent_coordinates=False,
                 persistent_scan=False, persistent_auto_refresh=False, persistent_coverage='60m',
                 special_icon_model='existing',
-                game_map_overlay_enabled=False)
+                game_map_overlay_enabled=False,
+                player_cursor='default')
 
 
 def _identifier(value, *, run=False):
@@ -50,6 +51,9 @@ def _validated(value):
         raise PreferencesError('????????????????????????')
     if result['special_icon_model'] not in ('existing', 'experimental', 'experimental_int8'):
         raise PreferencesError('识别模型偏好无效，原文件保持不变。')
+    from skibo.kibo_cursors import is_valid_cursor_id
+    if not is_valid_cursor_id(result.get('player_cursor')):
+        raise PreferencesError('地图箭头样式偏好无效，原文件保持不变。')
     routes = result['last_routes']
     if not isinstance(routes, dict) or len(routes) > 256:
         raise PreferencesError('最近执行航线格式无效，原文件保持不变。')
@@ -113,7 +117,7 @@ class UiPreferences:
             return deepcopy({**_read(self.path), **self._override})
 
     def patch(self, patch):
-        if not isinstance(patch, dict) or set(patch) - {'last_map_id', 'persistent_coordinates', 'persistent_scan', 'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model', 'game_map_overlay_enabled'}:
+        if not isinstance(patch, dict) or set(patch) - {'last_map_id', 'persistent_coordinates', 'persistent_scan', 'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model', 'game_map_overlay_enabled', 'player_cursor'}:
             raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围和识别模型；最近航线由实际执行事件记录。')
         with _LOCK:
             stored = _read(self.path)

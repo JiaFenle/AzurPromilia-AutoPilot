@@ -339,6 +339,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
             api.special_kibo_alarm.close()
             api.close_recording()
             api.close_manual_observation()
+            api.close_combat_crop_collector()
             api.close_resource_setup()
             api.close_map_display()
             hub.stop()
@@ -548,6 +549,20 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         result = api.set_ui_preferences(body)
         return JSONResponse(result, status_code=200 if result.get('ok') else 400,
                             headers={'Cache-Control': 'no-store'})
+
+    @app.get('/api/kibo-cursors/catalog')
+    def kibo_cursor_catalog(refresh: int = 0):
+        from skibo.kibo_cursors import fetch_bwiki_catalog
+        result = fetch_bwiki_catalog(root, force=bool(refresh))
+        return JSONResponse(result, status_code=200, headers={'Cache-Control': 'no-store'})
+
+    @app.get('/api/kibo-cursors/sprite/{pet_id}')
+    def kibo_cursor_sprite(pet_id: str):
+        from skibo.kibo_cursors import get_sprite_png
+        raw = get_sprite_png(root, None, pet_id)
+        if not raw:
+            return JSONResponse({'ok': False, 'error': '未找到奇波像素动画'}, status_code=404)
+        return Response(content=raw, media_type='image/png', headers={'Cache-Control': 'public, max-age=86400'})
 
     @app.get('/api/special-icon-model')
     def special_icon_model():

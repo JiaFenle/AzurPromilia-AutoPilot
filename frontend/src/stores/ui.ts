@@ -53,6 +53,8 @@ interface UiState {
   setRouteHubIntent: (intent: RouteHubIntent) => void
   persistentCoordinates: boolean
   gameMapOverlayEnabled: boolean
+  playerCursor: string
+  setPlayerCursor: (cursor: string) => void
   persistentScan: boolean
   persistentAutoRefresh: boolean
   persistentCoverage: 'off' | '60m' | '90m'
@@ -139,6 +141,8 @@ export const useUi = create<UiState>()(
       setRouteHubIntent: routeHubIntent => set({ routeHubIntent }),
       persistentCoordinates: false,
       gameMapOverlayEnabled: false,
+      playerCursor: 'default',
+      setPlayerCursor: playerCursor => set({ playerCursor }),
       persistentScan: false,
       persistentAutoRefresh: false,
       persistentCoverage: '60m',
@@ -154,6 +158,7 @@ export const useUi = create<UiState>()(
         const validCov = cov === 'off' || cov === '60m' || cov === '90m' ? cov : state.persistentCoverage
         set({ preferencesReady: true, persistentCoordinates: preferences.persistent_coordinates === true,
           gameMapOverlayEnabled: preferences.game_map_overlay_enabled === true,
+          playerCursor: typeof preferences.player_cursor === 'string' && preferences.player_cursor ? preferences.player_cursor : 'default',
           persistentScan: preferences.persistent_scan === true,
           persistentAutoRefresh: preferences.persistent_auto_refresh === true,
           persistentCoverage: validCov,

@@ -487,11 +487,11 @@ class DiscoveryJournal:
                                 candidate_points_3d=self._spawn_points_3d if label == 'special' else None,
                             )
                             proj_xy = [round(tx, 1), round(ty, 1)]
-                            row['position'] = proj_xy
-                            row['estimated_world'] = proj_xy
-                            row['edge_clamped'] = False
-                            row['world_buoy_confirmed'] = True
                             if label == 'special':
+                                row['position'] = proj_xy
+                                row['estimated_world'] = proj_xy
+                                row['edge_clamped'] = False
+                                row['world_buoy_confirmed'] = True
                                 row['suspected'] = False
                                 row['classification'] = 'special_kibo'
                             w3_entry = dict(
@@ -585,7 +585,8 @@ class DiscoveryJournal:
                     recent_row = matched_row_by_idx.get(idx_rd)
                     if recent_row is not None:
                         recent_row['ocr_distance_m'] = dm
-                        recent_row['world_buoy_confirmed'] = True
+                        if cat == 'special':
+                            recent_row['world_buoy_confirmed'] = True
                         recent_row['buoy_icon_center'] = rd_center
                         if same_cat_cnt >= 2:
                             co_ids = recent_row.setdefault('co_frame_buoy_ids', [])
@@ -633,14 +634,24 @@ class DiscoveryJournal:
                             if isinstance(hist2, list) and len(hist2) < 48:
                                 hist2.append(w3_entry2)
                             if recent_row.get('edge_clamped') and not recent_row.get('world_3d_range'):
-                                recent_row['position'] = proj2
-                                recent_row['estimated_world'] = proj2
-                                recent_row['edge_clamped'] = False
+                                if cat == 'special':
+                                    recent_row['position'] = proj2
+                                    recent_row['estimated_world'] = proj2
+                                    recent_row['edge_clamped'] = False
                                 recent_row['world_3d_range'] = w3_entry2
                             # 2D多帧方位 + 3D多帧球面距离联合打分：奇波蛋与特殊奇波统一执行，近距竞争点自动转区域合并
                             try:
                                 from src.map.fixed_sites import score_catalog_sites_joint
                                 cur_bind = recent_row.get('fixed_site_binding')
+                                contra_3d = self._single_frame_bearing_contradicted(
+                                    recent_row, cur_bind, ground_z_fn=gfn2)
+                                if contra_3d is not None:
+                                    cur_bind = dict(
+                                        cur_bind, status='bearing_candidates', reason=contra_3d,
+                                        site_id=None, position=None, position_source=None,
+                                    )
+                                    recent_row['fixed_site_binding'] = cur_bind
+                                    recent_row.pop('fixed_site_id', None)
                                 already_locked = (
                                     isinstance(cur_bind, dict)
                                     and cur_bind.get('status') in ('associated', 'catalog_associated', 'region_merged')
@@ -782,39 +793,7 @@ class DiscoveryJournal:
                         self.sightings.records.append(rec)
                         claimed_row_keys.add((cat, id(rec)))
                         self._log(f"3D 浮标兜底发现疑似特殊奇波（距约 {dm}m，玩家位置 x {px:.1f} · y {py:.1f}）", notify=True)
-                    elif cat == 'egg':
-                        eid = f"world_egg_{len(self.eggs) + 1:04d}"
-                        rec = dict(
-                            id=eid,
-                            run_id=source.get('run_id'),
-                            route_id=source.get('route_id'),
-                            map_id=str(self.map_id),
-                            first_seen=now_ts,
-                            last_seen=now_ts,
-                            capture_timestamp=now_ts,
-                            frame_id=result.frame_id,
-                            observations=1,
-                            source='world_marker_fallback',
-                            classification='world_buoy_fallback',
-                            suspected=True,
-                            suspected_reason='world_buoy_only',
-                            ocr_distance_m=dm,
-                            screen_xy=rd_center,
-                            buoy_icon_center=rd_center,
-                            player_pose=[round(px, 1), round(py, 1)],
-                            estimated_position=[round(px, 1), round(py, 1)],
-                            world_3d_range_probe=probe_snapshot,
-                        )
-                        if same_cat_cnt >= 2:
-                            rec['co_frame_buoy_ids'] = [result.frame_id]
-                        if rd_crop_bgr is not None and getattr(rd_crop_bgr, 'size', 0) > 0:
-                            rel_egg_img = f"egg_evidence/{eid}.jpg"
-                            rec['image'] = rel_egg_img
-                            self._egg_pending_evidence.append((rel_egg_img, rd_crop_bgr.copy()))
-                        self.eggs.append(rec)
-                        claimed_row_keys.add((cat, id(rec)))
-                        self._egg_dirty = True
-                        self._log(f"3D 浮标兜底发现疑似奇波蛋（距约 {dm}m，玩家位置 x {px:.1f} · y {py:.1f}）", notify=True)
+                    # 奇波蛋必须绑定已知目录站点；仅见 3D 浮标缺少小地图方位且无法唯一绑定，不再在玩家位置生成未绑定的 world_egg 兜底记录。
             self._publish_live_snapshot()
 
     def _joint_candidate_sites(self, label):
@@ -875,6 +854,111 @@ class DiscoveryJournal:
             record['fixed_site_binding'] = candidate['fixed_site_binding']
             record['fixed_site_binding_source'] = candidate['fixed_site_binding_source']
 
+    def _single_frame_bearing_contradicted(self, record, result, *, ground_z_fn=None):
+        """单帧 2D 射线缺少距离约束；巡航绑定前用同目标已积累的多帧 2D/3D 证据核验，阻止误绑空巢/错点。"""
+        if (not isinstance(result, dict) or result.get('method') != 'same_frame_bearing_catalog'
+                or result.get('status') != 'catalog_associated'):
+            return None
+        spos = result.get('position')
+        units = float(getattr(self, 'units', 0.0) or 0.0)
+        if (not isinstance(spos, (list, tuple)) or len(spos) != 2
+                or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in spos)
+                or not (math.isfinite(units) and units > 0.0)):
+            return None
+        sx, sy = float(spos[0]), float(spos[1])
+        # 查询候选站点地形高程，用于把 3D 浮标斜距精确折算为水平距离
+        site_z = None
+        site_id = result.get('site_id')
+        label = result.get('label')
+        if site_id and label in ('egg', 'special') and hasattr(self, '_joint_candidate_sites'):
+            try:
+                for cs in (self._joint_candidate_sites(label) or ()):
+                    if cs.get('site_id') == site_id:
+                        cpos = cs.get('position')
+                        if (isinstance(cpos, (list, tuple)) and len(cpos) == 3
+                                and isinstance(cpos[2], (int, float)) and math.isfinite(cpos[2])):
+                            site_z = float(cpos[2])
+                        break
+            except Exception:
+                site_z = None
+        if site_z is None and callable(ground_z_fn):
+            try:
+                gz = ground_z_fn((sx, sy))
+                if isinstance(gz, (int, float)) and math.isfinite(gz):
+                    site_z = float(gz)
+            except Exception:
+                site_z = None
+        # 1. 多帧小地图方位与非贴边距离一致性
+        bearing_mismatches = 0
+        for obs in (record.get('bearing_track') or ()):
+            if not isinstance(obs, dict):
+                continue
+            pose = obs.get('player_pose')
+            brg = obs.get('bearing_deg')
+            if (not isinstance(pose, (list, tuple)) or len(pose) != 2
+                    or not all(isinstance(v, (int, float)) and math.isfinite(v) for v in pose)):
+                continue
+            dx, dy = sx - float(pose[0]), sy - float(pose[1])
+            dist_m = math.hypot(dx, dy) / units
+            app_m = obs.get('apparent_m')
+            if (obs.get('edge_clamped') is False and isinstance(app_m, (int, float))
+                    and math.isfinite(app_m) and abs(dist_m - float(app_m)) > 30.0):
+                return 'contradicted_by_unclamped_distance'
+            if isinstance(brg, (int, float)) and math.isfinite(brg) and dist_m >= 15.0:
+                exp_brg = math.degrees(math.atan2(dx, dy)) % 360.0
+                err = abs((exp_brg - float(brg) + 180.0) % 360.0 - 180.0)
+                gate = max(28.0, math.degrees(math.atan2(20.0, dist_m)))
+                if err > 45.0:
+                    return 'contradicted_by_bearing_track'
+                if err > gate:
+                    bearing_mismatches += 1
+        if bearing_mismatches >= 2:
+            return 'contradicted_by_bearing_track'
+        # 2. 3D 浮标折算水平距物理上界与多帧实测位置一致性
+        target_dists = []
+        horiz_mismatches = 0
+        for w in (record.get('world_3d_history') or ()):
+            if not isinstance(w, dict):
+                continue
+            pose = w.get('player_pose')
+            d3d = w.get('d_3d_m')
+            if (isinstance(pose, (list, tuple)) and len(pose) == 2
+                    and all(isinstance(v, (int, float)) and math.isfinite(v) for v in pose)
+                    and isinstance(d3d, (int, float)) and math.isfinite(d3d) and float(d3d) > 0.0):
+                d3d_f = float(d3d)
+                hdist = math.hypot(sx - float(pose[0]), sy - float(pose[1])) / units
+                pz = w.get('player_z')
+                d_horiz_logged = w.get('d_horiz_m')
+                if (isinstance(pz, (int, float)) and math.isfinite(pz) and site_z is not None):
+                    dz = float(pz) - site_z
+                    if abs(dz) > d3d_f + max(15.0, d3d_f * 0.2):
+                        return 'contradicted_by_3d_horizontal_range'
+                    d_horiz_expected = math.sqrt(max(0.0, d3d_f * d3d_f - dz * dz))
+                    tol = max(20.0, d_horiz_expected * 0.25)
+                    if hdist > d_horiz_expected + tol:
+                        return 'contradicted_by_3d_horizontal_range'
+                    if abs(hdist - d_horiz_expected) > max(28.0, d_horiz_expected * 0.30):
+                        horiz_mismatches += 1
+                elif (isinstance(d_horiz_logged, (int, float)) and math.isfinite(d_horiz_logged)
+                        and float(d_horiz_logged) > 0.0):
+                    d_horiz_eff = min(float(d_horiz_logged), d3d_f)
+                    if hdist > d_horiz_eff + max(20.0, d_horiz_eff * 0.25):
+                        return 'contradicted_by_3d_horizontal_range'
+                else:
+                    if hdist > d3d_f + max(20.0, d3d_f * 0.25):
+                        return 'contradicted_by_3d_horizontal_range'
+            txy = w.get('target_xy')
+            if (isinstance(txy, (list, tuple)) and len(txy) == 2
+                    and all(isinstance(v, (int, float)) and math.isfinite(v) for v in txy)):
+                target_dists.append(math.hypot(sx - float(txy[0]), sy - float(txy[1])) / units)
+        if horiz_mismatches >= 2:
+            return 'contradicted_by_3d_horizontal_range'
+        if len(target_dists) >= 2:
+            target_dists.sort()
+            if target_dists[len(target_dists) // 2] > 35.0:
+                return 'contradicted_by_3d_position'
+        return None
+
     def _bind_record(self, *, label, record, source, frame_size, center, observation_time,
                      track_id, pose_evidence, range_recheck=False):
         state = self._shared_runtime
@@ -909,11 +993,16 @@ class DiscoveryJournal:
                 frame_id=source['frame_id'], captured_at=source['captured_at'],
                 observation_time=observation_time, context=context, pose_evidence=pose_evidence,
                 now=self._clock.perf_counter(), track_id=track_id, range_evidence=range_evidence)
+        contra = self._single_frame_bearing_contradicted(record, result)
+        if contra is not None:
+            result = dict(result, status='bearing_candidates', reason=contra,
+                          site_id=None, position=None, position_source=None)
         if record.get('frame_id') == source['frame_id'] and record.get('capture_timestamp') == source['captured_at']:
             record['fixed_site_binding_diagnostics'] = dict(status=result['status'],
                 reason=result.get('reason'), frame_id=source['frame_id'], captured_at=source['captured_at'])
             previous = record.get('fixed_site_binding') or {}
-            retain = (getattr(self, 'site_binding_variant', 'catalog') == 'catalog_site'
+            retain = (contra is None
+                      and getattr(self, 'site_binding_variant', 'catalog') == 'catalog_site'
                       and previous.get('status') == 'catalog_associated'
                       and previous.get('context') == list(context)
                       and (result.get('projection') or {}).get('mode') == 'bearing'
@@ -1155,31 +1244,58 @@ class DiscoveryJournal:
                 continue
             candidates.append(icon)
         eggs = detect_egg_minimap(frame, world_visible=True)
-        # 启用小地图 CNN 时，旧蛋模板/轮廓只作初筛提案，必须由 CNN 复核确认（低置信进入候选弱信号）
+        # 启用小地图模型（老 CNN / 新-fp32 / 新-int8）时，旧蛋模板/轮廓只作初筛提案，
+        # 统一交由当前选中的模型批量复核（低置信进入候选弱信号，其余否决）。
+        classify_fn = getattr(self.detector, 'classify_icon_centers', None) if cnn_selected else None
         clf = getattr(self.detector, 'classifier', None) if cnn_selected else None
-        if clf is not None and eggs:
+        is_v2_model = str(getattr(self.detector, '_effective', '') or '').startswith('minimap_icon_v2')
+        egg_min_conf = 0.80 if is_v2_model else 0.85
+        egg_min_margin = 0.35 if is_v2_model else 0.40
+        if (callable(classify_fn) or clf is not None) and eggs:
             verified_eggs = []
+            pending_eggs = []
+            pending_centers = []
             for egg in eggs:
                 ec = self._shared_center(egg)
                 if any(math.dist(ec, self._shared_center(ce)) <= 6*scale for ce in cnn_eggs):
                     verified_eggs.append(egg)
                     continue
-                pred = clf.predict_frame_icon(frame, ec)
-                if pred is not None and pred.label == 'egg' and pred.confidence >= 0.85 and pred.margin >= 0.40:
-                    verified_eggs.append(egg)
+                pending_eggs.append((egg, ec))
+                pending_centers.append(ec)
+            if pending_centers:
+                if callable(classify_fn):
+                    egg_preds = classify_fn(frame, pending_centers, scales=(128, 96))
                 else:
-                    if (pred is not None and pred.label == 'egg' and 0.45 <= pred.confidence < 0.85
-                            and pose is not None and len(pose) == 2 and pixel_radius > 0):
-                        dx_px, dy_px = float(ec[0]) - float(map_center[0]), float(ec[1]) - float(map_center[1])
-                        dist_px = math.hypot(dx_px, dy_px)
-                        if dist_px > 1.0:
-                            est_m = min(float(self.radius_m), dist_px / float(pixel_radius) * float(self.radius_m))
-                            self._record_weak_signal(
-                                label='egg', confidence=float(pred.confidence),
-                                position=(round(float(pose[0]) + (dx_px / dist_px) * est_m * float(self.units), 1),
-                                          round(float(pose[1]) + (-dy_px / dist_px) * est_m * float(self.units), 1)),
-                                timestamp=float(self._clock.time()), run_id=run_id, proposal='egg_minimap_proposal')
-                    rejected.append((ec, 'cnn', 'cnn_egg_veto'))
+                    egg_preds = []
+                    for ec in pending_centers:
+                        p = clf.predict_frame_icon(frame, ec)
+                        egg_preds.append(
+                            None if p is None else dict(
+                                label=str(p.label), confidence=float(p.confidence),
+                                margin=float(p.margin), objectness=1.0,
+                            )
+                        )
+                for (egg, ec), pred in zip(pending_eggs, egg_preds):
+                    if (isinstance(pred, dict) and pred.get('label') == 'egg'
+                            and float(pred.get('objectness', 1.0)) >= 0.50
+                            and float(pred.get('confidence', 0.0)) >= egg_min_conf
+                            and float(pred.get('margin', 0.0)) >= egg_min_margin):
+                        verified_eggs.append(egg)
+                    else:
+                        p_conf = float(pred.get('confidence', 0.0)) if isinstance(pred, dict) else 0.0
+                        if (isinstance(pred, dict) and pred.get('label') == 'egg'
+                                and 0.45 <= p_conf < egg_min_conf
+                                and pose is not None and len(pose) == 2 and pixel_radius > 0):
+                            dx_px, dy_px = float(ec[0]) - float(map_center[0]), float(ec[1]) - float(map_center[1])
+                            dist_px = math.hypot(dx_px, dy_px)
+                            if dist_px > 1.0:
+                                est_m = min(float(self.radius_m), dist_px / float(pixel_radius) * float(self.radius_m))
+                                self._record_weak_signal(
+                                    label='egg', confidence=p_conf,
+                                    position=(round(float(pose[0]) + (dx_px / dist_px) * est_m * float(self.units), 1),
+                                              round(float(pose[1]) + (-dy_px / dist_px) * est_m * float(self.units), 1)),
+                                    timestamp=float(self._clock.time()), run_id=run_id, proposal='egg_minimap_proposal')
+                        rejected.append((ec, 'cnn', 'cnn_egg_veto'))
             eggs = verified_eggs
         if cnn_selected:
             candidates, eggs, cnn_eggs = self._arbitrate_special_cnn(

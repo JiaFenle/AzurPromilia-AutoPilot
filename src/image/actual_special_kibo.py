@@ -60,6 +60,55 @@ def _program_root():
         return None
 
 
+def get_active_icon_model_variant() -> str:
+    """返回当前生效的图标识别模型档位（existing / experimental / experimental_int8）。"""
+    env = os.environ.get("APAP_SPECIAL_ICON_DETECTOR", "").strip().lower()
+    if env in ("existing", "experimental", "experimental_int8"):
+        return env
+    roots = []
+    try:
+        from skibo.desktop import data_root
+        dr = data_root()
+        if dr is not None:
+            roots.append(Path(dr))
+    except Exception:
+        pass
+    prog = _program_root()
+    if prog is not None and Path(prog) not in roots:
+        roots.append(Path(prog))
+    fallback_root = ASSET_DIR.parents[1]
+    if fallback_root not in roots:
+        roots.append(fallback_root)
+    for root in roots:
+        pref_path = root / "config" / "ui_preferences.json"
+        if pref_path.is_file():
+            val = _stored_preference(root)
+            if val in ("existing", "experimental", "experimental_int8"):
+                return val
+    return "existing"
+
+
+def get_shared_icon_v2_detector(variant: str | None = None):
+    """按选定变体（experimental / experimental_int8）返回进程内共享的 v2 检测器；不可用时返回 None。"""
+    chosen = str(variant or get_active_icon_model_variant()).strip().lower()
+    if chosen not in ("experimental", "experimental_int8"):
+        return None
+    xml_name, bin_name = (
+        (EXPERIMENTAL_INT8_XML, EXPERIMENTAL_INT8_BIN)
+        if chosen == "experimental_int8"
+        else (EXPERIMENTAL_XML, EXPERIMENTAL_BIN)
+    )
+    precision = "int8" if chosen == "experimental_int8" else "f32"
+    xml, binary = _model_paths(None, xml_name, bin_name)
+    if not xml.is_file() or not binary.is_file():
+        return None
+    try:
+        from src.perception.minimap_icon_v2 import get_shared_v2_detector
+        return get_shared_v2_detector(xml, precision=precision)
+    except Exception:
+        return None
+
+
 def _model_paths(template_path, xml_name, bin_name):
     """按数据根、程序根顺序返回拟使用的 (xml, bin) 路径；不检查内容。"""
     roots = [_variant_root(template_path)]
@@ -172,8 +221,8 @@ class ActualSpecialKiboDetector:
                                    experimental_error=message, error=message)
             return False
         try:
-            from src.perception.minimap_icon_v2 import MinimapIconV2Detector
-            detector = MinimapIconV2Detector(xml)
+            from src.perception.minimap_icon_v2 import get_shared_v2_detector
+            detector = get_shared_v2_detector(xml, precision="f32")
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             self.cnn_status.update(state="v2_load_error",
@@ -210,8 +259,8 @@ class ActualSpecialKiboDetector:
                                    experimental_error=message, error=message)
             return False
         try:
-            from src.perception.minimap_icon_v2 import MinimapIconV2Detector
-            detector = MinimapIconV2Detector(xml, precision="int8")
+            from src.perception.minimap_icon_v2 import get_shared_v2_detector
+            detector = get_shared_v2_detector(xml, precision="int8")
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             self.cnn_status.update(state="v2_int8_load_error",
@@ -274,6 +323,41 @@ class ActualSpecialKiboDetector:
     def status(self):
         """返回实际选择；模型只在构造阶段读盘，不在每帧重载。"""
         return dict(self.cnn_status)
+
+    @property
+    def classifier(self):
+        """兼容老接口：仅在现有 CNN 路径下返回底层四分类器，v2 路径请使用 classify_icon_centers。"""
+        return getattr(self._cnn, "classifier", None) if self._cnn is not None else None
+
+    def classify_icon_centers(self, frame, centers, *, scales=(128, 96)):
+        """用当前选中的图标模型（老 CNN / 新-fp32 / 新-int8）批量复核一组候选中心。"""
+        if not self.cnn_enabled or self._cnn is None or not centers:
+            return []
+        v2_fn = getattr(self._cnn, "classify_centers", None)
+        if callable(v2_fn):
+            try:
+                return v2_fn(frame, centers, scales=scales)
+            except Exception:
+                return [None] * len(centers)
+        clf = getattr(self._cnn, "classifier", None)
+        if clf is not None:
+            out = []
+            for pt in centers:
+                try:
+                    pred = clf.predict_frame_icon(frame, pt)
+                except Exception:
+                    pred = None
+                if pred is None:
+                    out.append(None)
+                else:
+                    out.append(dict(
+                        label=str(pred.label),
+                        confidence=float(pred.confidence),
+                        margin=float(pred.margin),
+                        objectness=1.0,
+                    ))
+            return out
+        return [None] * len(centers)
 
     def _scaled(self, scale):
         size = max(4, round(8 * scale))

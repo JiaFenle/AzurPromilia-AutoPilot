@@ -448,7 +448,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "刷怪多线循环": False,
             "刷怪刷新冷却(分钟)": 10.0,
             "刷闪遇闪停机起飞": True,
-            "刷闪浮标识别档位": "medium",
+            "刷闪浮标识别档位": 2,
             "战斗目标CNN切片采集": False,
             "_多图巡航航线": {},
             "识别框叠加显示": False,
@@ -549,11 +549,11 @@ class SpecialKiboScanTask(BaseGameTask):
             "快速扫描刷新": 'v77 实验特性：纯水平巡航期间按间隔轮切角色（1/2/3）重置15秒扫描CD，将有效扫描走廊半宽拉宽至75~80m；升降期间自动挂起绝不打断边飞边调。',
             "快速扫描间隔(秒)": '快速扫描轮切角色间隔（默认4.5秒，最低1.8秒以避开1.5秒切人CD，同时为黄色光圈散开留足清晰识别窗口）。',
             "快速扫描角色键": '快速扫描轮切的角色按键列表（默认 1,2，可改为 1,2,3）。',
-            "刷怪多线循环": '开启后，勾选的多条刷怪/刷闪线路跑完一整轮会自动按刷新冷却等待并重开下一轮（遇闪确认命中时仍立即停机）。',
-            "刷怪刷新冷却(分钟)": '多线循环刷怪时每轮开始到下一轮开始的最小间隔（游戏奇波刷新约 10 分钟）。',
-            "刷闪遇闪停机起飞": '开启后，刷闪模式仅通过 3D 特殊奇波浮标（与巡航同款 3D 浮标识别策略，不看小地图图标）识别命中时立即截图、播放报警音效（按报警设置）、打开大地图传回线路起点并停止任务，同时写入刷闪工坊历史记录；关闭后跳过遇闪停机。',
-            "刷闪浮标识别档位": '仅通过 3D 特殊奇波浮标识别的灵敏度档位（不看小地图图标）：低（标准）、中（严苛，默认）、高（极严，防误报）。',
-            "战斗目标CNN切片采集": '刷怪/刷闪训练数据采集开关（默认关闭，完全独立于 3D 浮标模型）：开启后自动将敌方血条（含 <15% 丝血）、锁定米字星、蓝色奇波环候选框切片保存到本地数据目录，供后续训练战斗目标 CNN。',
+            "刷怪多线循环": '开启后，多轮循环（支持单图与跨地图联跑）每跑完一轮会按最早据点的实际刷新倒计时等待冷却后再重开下一轮；遇闪确认命中时仍立即停机。',
+            "刷怪刷新冷却(分钟)": '轮间等待刷新时，每轮开始到下一轮开始的最小间隔（游戏奇波刷新约 10 分钟）。',
+            "刷闪遇闪停机起飞": '开启后，刷闪模式仅通过 3D 特殊奇波浮标（与巡航同款 3D 浮标识别策略，不看小地图图标）识别命中时立即截图、播放报警音效（按报警设置）、打开大地图传回线路起点并停止全部后续循环与定时任务，同时写入刷闪工坊历史记录；关闭后跳过遇闪停机。',
+            "刷闪浮标识别档位": '仅通过 3D 特殊奇波浮标识别的严格度档位（1～6 档滑动调节，不看小地图图标）：1 档宽松（原低档）、2 档标准（原中档）、3 档严格（默认/原高档）、4～6 档逐级加严防误报。',
+            "战斗目标CNN切片采集": '训练数据采集开关（默认关闭，仅采集低血量敌方血条 <=25% 与蓝色奇波环，独立于 3D 浮标模型）：开启并切回游戏窗口后立即后台实时采集，可在手动将怪打至残血并转动视角时高速留存多角度切片，关闭开关即停止。',
             "识别框叠加显示": '排查模式开关（默认关闭）：开启后在游戏画面顶层以透明鼠标穿透红框实时标注小地图与3D浮标命中位置及置信度（已启用防截屏排除，不污染识别与训练图），并在软件发现截图预览同步叠加命中框。',
             "_配准置信度阈值": '历史兼容参数，当前巡航不使用。',
             "_配准重试时限(秒)": '历史兼容参数，当前巡航不使用。',
@@ -612,13 +612,10 @@ class SpecialKiboScanTask(BaseGameTask):
             '看门狗自恢复次数': {'type': 'int', 'min': 0, 'max': 10},
             "小地图朝向算法": {"type": "drop_down", "options": ["legacy", "experimental", "shadow"]},
             "刷闪浮标识别档位": {
-                "type": "drop_down",
-                "options": ["low", "medium", "high"],
-                "option_labels": {
-                    "low": "标准（低）",
-                    "medium": "严苛（中）",
-                    "high": "极严（高）",
-                },
+                "type": "int",
+                "min": 1,
+                "max": 6,
+                "step": 1,
             },
             "小地图定位方案": {
                 "type": "drop_down",
@@ -1347,6 +1344,9 @@ class SpecialKiboScanTask(BaseGameTask):
             round_num = 0
             patrol_completed_normally = False
             self._shiny_stop_all = False
+            self._shiny_stop_hold = False
+            prev_round_started = time.perf_counter()
+            first_map_id = map_queue[0][0] if map_queue else None
             try:
                 while True:
                     if self.exit_event.is_set() or not getattr(self, 'enabled', True) or getattr(self, '_shiny_stop_all', False):
@@ -1360,14 +1360,57 @@ class SpecialKiboScanTask(BaseGameTask):
                         )
                         self.info_set("循环轮次", round_label)
                         if round_num > 1:
-                            self.log_info(
-                                f"巡航循环：开始{round_label}（{'跨图 ' + str(len(map_queue)) + ' 张' if is_multi_map else '单图'}）",
-                                notify=True,
-                            )
-                            self.sleep(2.0)
+                            if bool(self.config.get("刷怪多线循环", False)):
+                                _raw_cd_min = self.config.get("刷怪刷新冷却(分钟)", 10.0)
+                                cooldown_s = max(0.0, float(10.0 if _raw_cd_min is None else _raw_cd_min) * 60.0)
+                                zone_cd_map = getattr(self, "_farm_zone_cd_map", None)
+                                now_wall = time.time()
+                                ready_times: list[float] = []
+                                if isinstance(zone_cd_map, dict) and zone_cd_map:
+                                    if first_map_id:
+                                        ready_times = [
+                                            float(v.get("ready_at", 0.0))
+                                            for v in zone_cd_map.values()
+                                            if isinstance(v, dict)
+                                            and v.get("ready_at") is not None
+                                            and str(v.get("map_id") or "") == str(first_map_id)
+                                        ]
+                                    if not ready_times:
+                                        ready_times = [
+                                            float(v.get("ready_at", 0.0))
+                                            for v in zone_cd_map.values()
+                                            if isinstance(v, dict) and v.get("ready_at") is not None
+                                        ]
+                                if ready_times:
+                                    wait_s = max(0.0, min(ready_times) - now_wall)
+                                else:
+                                    wait_s = max(0.0, cooldown_s - (time.perf_counter() - prev_round_started))
+                                if wait_s > 0.5:
+                                    self.log_info(
+                                        f"已完成第 {round_num - 1} 轮（{'跨图 ' + str(len(map_queue)) + ' 张' if is_multi_map else '单图'}），"
+                                        f"等待最早据点刷新冷却 {int(round(wait_s))} 秒后重开{round_label}…",
+                                        notify=True,
+                                    )
+                                    end_wait = time.perf_counter() + wait_s
+                                    while (
+                                        time.perf_counter() < end_wait
+                                        and getattr(self, 'enabled', True)
+                                        and not self.exit_event.is_set()
+                                        and not getattr(self, '_shiny_stop_all', False)
+                                    ):
+                                        self.sleep(min(1.0, max(0.05, end_wait - time.perf_counter())))
+                                else:
+                                    self.sleep(1.0)
+                            else:
+                                self.log_info(
+                                    f"巡航循环：开始{round_label}（{'跨图 ' + str(len(map_queue)) + ' 张' if is_multi_map else '单图'}）",
+                                    notify=True,
+                                )
+                                self.sleep(2.0)
                             if self.exit_event.is_set() or not getattr(self, 'enabled', True) or getattr(self, '_shiny_stop_all', False):
                                 break
                             self._reset_run()
+                    prev_round_started = time.perf_counter()
                     if use_map_queue:
                         for idx, (target_mid, target_map, rids) in enumerate(map_queue):
                             if self.exit_event.is_set() or not getattr(self, 'enabled', True) or getattr(self, '_shiny_stop_all', False):
@@ -1390,7 +1433,8 @@ class SpecialKiboScanTask(BaseGameTask):
                     else:
                         self._run_short_patrol(full_map=True)
                     if getattr(self, '_shiny_stop_all', False):
-                        self.log_info("【遇闪最高优先级】已发现异色奇波并传送回起点，立即结束全部循环与任务。", notify=True)
+                        self._shiny_stop_hold = True
+                        self.log_info("【遇闪最高优先级】已发现异色奇波并传送回起点，立即结束全部循环、跨图队列与后续定时任务。", notify=True)
                         break
                     if loop_count > 0 and round_num >= loop_count:
                         if not self.exit_event.is_set() and getattr(self, 'enabled', True):
@@ -8997,49 +9041,12 @@ class SpecialKiboScanTask(BaseGameTask):
                 if timeline_focus_restore is not None:
                     self._patrol_no_refocus = timeline_focus_restore
                     timeline_focus_restore = None
-                if result.get('shiny_stopped'):
+                if result.get('shiny_stopped') or getattr(self, '_shiny_stop_all', False):
                     self._shiny_stop_all = True
                     self._patrol_release_route_memory()
                     break
                 self._patrol_release_route_memory()
                 route_index += 1
-                if (route_index >= len(multi_routes)
-                        and bool(self.config.get('刷怪多线循环', False))
-                        and not local_failures
-                        and all((getattr(item, 'farm_profile', None) is not None if use_route_objects
-                                 else (isinstance(item, dict) and item.get('farm_profile') is not None))
-                                for item in multi_routes)):
-                    farm_batch_rounds += 1
-                    cooldown_s = max(0.0, float(self.config.get('刷怪刷新冷却(分钟)', 10.0) or 10.0) * 60.0)
-                    # 统一以地图各据点的实际刷新倒计时为准：只要任意已冷却据点倒计时归零，就立即 TP 重开线路
-                    zone_cd_map = getattr(self, '_farm_zone_cd_map', None)
-                    now_wall = time.time()
-                    if isinstance(zone_cd_map, dict) and zone_cd_map:
-                        ready_times = [
-                            float(v.get('ready_at', 0.0))
-                            for v in zone_cd_map.values()
-                            if isinstance(v, dict) and v.get('ready_at') is not None
-                        ]
-                        if ready_times:
-                            earliest_ready = min(ready_times)
-                            wait_s = max(0.0, earliest_ready - now_wall)
-                        else:
-                            wait_s = max(0.0, cooldown_s - (time.perf_counter() - farm_batch_round_started))
-                    else:
-                        wait_s = max(0.0, cooldown_s - (time.perf_counter() - farm_batch_round_started))
-                    if wait_s > 0.5:
-                        self.log_info(
-                            f"已完成第 {farm_batch_rounds} 轮跨线刷怪，等待最早据点刷新冷却 {int(round(wait_s))} 秒后立即 TP 重开下一轮…",
-                            notify=True,
-                        )
-                        end_wait = time.perf_counter() + wait_s
-                        while time.perf_counter() < end_wait and getattr(self, 'enabled', True) and not getattr(self.executor, 'exit_event').is_set():
-                            self.sleep(min(1.0, max(0.05, end_wait - time.perf_counter())))
-                    if getattr(self, 'enabled', True) and not getattr(self.executor, 'exit_event').is_set():
-                        farm_batch_round_started = time.perf_counter()
-                        route_index = 0
-                        route_retries.clear()
-                        esc_departure_retries.clear()
             recovery_safe = True
             if local_failures:
                 status = 'configured route batch finished with deferred failures'
@@ -9999,6 +10006,7 @@ class SpecialKiboScanTask(BaseGameTask):
             reason = matched
             if not reason:
                 if (allow_unmatched_fallback and clicked < 2
+                        and self._diagnostic_screen(cur_frame, force=True) != "world"
                         and not self._is_esc_menu_open(cur_frame)
                         and not self._patrol_has_world_action_hud(cur_frame)):
                     reason = 'non_world_blocking_overlay'

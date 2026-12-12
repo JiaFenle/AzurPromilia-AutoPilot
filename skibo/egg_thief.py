@@ -98,7 +98,7 @@ def _trusted_xy(row):
     return xy(row.get('position'))
 
 
-def _site_for_row(row, catalog, sites, units, stamp):
+def _site_for_row(row, catalog, sites, units, stamp, *, binder_cache=None):
     problem = _ambiguous(row)
     if problem:
         return None, problem
@@ -113,9 +113,18 @@ def _site_for_row(row, catalog, sites, units, stamp):
             saved_binding = _mapping(binding.get('binding'))
             policy = _mapping(saved_binding.get('range_policy'))
             try:
-                binder = SiteBinder(catalog, map_id=catalog['map_id'], units_per_meter=units,
-                    radius_m=saved_binding.get('radius_m', 60.),
-                    max_range_m=policy.get('max_range_m'), discover_m=policy.get('discover_m'))
+                radius_m = saved_binding.get('radius_m', 60.)
+                max_range_m = policy.get('max_range_m')
+                discover_m = policy.get('discover_m')
+                cache_key = (radius_m, max_range_m, discover_m)
+                binder = binder_cache.get(cache_key) if isinstance(binder_cache, dict) else None
+                if binder is None:
+                    binder = SiteBinder(catalog, map_id=catalog['map_id'], units_per_meter=units,
+                        radius_m=radius_m, max_range_m=max_range_m, discover_m=discover_m)
+                    if isinstance(binder_cache, dict):
+                        binder_cache[cache_key] = binder
+                else:
+                    binder.reset()
                 replayed = {}
                 for source in saved_binding.get('source_evidence', []):
                     replayed = binder.observe('egg', center=source['center'], frame_size=source['frame_size'],
@@ -140,19 +149,36 @@ def _site_for_row(row, catalog, sites, units, stamp):
             return sites[association['site_id']], 'unique_catalog_association'
     old = _mapping(raw.get('fixed_site_binding'))
     if (old.get('status') == 'associated' and old.get('total_candidates') == 1
-            and raw.get('source', 'minimap') == 'minimap' and not raw.get('source_projection')):
+            and raw.get('source', 'minimap') in ('minimap', 'world_marker_fallback')
+            and not raw.get('source_projection')):
         cycle = kibo_cycle_start(stamp)
-        def current_evidence(value):
-            return (isinstance(value, dict) and finite(value.get('t')) and value['t'] <= last
+        upper_t = max(float(last), float(stamp)) if finite(last) else float(stamp)
+        last_in_cycle = finite(last) and kibo_cycle_start(float(last)) == cycle
+        def current_epoch_evidence(value):
+            return (isinstance(value, dict) and finite(value.get('t')) and value['t'] <= upper_t
                     and kibo_cycle_start(value['t']) == cycle)
-        replay = dict(bearing_track=[v for v in raw.get('bearing_track', []) if current_evidence(v)],
-                      world_3d_history=[v for v in raw.get('world_3d_history', []) if current_evidence(v)])
-        if current_evidence(raw.get('world_3d_range')):
+        bt_items = [v for v in raw.get('bearing_track', []) if current_epoch_evidence(v)]
+        bt_caps = [float(v['capture_timestamp']) for v in bt_items if finite(v.get('capture_timestamp'))]
+        def current_w3d_evidence(value):
+            if not (isinstance(value, dict) and finite(value.get('t'))):
+                return False
+            tv = float(value['t'])
+            if tv >= 1_000_000_000.0:
+                return tv <= upper_t and kibo_cycle_start(tv) == cycle
+            # world_3d_history/world_3d_range 在真实运行中记录 perf_counter 单调时钟
+            if not last_in_cycle or tv <= 0.0:
+                return False
+            if bt_caps:
+                return any(abs(tv - cap) <= 120.0 for cap in bt_caps)
+            return True
+        replay = dict(bearing_track=bt_items,
+                      world_3d_history=[v for v in raw.get('world_3d_history', []) if current_w3d_evidence(v)])
+        if current_w3d_evidence(raw.get('world_3d_range')):
             replay['world_3d_range'] = raw['world_3d_range']
         sites_3d = [dict(s, position=[*s['position'], s['source_world'][1]]) for s in sites.values()
                     if xy(s.get('position')) is not None and isinstance(s.get('source_world'), (list, tuple))
                     and len(s['source_world']) == 3 and finite(s['source_world'][1])]
-        joint = score_catalog_sites_joint(replay, sites_3d, units_per_meter=units)
+        joint = score_catalog_sites_joint(replay, sites_3d, units_per_meter=units, allow_region_merge=False)
         if (joint.get('status') == 'associated' and joint.get('total_candidates') == 1
                 and not joint.get('region_merged') and joint.get('site_id') == old.get('site_id')
                 and joint.get('site_id') in sites):
@@ -208,6 +234,22 @@ class EggThiefService:
                                                   dict(lock=threading.RLock(), run=None))
         self._lock = self._shared['lock']
         self._plans = OrderedDict()
+        self._catalog_cache = {}
+
+    def _load_fixed_sites_cached(self, mid):
+        from src.map.fixed_sites import _catalog_path
+        try:
+            st = _catalog_path(self.root, mid).stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._catalog_cache.pop(mid, None)
+            return load_fixed_sites(self.root, mid)
+        cached = self._catalog_cache.get(mid)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        catalog = load_fixed_sites(self.root, mid)
+        self._catalog_cache[mid] = (sig, catalog)
+        return catalog
 
     def _daily_path(self, mid, cycle):
         if mid not in SUPPORTED_MAPS:
@@ -346,7 +388,7 @@ class EggThiefService:
         records = eggs_snapshot.get('records')
         if not isinstance(records, (list, tuple)):
             raise EggThiefError('snapshot_records_required')
-        catalog = load_fixed_sites(self.root, mid)
+        catalog = self._load_fixed_sites_cached(mid)
         sites = {s['site_id']: s for s in catalog.get('eggs', ()) if isinstance(s, dict)}
         units = resolve_map_units_per_meter(mid, self.root)
         saved = self._read_daily(mid, cycle)
@@ -354,6 +396,7 @@ class EggThiefService:
         vanished = load_vanished_eggs(self.root, mid)
         aliases = {mid, field(world, 'name', mid)}
         grouped, unresolved, excluded_count = {}, [], 0
+        binder_cache = {}
         for row in records:
             if not isinstance(row, dict):
                 continue
@@ -375,7 +418,7 @@ class EggThiefService:
                 confirmed = False
             if not confirmed and not include_suspected:
                 continue
-            site, reason = _site_for_row(row, catalog, sites, units, stamp)
+            site, reason = _site_for_row(row, catalog, sites, units, stamp, binder_cache=binder_cache)
             refs = _source_refs(row)
             if site is None:
                 unresolved.append(dict(target_id=f'{mid}:{int(cycle)}:unbound:{digest(refs)[:24]}',
@@ -503,6 +546,7 @@ class EggThiefService:
                     or not attempt_id or run._attempt_id != attempt_id or target_id in run._results):
                 raise EggThiefError('stale_skip_identity')
             run._skip = (target_id, attempt_id)
+            run._sync_skip_state()
             return run.snapshot()
 
 
@@ -522,6 +566,17 @@ class EggThiefRun:
         self._targets = {t['target_id']: t for t in self._plan['targets']}
         self._results_revision = results_revision
         self._reason = self._detail = ''
+        self._sync_skip_state()
+
+    def _sync_skip_state(self):
+        # 原子元组快照供飞控高频热路径无锁读取，避免被前端轮询 candidates/results/history 持锁阻塞 ~850ms。
+        self._skip_state = (
+            self._current_target_id,
+            self._attempt_id,
+            self._skip,
+            self._status,
+            frozenset(self._results),
+        )
 
     @property
     def plan(self):
@@ -559,13 +614,14 @@ class EggThiefRun:
             self._detail = str(detail)
             self._status = 'cancelling' if self.cancel_event.is_set() else ('preparing' if phase == 'preparing' else 'running')
             self._updated_at = time.time()
+            self._sync_skip_state()
             self._save_manifest()
             return self.snapshot()
 
     def should_skip(self, target_id):
-        with self._lock:
-            return (target_id == self._current_target_id and self._skip == (target_id, self._attempt_id)
-                    and target_id not in self._results and self._status not in FINAL_STATUSES)
+        cur, att, skip, status, done = self._skip_state
+        return (target_id == cur and skip == (target_id, att)
+                and target_id not in done and status not in FINAL_STATUSES)
 
     def record_result(self, target, status, reason_code, detail='', evidence=None):
         if status not in RESULT_STATUSES:
@@ -607,6 +663,7 @@ class EggThiefRun:
             self._results_revision = daily['revision']
             self._updated_at = item['updated_at']
             self._skip = None
+            self._sync_skip_state()
             self._save_manifest()
             return deepcopy(item)
 
@@ -624,6 +681,7 @@ class EggThiefRun:
             self._reason = str(reason)
             self._updated_at = time.time()
             self._skip = None
+            self._sync_skip_state()
             self._save_manifest()
             return self.snapshot()
 
@@ -636,6 +694,7 @@ class EggThiefRun:
             if self._status not in FINAL_STATUSES:
                 self._status = 'cancelling'
                 self._updated_at = time.time()
+                self._sync_skip_state()
             # Persist on the normal phase/finish path, never on the stop caller.
             return self.snapshot()
 

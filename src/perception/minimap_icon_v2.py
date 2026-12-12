@@ -37,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import math
 from pathlib import Path
+import threading
 import time
 
 import cv2
@@ -483,5 +484,82 @@ class MinimapIconV2Detector:
             suspect_special_threshold=self.suspect_special_threshold)
         return selected
 
+    def classify_centers(self, frame: np.ndarray, centers, *, scales=(128, 96)):
+        """对任意一组候选中心做多尺度批量四分类（供小地图奇波蛋与大世界 3D 浮标复用）。
 
-__all__ = ["CLASSES", "MinimapIconV2Detector", "SCALES", "VERSION"]
+        每个中心按 scales 裁切（缩放至 128×128，与训练尺度同源），一次 OpenVINO batch 推理。
+        多尺度聚合策略：若任一尺度通过 objectness 门限且命中 egg/special_kibo，取置信度最高的
+        正向尺度；否则取置信度最高的尺度（objectness 不足时归类为 background）。
+        """
+        if (frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] < 3
+                or not centers):
+            return []
+        scale = frame.shape[0] / 1080.0
+        use_scales = tuple(int(s) for s in scales if int(s) >= 32) or (128, 96)
+        batch_channels, batch_descriptors, locations = [], [], []
+        for idx, pt in enumerate(centers):
+            cx, cy = float(pt[0]), float(pt[1])
+            for base in use_scales:
+                side = max(32, int(round(base * scale)))
+                roi = _square_roi(frame, (cx, cy), side)
+                if roi is None:
+                    continue
+                ch = to_channels(roi)
+                batch_channels.append(ch)
+                batch_descriptors.append(describe_roi(roi, ch))
+                locations.append((idx, base))
+        results: list[dict | None] = [None] * len(centers)
+        if not locations:
+            return results
+        objectness, probabilities, _, _ = self._infer(
+            np.stack(batch_channels), np.stack(batch_descriptors))
+        grouped: list[list[dict]] = [[] for _ in centers]
+        for (idx, base), obj, row in zip(locations, objectness, probabilities):
+            lbl_i = int(np.argmax(row))
+            conf = float(row[lbl_i])
+            second = float(np.partition(row, -2)[-2])
+            obj_f = float(obj)
+            eff_label = CLASSES[lbl_i] if obj_f >= self.objectness_threshold else "background"
+            grouped[idx].append(dict(
+                scale=base,
+                label=eff_label,
+                raw_label=CLASSES[lbl_i],
+                confidence=conf,
+                margin=float(conf - second),
+                objectness=obj_f,
+                probabilities={CLASSES[k]: float(row[k]) for k in range(len(CLASSES))},
+            ))
+        for idx, items in enumerate(grouped):
+            if not items:
+                continue
+            positives = [
+                it for it in items
+                if it["objectness"] >= self.objectness_threshold
+                and it["label"] in ("egg", "special_kibo")
+            ]
+            if positives:
+                results[idx] = max(positives, key=lambda it: (it["confidence"], it["margin"], it["objectness"]))
+            else:
+                results[idx] = max(items, key=lambda it: (it["confidence"], it["objectness"]))
+        return results
+
+
+_SHARED_V2_LOCK = threading.Lock()
+_SHARED_V2_CACHE: dict[tuple[str, str], MinimapIconV2Detector] = {}
+
+
+def get_shared_v2_detector(model_path, *, precision: str = "f32") -> MinimapIconV2Detector:
+    """进程内共享编译好的 OpenVINO v2 模型实例，避免巡航与 3D 浮标重复加载权重。"""
+    norm_path = str(Path(model_path).resolve())
+    norm_prec = str(precision).strip().lower()
+    key = (norm_path, norm_prec)
+    with _SHARED_V2_LOCK:
+        cached = _SHARED_V2_CACHE.get(key)
+        if cached is not None:
+            return cached
+        det = MinimapIconV2Detector(norm_path, precision=norm_prec)
+        _SHARED_V2_CACHE[key] = det
+        return det
+
+
+__all__ = ["CLASSES", "MinimapIconV2Detector", "SCALES", "VERSION", "get_shared_v2_detector"]

@@ -544,6 +544,13 @@ class PatrolSchedulerService:
             item["last_message"] = "到点时已有巡航或录制在运行，已自动跳过本次"
             return {"ok": False, "status": "skipped", "message": item["last_message"]}
 
+        if not manual:
+            task_obj = getattr(runtime, "task", None)
+            if task_obj is not None and getattr(task_obj, "_shiny_stop_hold", False):
+                item["last_status"] = "skipped"
+                item["last_message"] = "遇闪停机保护中，已自动跳过定时任务（手动启动后解除）"
+                return {"ok": False, "status": "skipped", "message": item["last_message"]}
+
         try:
             resolved = self._resolve_plan_to_routes(item)
             first_mid, first_rids = resolved[0]

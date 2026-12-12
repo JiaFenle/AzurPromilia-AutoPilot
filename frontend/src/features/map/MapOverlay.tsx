@@ -1,5 +1,5 @@
 import { LAYER_GROUPS, PAGE_TITLES } from '@/lib/layer-profiles'
-import { ChevronDown, ChevronRight, Crosshair, Layers, LocateFixed, Maximize, Minus, PanelRightClose, PanelRightOpen, Plus } from 'lucide-react'
+import { ChevronDown, ChevronRight, Crosshair, Layers, LocateFixed, Maximize, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -33,6 +33,7 @@ import { glass, pill } from './overlay-style'
 import { MapSearch } from './MapSearch'
 import { MapLegend } from './MapLegend'
 import { PreviewNotice } from './PreviewNotice'
+import { PlayerCursorButton } from './PlayerCursorPicker'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
 import { useGeometry } from '@/lib/queries'
@@ -73,17 +74,6 @@ export function MapOverlay() {
         data-map-name-occluder
         className={`absolute right-3 bottom-3 flex flex-col p-1 ${pill} [&_button]:rounded-full`}
       >
-        <Tip content="放大" side="left">
-          <Button variant="ghost" size="icon-sm" aria-label="放大" onClick={() => mapController.zoom(1)}>
-            <Plus />
-          </Button>
-        </Tip>
-        <Tip content="缩小" side="left">
-          <Button variant="ghost" size="icon-sm" aria-label="缩小" onClick={() => mapController.zoom(-1)}>
-            <Minus />
-          </Button>
-        </Tip>
-        <div className="mx-1.5 my-0.5 h-px bg-border" />
         <Tip content="适应全图" side="left">
           <Button variant="ghost" size="icon-sm" aria-label="适应全图" onClick={() => mapController.fitWorld()}>
             <Maximize />
@@ -92,6 +82,8 @@ export function MapOverlay() {
         <FollowButton />
         <div className="mx-1.5 my-0.5 h-px bg-border" />
         <GameMapOverlayToggle />
+        <div className="mx-1.5 my-0.5 h-px bg-border" />
+        <PlayerCursorButton />
       </div>
     </div>
   )
@@ -332,9 +324,6 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
 function FollowButton() {
   const follow = useUi((s) => s.followPlayer)
   const setFollow = useUi((s) => s.setFollowPlayer)
-  const hudChecked = useUi((s) => s.persistentCoordinates)
-  const scanChecked = useUi((s) => s.persistentScan)
-  const active = useEngine((state) => isTaskActive(state.snapshot))
   return (
     <Tip content={follow ? '跟随玩家：开（拖动地图可暂停）' : '跟随玩家：关'} side="left">
       <Button
@@ -342,7 +331,7 @@ function FollowButton() {
         size="icon-sm"
         aria-label="跟随玩家"
         aria-pressed={follow}
-        className={follow && (active || hudChecked || scanChecked) ? 'text-primary' : undefined}
+        className={follow ? 'bg-primary/15 text-primary hover:bg-primary/20' : 'text-muted-foreground'}
         onClick={() => setFollow(!follow)}
       >
         <LocateFixed />
@@ -478,7 +467,7 @@ function GameMapOverlayToggle() {
         aria-label="游戏大地图叠加"
         aria-pressed={enabled}
         disabled={disabled}
-        className={enabled ? 'text-primary' : 'text-muted-foreground'}
+        className={enabled ? 'bg-primary/15 text-primary hover:bg-primary/20' : 'text-muted-foreground'}
         onClick={() => write.mutate({ game_map_overlay_enabled: !enabled })}
       >
         <Layers />

@@ -591,16 +591,22 @@ def detect_world_marker(
                 uniq_cands.append((gx_h, gy_h))
             if len(uniq_cands) >= 28:
                 break
-        # 阶段二：3D 浮标 CNN 主导判定（HSV 仅作初筛；仅当 CNN 模型不可用时回退旧模板匹配）
+        # 阶段二：按用户所选模型（默认 3D 浮标 CNN，或新-int8 / 新-fp32 Top-8 双尺度）主导判定；
+        # 仅当模型均不可用时回退旧模板匹配。
         cnn_centers = [(gx_h * 2.0 + rx0, gy_h * 2.0 + ry0) for gx_h, gy_h in uniq_cands]
-        cnn_preds = _predict_world_buoy_batch(frame, cnn_centers, sy)
-        if cnn_available:
-            for cand_i, hit_xy in enumerate(cnn_centers):
-                cpred = cnn_preds[cand_i] if cand_i < len(cnn_preds) else None
-                if (cpred is not None and cpred.label == "special_kibo"
-                        and cpred.confidence >= min_confidence and cpred.margin >= min_margin
+        model_preds, model_available, _ = _predict_world_buoy_active(frame, cnn_centers, sy, max_v2_candidates=8)
+        cnn_available = model_available
+        if model_available:
+            for cand_i, cpred in enumerate(model_preds):
+                if cand_i >= len(cnn_centers) or cpred is None:
+                    continue
+                hit_xy = cnn_centers[cand_i]
+                if (cpred["label"] == "special_kibo"
+                        and float(cpred.get("objectness", 1.0)) >= 0.50
+                        and float(cpred["confidence"]) >= min_confidence
+                        and float(cpred["margin"]) >= min_margin
                         and not _in_ui_excl(hit_xy[0], hit_xy[1])):
-                    raw_hits.append((hit_xy, round(float(cpred.confidence), 4)))
+                    raw_hits.append((hit_xy, round(float(cpred["confidence"]), 4)))
         else:
             patch_r = max(32, int(round(40 * sy)))
             tpls = [t for t in (_get_special_world_template(sy * s) for s in (1.00, 0.92, 1.08, 0.84)) if t is not None]
@@ -909,16 +915,22 @@ def detect_egg_world(frame, *, world_visible=True):
             if len(uniq_ec) >= 24:
                 break
         ecnn_centers = [(gx_h * 2.0 + rx0, gy_h * 2.0 + ry0) for gx_h, gy_h in uniq_ec]
-        ecnn_preds = _predict_world_buoy_batch(frame, ecnn_centers, sy)
-        ecnn_available = any(p is not None for p in ecnn_preds)
+        ecnn_preds, ecnn_available, active_variant = _predict_world_buoy_active(
+            frame, ecnn_centers, sy, max_v2_candidates=8,
+        )
+        egg_min_margin = 0.35 if active_variant in ("experimental", "experimental_int8") else 0.40
         tpl_hits = []
         if ecnn_available:
-            for cand_i, hit_xy in enumerate(ecnn_centers):
-                epred = ecnn_preds[cand_i] if cand_i < len(ecnn_preds) else None
-                if (epred is not None and epred.label == "egg"
-                        and epred.confidence >= 0.80 and epred.margin >= 0.40):
+            for cand_i, epred in enumerate(ecnn_preds):
+                if cand_i >= len(ecnn_centers) or epred is None:
+                    continue
+                hit_xy = ecnn_centers[cand_i]
+                if (epred["label"] == "egg"
+                        and float(epred.get("objectness", 1.0)) >= 0.50
+                        and float(epred["confidence"]) >= 0.80
+                        and float(epred["margin"]) >= egg_min_margin):
                     cx, cy = hit_xy
-                    tpl_hits.append(((round(cx), round(cy)), round(float(epred.confidence), 4)))
+                    tpl_hits.append(((round(cx), round(cy)), round(float(epred["confidence"]), 4)))
         else:
             patch_r = max(32, int(round(40 * sy)))
             etpls = [t for t in (_get_egg_world_template(sy * s) for s in (1.00, 0.92, 1.08, 0.84)) if t is not None]
@@ -1025,17 +1037,75 @@ def _predict_world_buoy_batch(frame, centers, scale: float):
         return []
 
 
+def _predict_world_buoy_active(frame, centers, scale: float, *, max_v2_candidates: int = 8):
+    """按用户设置中的图标模型档位（existing / experimental / experimental_int8）对 3D 浮标候选批量四分类。
+
+    - 选 experimental / experimental_int8 且共享 v2 模型可用时：取 Top-N 候选按 (128, 96) 双尺度批量推理；
+    - 选 existing 或 v2 不可用时：回退到原 3D 浮标专用 CNN（world_buoy_cnn.npz）。
+    返回 (preds_list, model_available, effective_variant)。
+    """
+    variant = "existing"
+    try:
+        from src.image.actual_special_kibo import (
+            get_active_icon_model_variant,
+            get_shared_icon_v2_detector,
+        )
+        variant = get_active_icon_model_variant()
+        if variant in ("experimental", "experimental_int8"):
+            v2 = get_shared_icon_v2_detector(variant)
+            if v2 is not None:
+                if not centers:
+                    return [], True, variant
+                capped = list(centers[:max(1, int(max_v2_candidates))])
+                return v2.classify_centers(frame, capped, scales=(128, 96)), True, variant
+    except Exception:
+        pass
+    clf = _get_world_buoy_cnn()
+    if clf is None:
+        return [], False, "none"
+    if not centers:
+        return [], True, "existing"
+    raw = _predict_world_buoy_batch(frame, centers, scale)
+    out = [
+        None if p is None else dict(
+            label=str(p.label),
+            confidence=float(p.confidence),
+            margin=float(p.margin),
+            objectness=1.0,
+        )
+        for p in raw
+    ]
+    return out, True, "existing"
+
+
+def world_buoy_has_active_model() -> bool:
+    """当前是否存在可用的 3D 浮标四分类模型（v2 或专用 CNN），供上游跳过重复互斥推理。"""
+    try:
+        from src.image.actual_special_kibo import (
+            get_active_icon_model_variant,
+            get_shared_icon_v2_detector,
+        )
+        variant = get_active_icon_model_variant()
+        if variant in ("experimental", "experimental_int8") and get_shared_icon_v2_detector(variant) is not None:
+            return True
+    except Exception:
+        pass
+    return _get_world_buoy_cnn() is not None
+
+
 def world_buoy_matches_kind(frame, center, kind: str, *, margin: float = 0.02, min_confidence: float = 0.72) -> bool:
-    """3D 浮标互斥复核：优先使用 3D 浮标 CNN 分类互斥，回退双模板打分，只保留明显胜出的类别。"""
+    """3D 浮标互斥复核：优先使用当前选中的四分类模型（v2 或 3D 浮标 CNN）互斥，回退双模板打分。"""
     if frame is None or getattr(frame, "ndim", 0) != 3 or kind not in ("special", "egg"):
         return True
     height, width = frame.shape[:2]
     scale = height / 1080.0
-    preds = _predict_world_buoy_batch(frame, [center], scale)
-    if preds:
+    preds, model_ok, _ = _predict_world_buoy_active(frame, [center], scale, max_v2_candidates=1)
+    if model_ok and preds and preds[0] is not None:
         p = preds[0]
-        if p.confidence >= min_confidence and p.label in ("special_kibo", "egg"):
-            return (p.label == "special_kibo") if kind == "special" else (p.label == "egg")
+        if (float(p.get("objectness", 1.0)) >= 0.50
+                and float(p["confidence"]) >= min_confidence
+                and p["label"] in ("special_kibo", "egg")):
+            return (p["label"] == "special_kibo") if kind == "special" else (p["label"] == "egg")
     cx, cy = float(center[0]), float(center[1])
     half = max(28, int(round(42.0 * scale)))
     x0 = max(0, int(round(cx)) - half)

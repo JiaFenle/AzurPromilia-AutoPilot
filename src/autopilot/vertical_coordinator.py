@@ -193,6 +193,8 @@ class MobileVerticalCoordinator:
         if deferred is None:
             return False
         target_cursor = deferred.get('target_cursor', deferred['index'] + 1)
+        if deferred.get('resume_after_release') and r.brain.cursor != target_cursor:
+            target_cursor = r.brain.cursor
         if not (r.act.holding and cmd.hold and not cmd.brake and not cmd.request
                 and r.brain.phase == CRUISE and r.brain.cursor == target_cursor
                 and r._vertical is None and not r._vertical_queue and cruise_aligned

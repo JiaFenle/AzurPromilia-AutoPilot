@@ -561,6 +561,31 @@ export interface UiPreferences {
   persistent_coverage?: 'off' | '60m' | '90m'
   special_icon_model: 'existing' | 'experimental' | 'experimental_int8'
   game_map_overlay_enabled?: boolean
+  player_cursor?: string
+}
+export interface KiboCursorVariant {
+  id: string
+  label: string
+  frames: number
+  sprite_url: string
+}
+export interface KiboCursorItem {
+  id: string
+  no: number | string
+  name: string
+  frames: number
+  width: number
+  height: number
+  builtin: boolean
+  sprite_url: string
+  variants?: KiboCursorVariant[]
+}
+export interface KiboCursorCatalog {
+  ok: boolean
+  items: KiboCursorItem[]
+  cached?: boolean
+  source?: string
+  error?: string
 }
 export type SpecialIconModelId = UiPreferences['special_icon_model']
 export interface SpecialIconModelOption {

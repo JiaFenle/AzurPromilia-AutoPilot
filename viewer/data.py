@@ -488,7 +488,7 @@ def coordinate_view(record, units, *, egg=False, geometry=None, cycle=None, span
                 'coordinate_status': 'bearing_triangulated',
             }
     buoy_choice = None
-    if record.get('world_buoy_confirmed') and isinstance(record.get('world_3d_range'), dict):
+    if not egg and record.get('world_buoy_confirmed') and isinstance(record.get('world_3d_range'), dict):
         buoy_pos = xy(record.get('position')) or xy(record.get('estimated_world'))
         if buoy_pos is not None:
             buoy_choice = {
@@ -582,9 +582,16 @@ def coordinate_view(record, units, *, egg=False, geometry=None, cycle=None, span
         raw_binding = mapping(record.get('fixed_site_binding'))
         j_status = raw_binding.get('status')
         j_pos = xy(raw_binding.get('catalog_position'))
-        if j_status in ('associated', 'region_merged') and j_pos is not None:
+        j_site_id = raw_binding.get('site_id') or record.get('fixed_site_id')
+        j_egg_ok = (not egg) or (
+            j_status == 'associated'
+            and not raw_binding.get('region_merged')
+            and int(raw_binding.get('total_candidates') or 1) == 1
+            and bool(j_site_id)
+        )
+        if j_status in ('associated', 'region_merged') and j_pos is not None and j_egg_ok:
             is_rm = (not egg) and ((j_status == 'region_merged') or bool(raw_binding.get('region_merged')))
-            site_id = raw_binding.get('site_id') or record.get('fixed_site_id')
+            site_id = j_site_id
             resolved_pos = [round(float(j_pos[0]), 1), round(float(j_pos[1]), 1)]
             if egg and ((j_status == 'region_merged') or bool(raw_binding.get('region_merged'))) and site_id:
                 try:
@@ -621,30 +628,9 @@ def coordinate_view(record, units, *, egg=False, geometry=None, cycle=None, span
                     'method': 'joint_2d_3d_catalog',
                 },
             }
-    if not chosen and egg:
-        raw_binding = mapping(record.get('fixed_site_binding'))
-        proj = mapping(raw_binding.get('projection'))
-        proj_pos = xy(proj.get('position'))
-        apparent_m = proj.get('apparent_distance_m')
-        pose_allow_m = proj.get('pose_allowance_m')
-        if (proj.get('mode') == 'near_center'
-                and proj.get('edge_clamped') is False
-                and proj_pos is not None
-                and finite_number(apparent_m) and 0.0 <= float(apparent_m) <= 46.5
-                and finite_number(pose_allow_m) and 0.0 <= float(pose_allow_m) <= 10.0):
-            chosen = {
-                'position': [round(float(proj_pos[0]), 1), round(float(proj_pos[1]), 1)],
-                'uncertainty_units': round(float(pose_allow_m) * float(units or 3.2768), 2),
-                'position_source': 'minimap_near_center',
-                'coordinate_status': 'near_center_sift',
-                'position_timestamp': record.get('timestamp') or record.get('first_seen'),
-                'position_provenance': {'source_field': 'fixed_site_binding.projection',
-                    'measurement': True, 'human_confirmed': False,
-                    'method': 'minimap_near_center_sift',
-                    'note': '小地图中心圈实测投影（基准目录未收录点位，由同帧小地图 SIFT 定位确认）。'},
-                'position_gate': {'eligible': True, 'reason': 'near_center_minimap_sift',
-                    'method': 'minimap_near_center_sift'},
-            }
+    # 奇波蛋必须绑定已知目录站点，禁止未绑定的裸测距/近中心实测坐标直接作为已确认奇波蛋落点
+    if egg and chosen and chosen.get('position_source') not in ('fixed_site_catalog', 'joint_2d_3d_catalog'):
+        chosen = {}
     unlocated_reason = decisions[0]['gate']['reason'] if decisions else None
     if 'coordinate_anchor' in record and record['coordinate_anchor'] is None and not latest_gate['eligible']:
         unlocated_reason = latest_gate['reason']
@@ -1371,7 +1357,11 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
             if not persistent and vote_meta.get('region_merged'):
                 group['region_merged'] = True
                 group['region_site_count'] = max(2, int(vote_meta.get('region_site_count') or 2))
-            if vote_meta['confirmed']:
+            vote_confirmed = bool(vote_meta['confirmed'])
+            if persistent and (not vote_meta.get('site_id') or vote_meta.get('region_merged')):
+                # 奇波蛋必须唯一绑定到目录站点，不允许纯几何拟合或区域合并直接确认
+                vote_confirmed = False
+            if vote_confirmed:
                 group['position'] = vote_meta['position']
                 group['position_allowed'] = True
                 group['bearing_only'] = False
@@ -1380,6 +1370,8 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
                 src_mode = vote_meta.get('source_mode') or 'multi_ray_spawn_vote'
                 group['position_source'] = src_mode
                 group['coordinate_status'] = src_mode
+                if vote_meta.get('site_id'):
+                    group['fixed_site_id'] = vote_meta['site_id']
                 group['suspected'] = False
                 group['suspected_reason'] = None
                 group['estimated_position'] = vote_meta['position']
@@ -2125,9 +2117,21 @@ class ViewerData:
         except Exception:
             return
 
-    def units_per_meter(self, report=None):
+    def units_per_meter(self, report=None, mid=None):
         config = self._read_json(self.root / 'configs/SpecialKiboScanTask.json', {})
-        for value in [(report or {}).get('units_per_meter'), config.get('米↔单位换算'), 3.2768]:
+        map_units = None
+        if mid:
+            try:
+                from src.map.terrain import resolve_map_units_per_meter
+                map_units = resolve_map_units_per_meter(mid, self.root)
+            except Exception:
+                map_units = None
+        cfg_units = config.get('米↔单位换算')
+        # 旧版全局默认 3.2768 不得覆盖按地图标定的真实换算系数（如新芽山谷 3.900952）
+        if (map_units is not None and isinstance(cfg_units, (int, float))
+                and not isinstance(cfg_units, bool) and abs(float(cfg_units) - 3.2768) < 1e-6):
+            cfg_units = None
+        for value in [(report or {}).get('units_per_meter'), cfg_units, map_units, 3.2768]:
             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
                 return value
 
@@ -2507,11 +2511,50 @@ class ViewerData:
             payload,
         )
 
+    _EGG_HTTP_STRIP_RAW_KEYS = frozenset((
+        'bearing_track',
+        'world_3d_history',
+        'shared_icon_tracking',
+        'first_observation',
+        'observations',
+        'bearing_samples',
+        'samples',
+        'frame_history',
+        'debug_samples',
+    ))
+
+    @classmethod
+    def _slim_egg_http_record(cls, rec):
+        if not isinstance(rec, dict):
+            return rec
+        raw = rec.get('raw_record')
+        if not isinstance(raw, dict):
+            return rec
+        if not any(k in raw for k in cls._EGG_HTTP_STRIP_RAW_KEYS):
+            return rec
+        slim_raw = {k: v for k, v in raw.items() if k not in cls._EGG_HTTP_STRIP_RAW_KEYS}
+        return {**rec, 'raw_record': slim_raw}
+
+    @classmethod
+    def _slim_eggs_http_payload(cls, value):
+        if not isinstance(value, dict):
+            return value
+        slim = {**value, 'eggs': []}
+        for field in ('records', 'pending', 'excluded', 'dismissed'):
+            items = value.get(field)
+            if isinstance(items, list) and items:
+                slim[field] = [cls._slim_egg_http_record(item) for item in items]
+        return slim
+
     def _resp_cache_get(self, key, sig):
         with self._resp_cache_lock:
             hit = self._resp_cache.get(key)
             if hit is not None and hit[0] == sig:
-                return json.loads(hit[1])
+                encoded = hit[1]
+                if encoded is not None:
+                    return json.loads(encoded)
+                if len(hit) >= 4 and hit[3] is not None:
+                    return deepcopy(hit[3])
         return None
 
     def _resp_cache_get_bytes(self, key, sig):
@@ -2521,18 +2564,29 @@ class ViewerData:
                 return hit[2]
         return None
 
+    def _resp_cache_get_latest_bytes(self, key):
+        with self._resp_cache_lock:
+            hit = self._resp_cache.get(key)
+            if hit is not None:
+                return hit[2]
+        return None
+
     def _resp_cache_put(self, key, sig, value):
+        kind = key[0]
+        http_value = self._slim_eggs_http_payload(value) if kind == 'eggs' else value
         try:
-            encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+            encoded = json.dumps(http_value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
         except (TypeError, ValueError):
             return
-        kind = key[0]
         if kind == 'last_result' and encoded.startswith('{'):
             wrapped = ('{"ok":true,' + encoded[1:]).encode('utf-8')
         else:
             wrapped = ('{"ok":true,"data":' + encoded + '}').encode('utf-8')
         with self._resp_cache_lock:
-            self._resp_cache[key] = (sig, encoded, wrapped)
+            if kind == 'eggs':
+                self._resp_cache[key] = (sig, None, wrapped, value)
+            else:
+                self._resp_cache[key] = (sig, encoded, wrapped, None)
 
     def _endpoint_sig(self, kind, mid):
         if kind == 'last_result':
@@ -2571,12 +2625,29 @@ class ViewerData:
         if hit is not None:
             return hit
         if kind == 'sightings':
-            self.all_sightings(mid)
+            res = self.all_sightings(mid)
         elif kind == 'eggs':
-            self.all_eggs(mid)
+            res = self.all_eggs(mid)
         elif kind == 'last_result':
-            self.last_result(mid)
-        return self._resp_cache_get_bytes((kind, mid), sig)
+            res = self.last_result(mid)
+        else:
+            return None
+        hit = self._resp_cache_get_bytes((kind, mid), sig)
+        if hit is not None:
+            return hit
+        # 构建期间版本签名若发生变化，直接返回刚写入缓存的最新字节，避免回退触发重复转换与编码。
+        latest = self._resp_cache_get_latest_bytes((kind, mid))
+        if latest is not None:
+            return latest
+        payload = self._slim_eggs_http_payload(res) if kind == 'eggs' else res
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+        except (TypeError, ValueError):
+            from skibo.server.api import jsonable
+            encoded = json.dumps(jsonable(payload), ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+        if kind == 'last_result' and encoded.startswith('{'):
+            return ('{"ok":true,' + encoded[1:]).encode('utf-8')
+        return ('{"ok":true,"data":' + encoded + '}').encode('utf-8')
 
     def last_result(self, mid):
         """比较全部小投影的真实结束时间；mtime较新不保证finished_at较新。"""
@@ -2722,7 +2793,7 @@ class ViewerData:
         result['history'] = {day: sum(len(s.get('confirmed', {})) for s in maps.get(mid, {}).values())
                              for day, maps in histories.items()}
         confirmed = {}
-        current_units = self.units_per_meter()
+        current_units = self.units_per_meter(mid=mid)
         current_version = f'daily-scan45-v3-units-{current_units:g}'
         units_suffix = f'-v3-units-{current_units:g}'
         for version, day_state in histories.get(today, {}).get(mid, {}).items():
@@ -2737,7 +2808,7 @@ class ViewerData:
         else:
             result['persistent_scan_trail'] = []
         result['route_store'] = store_data
-        result['units_per_meter'] = self.units_per_meter(selected[1] if selected else None)
+        result['units_per_meter'] = self.units_per_meter(selected[1] if selected else None, mid=mid)
         result['coverage'] = {'radius_m': SCAN_RADIUS_METERS,
                               'radius_units': SCAN_RADIUS_METERS * current_units,
                               'note': '当前扫描规划覆盖示意，非实测访问；地形未知'}

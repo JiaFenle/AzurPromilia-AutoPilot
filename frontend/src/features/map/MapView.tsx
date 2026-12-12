@@ -33,6 +33,13 @@ import { useEggThiefResults, useEggThiefSelection, useEggThiefStatus } from '@/l
 import { eggThiefActive, eggThiefPlanForDisplay, eggThiefResultForDiscovery, eggThiefResultLabel, eggThiefSelectable, eggThiefTargetForDiscovery, type EggThiefResult } from '@/lib/egg-thief'
 import { appendEggThiefResultMarker, setEggThiefSelectedMarker, syncEggThiefSelectionLayer } from './egg-thief-markers'
 import { isPointInPolygon, useRouteDraft } from '@/stores/routeDraft'
+import {
+  attachMorphLayerAnimations,
+  getSyncMorphVariants,
+  isMorphCursorId,
+  morphBaseId,
+  resolveMorphVariants,
+} from './PlayerCursorPicker'
 import { useTrackPreview } from '@/stores/trackPreview'
 import { useEngine } from '@/stores/engine'
 import {
@@ -303,7 +310,8 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
   const playerRef = useRef<L.Marker | null>(null)
   const combatAnchorRef = useRef<L.Circle | null>(null)
   const farmCdLayerRef = useRef<L.LayerGroup | null>(null)
-  const playerIcon = useRef<{ element: HTMLSpanElement; dot: boolean; heading: number | null; confirmed: boolean } | null>(null)
+  const playerCursor = useUi((s) => s.playerCursor)
+  const playerIcon = useRef<{ element: HTMLSpanElement; dot: boolean; heading: number | null; confirmed: boolean; cursor: string; dirEl?: HTMLSpanElement | null; spriteWrap?: HTMLSpanElement | null; morphAnims?: Animation[] } | null>(null)
   const followPan = useRef<{ at: number; target: L.LatLng } | null>(null)
   const [W, H] = geometry.world_size
   const tile = 512
@@ -1036,6 +1044,18 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
     for (const sp of geometry.spawns) {
       if (sp.point_id in visitedMap) visitedCoords.push([sp.x, sp.y])
     }
+    const upm = Number(geometry.units_per_meter || viewer.data?.units_per_meter || 3.2768)
+    const persistedScanTrail = viewer.data?.persistent_scan_trail ?? []
+    const defaultScanRadiusM = persistentCoverage === '90m' ? 90 : 60
+    const checkScanTrail = (sx: number, sy: number, list: [number, number, number?][]): boolean => {
+      for (const pt of list) {
+        const dx = sx - pt[0], dy = sy - pt[1]
+        const rm = typeof pt[2] === 'number' && Number.isFinite(pt[2]) && pt[2] > 0 ? pt[2] : defaultScanRadiusM
+        const pr = rm * upm
+        if (dx * dx + dy * dy <= pr * pr) return true
+      }
+      return false
+    }
     const pickingOnShiny = onShinyLab && spawnPickMode
     const pickedIndexById = new Map(pickedSpawns.map((item, idx) => [item.id, idx + 1]))
     let cancelled = false
@@ -1045,7 +1065,9 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
       const visited =
         p.point_id in visitedMap ||
         Boolean(habitat?.site_ids.some((id) => id in visitedMap)) ||
-        visitedCoords.some(([vx, vy]) => Math.hypot(vx - p.x, vy - p.y) <= 3.0)
+        visitedCoords.some(([vx, vy]) => Math.hypot(vx - p.x, vy - p.y) <= 3.0) ||
+        (persistedScanTrail.length > 0 && checkScanTrail(p.x, p.y, persistedScanTrail)) ||
+        (manualObservation.scanTrail.length > 0 && checkScanTrail(p.x, p.y, manualObservation.scanTrail))
       const portrait = selectedPortrait(habitat, portraitSelections ?? [])
       const statusColor = color(visited ? 'visited' : 'spawns')
       const speciesNames = habitat ? [...new Set(habitat.species.map((item) => item.name).filter(Boolean))] : []
@@ -1125,7 +1147,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
         .addTo(g[visited ? 'visited' : 'spawns'])
     }
     return () => { cancelled = true }
-  }, [geometry, colors, viewer.data?.visited, portraitSelections, replacementSites, onShinyLab, spawnPickMode, pickedSpawns])
+  }, [geometry, colors, viewer.data?.visited, viewer.data?.persistent_scan_trail, viewer.data?.units_per_meter, manualObservation.scanTrail, persistentCoverage, portraitSelections, replacementSites, onShinyLab, spawnPickMode, pickedSpawns])
 
   const target = historic ? viewer.data?.current_target : activePlan ? snapshot.patrol?.current_target : null
   const targetX = target?.x, targetY = target?.y
@@ -1576,7 +1598,13 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
             return [...groups, ...extraSuspected]
           })()
       const visibleGroups = rawPool.filter((item) => {
-        if (!located(item) && !roughPosition(item)) return false
+        if (key === 'eggs') {
+          if (!located(item)) return false
+          const isBoundEgg = Boolean(item.fixed_site_id) || item.position_source === 'user_confirmed_sidecar'
+          if (!isBoundEgg) return false
+        } else if (!located(item) && !roughPosition(item)) {
+          return false
+        }
         if (key === 'eggs' && item.vanished) return false
         // 特殊奇波与奇波蛋统一按北京时间每日 04:00 刷新过期，过期记录自动从地图隐藏（仍保留在「发现」全部历史）
         if (!isFresh(item, refreshCycle)) return false
@@ -1596,7 +1624,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
         if (!pos || (eggResult && drawnEggResults.has(eggResult.target_id)) || (selectedEgg && drawnSelectedEggs.has(selectedEgg.target_id))) continue
         if (eggResult) drawnEggResults.add(eggResult.target_id)
         if (selectedEgg) drawnSelectedEggs.add(selectedEgg.target_id)
-        const siteId = isLoc && key === 'sightings' ? item.fixed_site_id : undefined
+        const siteId = isLoc ? item.fixed_site_id : undefined
         if (siteId && drawnSites.has(siteId)) continue
         if (siteId) drawnSites.add(siteId)
         const siteCount = siteId ? visibleGroups.filter((other) => other.fixed_site_id === siteId).length : 1
@@ -2898,26 +2926,124 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
       followPan.current = null
       return
     }
-    // Marker 与内部图标复用；只有点/箭头切换才改 SVG，朝向更新不替换 DOM。
+    // Marker 与内部图标复用；支持默认箭头与自定义像素风奇波帧动画。
     const dot = heading === null
+    const cursorId = playerCursor || 'default'
+    const isKibo = cursorId !== 'default'
     if (!playerIcon.current) {
       const element = document.createElement('span')
       element.className = 'map-player'
       element.style.display = 'inline-block'
       element.style.transformOrigin = '50% 50%'
       element.style.filter = 'drop-shadow(0 0 2px rgba(0,0,0,.8))'
-      playerIcon.current = { element, dot: !dot, heading: null, confirmed: !headingConfirmed }
+      playerIcon.current = { element, dot: !dot, heading: null, confirmed: !headingConfirmed, cursor: '' }
     }
     const icon = playerIcon.current
-    if (icon.dot !== dot) {
-      icon.element.innerHTML = dot
-        ? '<svg viewBox="0 0 24 24" width="26" height="26"><circle cx="12" cy="12" r="5" fill="#f59e0b" stroke="#0b0f14" stroke-width="1.4"/></svg>'
-        : '<svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 2 L19 21 L12 16.5 L5 21 Z" fill="#f59e0b" stroke="#0b0f14" stroke-width="1.4" stroke-linejoin="round"/></svg>'
+    const cursorChanged = icon.cursor !== cursorId
+    if (cursorChanged || (!isKibo && icon.dot !== dot)) {
+      if (icon.morphAnims) {
+        for (const a of icon.morphAnims) a.cancel()
+        icon.morphAnims = undefined
+      }
+      icon.cursor = cursorId
       icon.dot = dot
+      icon.heading = null
+      icon.dirEl = null
+      icon.spriteWrap = null
+      icon.element.style.transform = ''
+      if (!isKibo) {
+        icon.element.className = 'map-player'
+        icon.element.style.filter = 'drop-shadow(0 0 2px rgba(0,0,0,.8))'
+        icon.element.innerHTML = dot
+          ? '<svg viewBox="0 0 24 24" width="26" height="26"><circle cx="12" cy="12" r="5" fill="#f59e0b" stroke="#0b0f14" stroke-width="1.4"/></svg>'
+          : '<svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 2 L19 21 L12 16.5 L5 21 Z" fill="#f59e0b" stroke="#0b0f14" stroke-width="1.4" stroke-linejoin="round"/></svg>'
+      } else {
+        icon.element.className = 'map-player map-player-kibo'
+        icon.element.style.filter = ''
+        icon.element.innerHTML = ''
+        const sparklesEl = document.createElement('span')
+        sparklesEl.className = 'map-player-kibo-sparkles'
+        sparklesEl.innerHTML =
+          '<svg class="map-player-kibo-spark map-player-kibo-spark--a" viewBox="0 0 12 12"><path d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z" fill="#fef08a"/></svg>' +
+          '<svg class="map-player-kibo-spark map-player-kibo-spark--b" viewBox="0 0 12 12"><path d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z" fill="#fde047"/></svg>'
+        const dirEl = document.createElement('span')
+        dirEl.className = 'map-player-kibo-dir'
+        dirEl.innerHTML = '<svg viewBox="0 0 44 44" width="44" height="44"><polygon points="22,0 26.5,7 17.5,7" fill="#ffffff" stroke="#0b0f14" stroke-width="1.2" stroke-linejoin="round"/></svg>'
+        dirEl.style.display = dot ? 'none' : 'block'
+        const spriteWrap = document.createElement('span')
+        spriteWrap.className = 'kibo-sprite-frame-box'
+        spriteWrap.style.width = '40px'
+        spriteWrap.style.height = '40px'
+
+        const renderSpriteLayers = (variantIds: string[]) => {
+          if (icon.morphAnims) {
+            for (const a of icon.morphAnims) a.cancel()
+            icon.morphAnims = undefined
+          }
+          spriteWrap.innerHTML = ''
+          const layered = variantIds.length > 1
+          const imgs: HTMLImageElement[] = []
+          variantIds.forEach((vid, idx) => {
+            const img = document.createElement('img')
+            img.className = layered ? 'kibo-sprite-img kibo-sprite-img--layer' : 'kibo-sprite-img'
+            img.src = `/api/kibo-cursors/sprite/${encodeURIComponent(vid)}`
+            img.alt = vid
+            img.style.setProperty('--kibo-frames', '8')
+            img.onload = () => {
+              if (idx === 0 && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                const fc = String(Math.max(1, Math.round(img.naturalWidth / img.naturalHeight)))
+                for (const node of imgs) node.style.setProperty('--kibo-frames', fc)
+              }
+            }
+            spriteWrap.appendChild(img)
+            imgs.push(img)
+          })
+          if (layered) {
+            icon.morphAnims = attachMorphLayerAnimations(imgs)
+          }
+        }
+
+        if (isMorphCursorId(cursorId)) {
+          const syncVars = getSyncMorphVariants(cursorId)
+          if (syncVars && syncVars.length > 1) {
+            renderSpriteLayers(syncVars.map((v) => v.id))
+          } else {
+            renderSpriteLayers([morphBaseId(cursorId)])
+            void resolveMorphVariants(cursorId).then((resolved) => {
+              if (icon.cursor === cursorId && resolved.length > 1) {
+                renderSpriteLayers(resolved.map((v) => v.id))
+              }
+            })
+          }
+        } else {
+          renderSpriteLayers([cursorId])
+        }
+
+        icon.element.append(sparklesEl, dirEl, spriteWrap)
+        icon.dirEl = dirEl
+        icon.spriteWrap = spriteWrap
+      }
+      if (playerRef.current) {
+        const sz = isKibo ? 44 : 28
+        const half = sz / 2
+        playerRef.current.setIcon(L.divIcon({ html: icon.element, className: '', iconSize: [sz, sz], iconAnchor: [half, half] }))
+      }
     }
-    if (icon.heading !== heading) {
-      icon.element.style.transform = dot ? '' : `rotate(${headingRotation(heading!)}deg)`
+    if (icon.heading !== heading || icon.dot !== dot) {
+      icon.dot = dot
       icon.heading = heading
+      if (!isKibo) {
+        icon.element.style.transform = dot ? '' : `rotate(${headingRotation(heading!)}deg)`
+      } else {
+        const rot = dot ? 0 : headingRotation(heading!)
+        if (icon.dirEl) {
+          icon.dirEl.style.display = dot ? 'none' : 'block'
+          if (!dot) icon.dirEl.style.transform = `rotate(${rot}deg)`
+        }
+        if (icon.spriteWrap && !dot) {
+          icon.spriteWrap.style.transform = rot > 0 && rot < 180 ? 'scaleX(-1)' : 'scaleX(1)'
+        }
+      }
     }
     if (icon.confirmed !== headingConfirmed) {
       icon.element.style.opacity = headingConfirmed ? '1' : '0.65'
@@ -2925,8 +3051,10 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
     }
     const target = L.latLng(toLatLng(x, y))
     if (!playerRef.current) {
+      const sz = isKibo ? 44 : 28
+      const half = sz / 2
       playerRef.current = L.marker(target, {
-        icon: L.divIcon({ html: icon.element, className: '', iconSize: [28, 28], iconAnchor: [14, 14] }),
+        icon: L.divIcon({ html: icon.element, className: '', iconSize: [sz, sz], iconAnchor: [half, half] }),
       }).bindTooltip(playerLabel)
     }
     const marker = playerRef.current
@@ -2964,7 +3092,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
       map.panTo(target, { animate: false })
       followPan.current = { at: now, target }
     }
-  }, [x, y, heading, headingConfirmed, playerLabel, poseToken, poseScope, followPlayer, viewportReady, W, H, tile, persistentScan, persistentCoverage, quickScanOn, isFarmFollow])
+  }, [x, y, heading, headingConfirmed, playerLabel, poseToken, poseScope, followPlayer, viewportReady, W, H, tile, persistentScan, persistentCoverage, quickScanOn, isFarmFollow, playerCursor])
   const onPatrol = useUi((s) => s.page === 'patrol')
   const showShinyHistory = (onShinyLab && shinyLabTab === 'history') || onPatrol
   const shinyHistoryQuery = useQuery({

@@ -1114,6 +1114,10 @@ class AutopilotPatrolRunner:
             if hasattr(self.brain, attr):
                 setattr(self.brain, attr, None)
         self._resumed_at = now
+        if hasattr(self, '_rejoin_pending'):
+            self._rejoin_pending = None
+        if hasattr(self, '_rejoin_ready'):
+            self._rejoin_ready = None
         self._grace = self.STARTUP_GRACE
         self.auto_report.setdefault("in_place_recoveries", []).append(
             dict(attempt=attempt, cursor=self.cursor, reason=str(exc)[:240], at=now))

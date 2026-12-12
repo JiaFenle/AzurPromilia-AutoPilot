@@ -147,6 +147,7 @@ class Api:
         self._preferences = UiPreferences(self.root, readonly=self.readonly)
         self._game_map_overlay = None
         self._manual = ManualObservationService(runtime)
+        self._combat_crop_collector = None
         self._manual_reconcile_lock = threading.Lock()
         self._manual_next_try = 0.
         self._manual_preference_generation = 0
@@ -421,6 +422,29 @@ class Api:
     def close_manual_observation(self, timeout=1.):
         service = getattr(self, '_manual', None)
         return service.close(timeout) if service is not None else True
+
+    def _sync_combat_crop_collector(self, enabled: bool) -> None:
+        if self.readonly or getattr(self.runtime, 'simulate', True):
+            return
+        if enabled:
+            collector = self._combat_crop_collector
+            if collector is None:
+                from src.perception.combat_target_cnn import LiveCombatCropCollector
+                collector = LiveCombatCropCollector(
+                    self.root,
+                    is_busy=lambda: self._resource_busy() or self._start_resources_busy(),
+                )
+                self._combat_crop_collector = collector
+            collector.start()
+        else:
+            collector = self._combat_crop_collector
+            if collector is not None:
+                collector.stop()
+
+    def close_combat_crop_collector(self, timeout: float = 2.) -> None:
+        collector = getattr(self, '_combat_crop_collector', None)
+        if collector is not None:
+            collector.stop(timeout=timeout)
 
     def recording_status(self):
         return self._recording.status()
@@ -1129,6 +1153,14 @@ class Api:
                     if type(value) is not int or not (0 <= value <= 999):
                         raise ValueError('巡航循环次数必须是 0~999 的整数（0=无限循环，1=单轮）')
                     patch[key] = int(value)
+                elif key == '刷闪浮标识别档位':
+                    legacy_map = {'low': 1, 'medium': 2, 'strict': 2, 'high': 3, 'ultra': 3}
+                    if isinstance(value, str) and value.strip().lower() in legacy_map:
+                        patch[key] = legacy_map[value.strip().lower()]
+                    elif type(value) is int and 1 <= value <= 6:
+                        patch[key] = int(value)
+                    else:
+                        raise ValueError('刷闪浮标识别档位必须是 1~6 的整数')
                 elif key == '循环完成后自动关机':
                     if not isinstance(value, bool):
                         raise ValueError('循环完成后自动关机必须是布尔值')
@@ -1167,6 +1199,8 @@ class Api:
                     self._route_selections[mid] = list(patch['巡航航线'])
                 elif key == '_多图巡航航线':
                     self._route_selections = {k: list(v) for k, v in patch['_多图巡航航线'].items()}
+                elif key == '战斗目标CNN切片采集':
+                    self._sync_combat_crop_collector(bool(patch[key]))
                 result = {'ok': True, 'readonly': self.readonly, 'key': key, 'value': patch[key]}
                 if key in ('地图', '巡航航线', '_多图巡航航线', MINIMAP_MASK_CONFIG_KEY, LEGACY_SCHEME_CONFIG_KEY):
                     result['schema'] = self.config_schema()
@@ -1312,6 +1346,8 @@ class Api:
                     self._override.pop(key, None)
                     if not self.readonly:
                         task.config[key] = task.default_config.get(key)
+                    if key == '战斗目标CNN切片采集':
+                        self._sync_combat_crop_collector(bool(task.default_config.get(key, False)))
                 else:
                     self._override.clear()
                     if self.readonly:
@@ -1319,6 +1355,7 @@ class Api:
                         self._override.update(deepcopy(task.default_config))
                     else:
                         task.config.reset_to_default()
+                    self._sync_combat_crop_collector(bool(task.default_config.get('战斗目标CNN切片采集', False)))
                 return {'ok': True, 'key': key, 'schema': self.config_schema()}
         except Exception as exc:
             return {'ok': False, 'error': str(exc)}
@@ -3288,9 +3325,36 @@ class Api:
             out_nm: list[dict] = []
             nav_idx_nm = 0
             added_nm = 0
+            used_ids_nm: set[str] = {
+                str(w.get('id') or '').strip()
+                for w in raw_wps
+                if str(w.get('id') or '').strip()
+            }
+            emitted_ids_nm: set[str] = set()
+
+            def _alloc_id_nm(prefix: str) -> str:
+                nonlocal nav_idx_nm
+                while True:
+                    nav_idx_nm += 1
+                    cand = f'wp-{prefix}-{nav_idx_nm}'
+                    if cand not in used_ids_nm and cand not in emitted_ids_nm:
+                        used_ids_nm.add(cand)
+                        emitted_ids_nm.add(cand)
+                        return cand
+
+            def _dedup_wp_nm(wp_obj: dict) -> dict:
+                item = dict(wp_obj)
+                wid = str(item.get('id') or '').strip()
+                if not wid or wid in emitted_ids_nm:
+                    item['id'] = _alloc_id_nm('pt')
+                else:
+                    emitted_ids_nm.add(wid)
+                    used_ids_nm.add(wid)
+                return item
+
             for idx, wp in enumerate(raw_wps):
                 if idx == 0:
-                    out_nm.append(wp)
+                    out_nm.append(_dedup_wp_nm(wp))
                     continue
                 prev = out_nm[-1]
                 pa = (float(prev.get('x', 0.0)), float(prev.get('y', 0.0)))
@@ -3313,16 +3377,16 @@ class Api:
                         steps = max(2, int(math.ceil(dist_m / max_seg_m)))
                         for k in range(1, steps):
                             t = k / steps
-                            nav_idx_nm += 1
+                            new_id = _alloc_id_nm('air')
                             added_nm += 1
                             out_nm.append({
-                                'id': f'wp-air-{nav_idx_nm}',
+                                'id': new_id,
                                 'x': round(pa[0] + (pb[0] - pa[0]) * t, 2),
                                 'y': round(pa[1] + (pb[1] - pa[1]) * t, 2),
                                 'name': f'飞行补点 {nav_idx_nm}',
                                 'ground_arrival': False,
                             })
-                    wp_air = dict(wp)
+                    wp_air = _dedup_wp_nm(wp)
                     wp_air['ground_arrival'] = False
                     out_nm.append(wp_air)
                 else:
@@ -3331,10 +3395,10 @@ class Api:
                         lx, ly = (pa if len(out_nm) == 1 else (float(out_nm[-1].get('x', 0.0)), float(out_nm[-1].get('y', 0.0))))
                         if math.hypot(px - lx, py - ly) < min_gap_u or math.hypot(px - pb[0], py - pb[1]) < min_gap_u:
                             continue
-                        nav_idx_nm += 1
+                        new_id = _alloc_id_nm('nav')
                         added_nm += 1
                         out_nm.append({
-                            'id': f'wp-nav-{nav_idx_nm}',
+                            'id': new_id,
                             'x': round(float(px), 2),
                             'y': round(float(py), 2),
                             'name': f'A*避障 {nav_idx_nm}',
@@ -3343,7 +3407,7 @@ class Api:
                             'farm_seconds': 0.0,
                             'farm_fence_radius_m': 0.0,
                         })
-                    out_nm.append(wp)
+                    out_nm.append(_dedup_wp_nm(wp))
             return {
                 'ok': True,
                 'map_id': mid,
@@ -3361,19 +3425,45 @@ class Api:
         nav_idx = 0
         added_count = 0
         phase_counts: dict[str, int] = {}
+        used_ids: set[str] = {
+            str(w.get('id') or '').strip()
+            for w in raw_wps
+            if str(w.get('id') or '').strip()
+        }
+        emitted_ids: set[str] = set()
+
+        def _alloc_id(prefix: str) -> str:
+            nonlocal nav_idx
+            while True:
+                nav_idx += 1
+                cand = f'wp-{prefix}-{nav_idx}'
+                if cand not in used_ids and cand not in emitted_ids:
+                    used_ids.add(cand)
+                    emitted_ids.add(cand)
+                    return cand
+
+        def _dedup_wp(wp_obj: dict) -> dict:
+            item = dict(wp_obj)
+            wid = str(item.get('id') or '').strip()
+            if not wid or wid in emitted_ids:
+                item['id'] = _alloc_id('pt')
+            else:
+                emitted_ids.add(wid)
+                used_ids.add(wid)
+            return item
 
         def _append_ground_pts(pts: list[tuple[float, float]], pb: tuple[float, float], label_prefix: str = '避障点') -> None:
-            nonlocal nav_idx, added_count
+            nonlocal added_count
             for px, py in pts[1:-1]:
                 lx, ly = float(out[-1].get('x', 0.0)), float(out[-1].get('y', 0.0))
                 if math.hypot(px - lx, py - ly) < min_gap_u:
                     continue
                 if math.hypot(px - pb[0], py - pb[1]) < min_gap_u:
                     continue
-                nav_idx += 1
+                new_id = _alloc_id('nav')
                 added_count += 1
                 out.append({
-                    'id': f'wp-nav-{nav_idx}',
+                    'id': new_id,
                     'x': round(float(px), 2),
                     'y': round(float(py), 2),
                     'name': f'{label_prefix} {nav_idx}',
@@ -3383,7 +3473,7 @@ class Api:
                 })
 
         def _append_flight_pts(fpts: list[dict], pb: tuple[float, float], *, include_end: bool = False) -> None:
-            nonlocal nav_idx, added_count
+            nonlocal added_count
             seq = fpts[1:] if include_end else fpts[1:-1]
             for fp in seq:
                 px, py = float(fp['x']), float(fp['y'])
@@ -3392,11 +3482,11 @@ class Api:
                     continue
                 if not include_end and math.hypot(px - pb[0], py - pb[1]) < min_gap_u:
                     continue
-                nav_idx += 1
+                new_id = _alloc_id('air')
                 added_count += 1
                 climb_s = float(fp.get('climb_s') or 0.0)
                 wp_item: dict = {
-                    'id': f'wp-air-{nav_idx}',
+                    'id': new_id,
                     'x': round(px, 2),
                     'y': round(py, 2),
                     'name': f'3D飞行 {nav_idx}',
@@ -3409,7 +3499,7 @@ class Api:
 
         for idx, wp in enumerate(raw_wps):
             if idx == 0:
-                out.append(wp)
+                out.append(_dedup_wp(wp))
                 continue
             prev = out[-1]
             pa = (float(prev.get('x', 0.0)), float(prev.get('y', 0.0)))
@@ -3430,12 +3520,12 @@ class Api:
                 if pts and len(pts) > 2:
                     _append_ground_pts(pts, pb, '避障点')
                 phase_counts['ground'] = phase_counts.get('ground', 0) + 1
-                out.append(wp)
+                out.append(_dedup_wp(wp))
             elif mode == 'flight':
                 fpts = nav.find_flight_path(pa, pb, max_seg_m=max_seg_m)
                 if fpts and len(fpts) > 2:
                     _append_flight_pts(fpts, pb, include_end=False)
-                wp_air = dict(wp)
+                wp_air = _dedup_wp(wp)
                 wp_air['ground'] = False
                 if fpts:
                     last_c = float(fpts[-1].get('climb_s') or 0.0)
@@ -3459,10 +3549,10 @@ class Api:
                                 _append_ground_pts(xy_list, pb, '出遮挡')
                                 tx, ty = xy_list[-1]
                                 if math.hypot(tx - float(out[-1]['x']), ty - float(out[-1]['y'])) >= min_gap_u:
-                                    nav_idx += 1
+                                    new_id = _alloc_id('takeoff')
                                     added_count += 1
                                     out.append({
-                                        'id': f'wp-takeoff-{nav_idx}',
+                                        'id': new_id,
                                         'x': round(tx, 2),
                                         'y': round(ty, 2),
                                         'name': f'开阔起飞坪 {nav_idx}',
@@ -3471,10 +3561,10 @@ class Api:
                             elif ph == 'ground_approach':
                                 lx0, ly0 = xy_list[0]
                                 if math.hypot(lx0 - float(out[-1]['x']), ly0 - float(out[-1]['y'])) >= min_gap_u:
-                                    nav_idx += 1
+                                    new_id = _alloc_id('land')
                                     added_count += 1
                                     out.append({
-                                        'id': f'wp-land-{nav_idx}',
+                                        'id': new_id,
                                         'x': round(lx0, 2),
                                         'y': round(ly0, 2),
                                         'name': f'开阔降落坪 {nav_idx}',
@@ -3486,7 +3576,7 @@ class Api:
                                 _append_ground_pts(xy_list, pb, '避障点')
                     elif ph == 'flight' and len(lpts) >= 2:
                         _append_flight_pts(lpts, pb, include_end=False)
-                wp_end = dict(wp)
+                wp_end = _dedup_wp(wp)
                 if plan.get('mode') == 'flight':
                     wp_end['ground'] = False
                 elif plan.get('mode') == 'ground' or any(l.get('phase') == 'ground_approach' for l in legs):
