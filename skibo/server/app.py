@@ -312,16 +312,33 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         if api.runtime is not None and not api.readonly:
             api.patrol_scheduler()
         overlay = None
-        if game_map_overlay_url and not api.readonly and getattr(runtime, 'simulate', True) is False:
-            from skibo.game_map_overlay import GameMapOverlay
+        bg_mute = None
+        if not api.readonly and getattr(runtime, 'simulate', True) is False:
             prefs_res = api.ui_preferences()
-            overlay_on = bool((prefs_res.get('preferences') or {}).get('game_map_overlay_enabled', False)) if prefs_res.get('ok') else False
-            overlay = GameMapOverlay(root, game_map_overlay_url, enabled=overlay_on, busy_fn=api._resource_busy)
-            api.set_game_map_overlay(overlay)
-            overlay.start()
+            prefs_data = (prefs_res.get('preferences') or {}) if prefs_res.get('ok') else {}
+            if game_map_overlay_url:
+                from skibo.game_map_overlay import GameMapOverlay
+                overlay_on = bool(prefs_data.get('game_map_overlay_enabled', False))
+                overlay = GameMapOverlay(root, game_map_overlay_url, enabled=overlay_on, busy_fn=api._resource_busy)
+                api.set_game_map_overlay(overlay)
+                overlay.start()
+            from skibo.background_auto_mute import BackgroundAutoMuteService
+            mute_on = bool(prefs_data.get('background_auto_mute', False))
+
+            def _exclude_hwnds():
+                ov = api._game_map_overlay
+                hwnd = getattr(ov, 'overlay_hwnd', 0) if ov is not None else 0
+                return frozenset({hwnd}) if hwnd else frozenset()
+
+            bg_mute = BackgroundAutoMuteService(enabled=mute_on, exclude_hwnds_provider=_exclude_hwnds)
+            api.set_background_auto_mute(bg_mute)
+            bg_mute.start()
         try:
             yield
         finally:
+            if bg_mute:
+                api.set_background_auto_mute(None)
+                await asyncio.to_thread(bg_mute.close)
             if overlay:
                 api.set_game_map_overlay(None)
                 await asyncio.to_thread(overlay.close)
