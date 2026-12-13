@@ -366,26 +366,28 @@ class ViewerContracts(unittest.TestCase):
         self.assertEqual(self.viewer.all_sightings('felis')['active_count'], 1)
         self.assertEqual(self.viewer.all_eggs('felis')['count'], 1)
 
-    def test_history_current_day_and_units_recomputed_after_cache_hits(self):
-        days = {'2026-10-08': {'felis': {'daily-scan45-v3-units-1': {'confirmed': {'old': {}}}}},
-                '2026-10-09': {'felis': {'daily-scan45-v3-units-1': {'confirmed': {'new': {}}},
-                                        'daily-scan45-v3-units-2': {'confirmed': {'scaled': {}}}}}}
+    def test_history_current_day_and_map_units_recomputed_after_cache_hits(self):
+        days = {'2026-10-08': {'felis': {'daily-scan45-v3-units-3.2768': {'confirmed': {'old': {}}}}},
+                '2026-10-09': {'felis': {'daily-scan45-v3-units-3.2768': {'confirmed': {'new': {}}},
+                                        'daily-scan78-v3-units-1': {'confirmed': {'scaled': {}}}}}}
         self.write('special_kibo_outputs/daily_patrol.json', {'days': days})
         # 游戏日由 kibo_day（北京时间 04:00 分界）决定，不再是本机 date.today()。
         with patch('viewer.data.kibo_day') as clock:
             clock.return_value = date(2026, 10, 8)
             self.assertEqual(list(self.viewer.state('felis')['visited']), ['old'])
             clock.return_value = date(2026, 10, 9)
-            self.assertEqual(list(self.viewer.state('felis')['visited']), ['new'])
-            self.write('configs/SpecialKiboScanTask.json', {'米↔单位换算': 2})
+            # 同图同日的 v3 桶全部合并：桶名后缀只是写入时的标定值，不参与筛选。
+            self.assertEqual(set(self.viewer.state('felis')['visited']), {'new', 'scaled'})
+            # 覆盖带按地图标定值（弗利斯 3.2768），旧全局配置不再影响任何一图。
+            self.write('configs/SpecialKiboScanTask.json', {'米↔单位换算': 1})
             state = self.viewer.state('felis')
-            self.assertEqual(list(state['visited']), ['scaled'])
-            self.assertEqual(state['coverage']['radius_units'], 90)
-            days['2026-10-09']['felis']['daily-scan45-v3-units-2']['confirmed']['added'] = {}
+            self.assertEqual(set(state['visited']), {'new', 'scaled'})
+            self.assertAlmostEqual(state['coverage']['radius_units'], 45 * 3.2768, places=6)
+            days['2026-10-09']['felis']['daily-scan45-v3-units-3.2768']['confirmed']['added'] = {}
             self.write('special_kibo_outputs/daily_patrol.json', {'days': days})
             state = self.viewer.state('felis')
             self.assertEqual(state['history']['2026-10-09'], 3)
-            self.assertEqual(set(state['visited']), {'scaled', 'added'})
+            self.assertEqual(set(state['visited']), {'new', 'scaled', 'added'})
         self.assertEqual(kibo_cycle_start(71999), -14400)
         self.assertEqual(kibo_cycle_start(72000), 72000)
 
