@@ -31,10 +31,11 @@ class ManualObservationService:
         self.generation = 0
         self.suspended = False
         self._scan_enabled = False
-        self._buoy_enabled = False
+        self._buoy_enabled = False       # 兼容旧偏好，不再创建浮标识别线程
         self._buoy_interval = 1.0
         self._buoy_max_lines = 2
-        self._buoy_display = None
+        self._yolo_enabled = False
+        self._yolo_display = None
         self._auto_refresh = False
         self._coverage_mode = '60m'
         self._refresh_interval_s = 4.5
@@ -53,65 +54,62 @@ class ManualObservationService:
                 self._scan_trail = []
 
     def set_buoy_enabled(self, enabled: bool):
-        """常驻浮标识别：开启时建独立浮标显示线程；关闭时只停自己的线程和叠加层文字。"""
+        """DEPRECATED：旧锚点法已退役；仅保留偏好状态兼容，不再创建 BuoyDisplayWorker。"""
         with self.lock:
-            enabled = bool(enabled)
-            previous = self._buoy_display
-            self._buoy_enabled = enabled
-            if not enabled:
-                self._buoy_display = None
-            elif previous is None:
-                self._buoy_display = self._new_buoy_worker()
-        if enabled:
-            self._enable_buoy_overlay()
-        elif previous is not None:
-            previous.close(timeout=.75)
+            self._buoy_enabled = bool(enabled)
+        if not enabled:
             self._clear_buoy_layer()
 
     def set_buoy_interval(self, interval_s: float):
-        """常驻浮标识别间隔（0.5/1/2 秒）；对正在运行的显示线程即时生效。"""
+        """DEPRECATED：旧锚点法已退役；仅保留配置兼容。"""
         with self.lock:
             self._buoy_interval = float(interval_s) if interval_s in (0.5, 1.0, 2.0) else 1.0
-            worker = self._buoy_display
-        if worker is not None:
-            worker.set_interval(self._buoy_interval)
 
     def set_buoy_max_lines(self, max_lines: int):
-        """常驻浮标识别同时显示条数（1/2/3）；对正在运行的显示线程即时生效。"""
+        """DEPRECATED：旧锚点法已退役；仅保留配置兼容。"""
         with self.lock:
             self._buoy_max_lines = int(max_lines) if max_lines in (1, 2, 3) else 2
-            worker = self._buoy_display
-        if worker is not None:
-            worker.set_max_lines(self._buoy_max_lines)
 
-    def _new_buoy_worker(self):
-        from src.image.waypoint_buoy import BuoyDisplayWorker
-        return BuoyDisplayWorker(True, interval_s=self._buoy_interval,
-                                 max_lines=self._buoy_max_lines)
+    def set_yolo_enabled(self, enabled: bool):
+        """常驻YOLO识别：开启时建独立推理显示线程；关闭时只停自己的线程和框。"""
+        with self.lock:
+            enabled = bool(enabled)
+            previous = self._yolo_display
+            self._yolo_enabled = enabled
+            if not enabled:
+                self._yolo_display = None
+            elif previous is None:
+                self._yolo_display = self._new_yolo_worker()
+        if not enabled and previous is not None:
+            previous.close(timeout=.75)
+            self._clear_yolo_layer()
+
+    def _new_yolo_worker(self):
+        from src.perception.yolo_buoy import YoloDisplayWorker
+        return YoloDisplayWorker(True)
 
     @staticmethod
-    def _enable_buoy_overlay():
-        """浮标文字复用调试叠加层；只负责打开，不关闭其他功能正在使用的叠加层。"""
+    def _clear_yolo_layer():
+        """只清 yolo_boxes/yolo_status 层；其他功能的图层保持不动。"""
         try:
             from src.perception.debug_overlay import get_debug_overlay
-            get_debug_overlay().set_enabled(True)
+            overlay = get_debug_overlay()
+            overlay.update_layer('yolo_boxes', ())
+            overlay.update_layer('yolo_status', ())
         except Exception:
             pass
 
     @staticmethod
     def _clear_buoy_layer():
-        """只清 buoy_status 层；不 clear() 整个叠加层，其他功能的图层保持不动。"""
+        """DEPRECATED：只清旧锚点法的 buoy_status 层；不 clear() 整个叠加层。"""
         try:
             from src.perception.debug_overlay import get_debug_overlay
             get_debug_overlay().update_layer('buoy_status', ())
         except Exception:
             pass
 
-    def _submit_buoy_frame(self, binding, frame):
-        """把最新整帧交给浮标显示线程，并把叠加层窗口同步到游戏客户区。"""
-        worker = self._buoy_display
-        if worker is None or not worker.enabled:
-            return
+    def _publish_observation_overlay(self, binding, frame):
+        """同步叠加层窗口到游戏客户区，并发布常驻战斗叠加（与浮标线程无关）。"""
         try:
             from src.perception.debug_overlay import get_debug_overlay
             overlay = get_debug_overlay()
@@ -134,6 +132,17 @@ class ManualObservationService:
                 )
             except Exception:
                 pass
+        except Exception:
+            pass
+
+    def _submit_yolo_frame(self, binding, frame):
+        """把最新整帧交给 YOLO 显示线程，并同步叠加层目标窗口。"""
+        worker = self._yolo_display
+        if worker is None or not worker.enabled:
+            return
+        try:
+            hwnd = binding[0] if isinstance(binding, (tuple, list)) and binding else binding
+            worker.set_hwnd(hwnd)
         except Exception:
             pass
         worker.submit(frame)
@@ -170,6 +179,7 @@ class ManualObservationService:
                         stage=self.stage, current=deepcopy(current),
                         scan_enabled=self._scan_enabled,
                         buoy_enabled=self._buoy_enabled,
+                        yolo_enabled=self._yolo_enabled,
                         buoy_interval=self._buoy_interval,
                         buoy_max_lines=self._buoy_max_lines,
                         auto_refresh=self._auto_refresh,
@@ -182,7 +192,7 @@ class ManualObservationService:
 
     def start(self, map_id, source_factory, observer_factory, *, key=None,
               scanner_factory=None, scan_enabled=False, buoy_enabled=False,
-              buoy_interval=1.0, buoy_max_lines=2):
+              buoy_interval=1.0, buoy_max_lines=2, yolo_enabled=False):
         with self.lock:
             if self.closed or self.suspended or self.worker is not None:
                 return False
@@ -193,11 +203,12 @@ class ManualObservationService:
             self.map_id, self.observation_id = map_id, uuid4().hex
             self.key, self.current, self.binding, self.seq = key, None, None, 0
             self._scan_enabled = bool(scan_enabled)
-            self._buoy_enabled = bool(buoy_enabled)
+            self._buoy_enabled = bool(buoy_enabled)   # 兼容旧偏好，不创建浮标线程
             self._buoy_interval = float(buoy_interval) if buoy_interval in (0.5, 1.0, 2.0) else 1.0
             self._buoy_max_lines = int(buoy_max_lines) if buoy_max_lines in (1, 2, 3) else 2
-            if self._buoy_enabled and self._buoy_display is None:
-                self._buoy_display = self._new_buoy_worker()
+            self._yolo_enabled = bool(yolo_enabled)
+            if self._yolo_enabled and self._yolo_display is None:
+                self._yolo_display = self._new_yolo_worker()
             self._scan_snapshot = None
             self._scan_stats = {'visited': 0, 'sightings': 0, 'eggs': 0, 'vanished_eggs': 0}
             self.stage = '正在准备小地图坐标观察'
@@ -233,13 +244,13 @@ class ManualObservationService:
             self.done.set()
             self.current = self.binding = self._scan_snapshot = None
             worker = self.worker
-            buoy = self._buoy_display
-            self._buoy_display = None
+            yolo = self._yolo_display
+            self._yolo_display = None
         if worker is not None and worker is not threading.current_thread():
             worker.join(max(0., min(float(timeout), 1.)))
-        if buoy is not None:
-            buoy.close(timeout=.75)
-            self._clear_buoy_layer()
+        if yolo is not None:
+            yolo.close(timeout=.75)
+            self._clear_yolo_layer()
         return worker is None or not worker.is_alive()
 
     def close(self, timeout=1.):
@@ -347,7 +358,8 @@ class ManualObservationService:
                                 self._last_refresh_at = _now_mono
                     frame, stamp = source.frame(binding)
                     if frame is not None:
-                        self._submit_buoy_frame(binding, frame)
+                        self._publish_observation_overlay(binding, frame)
+                        self._submit_yolo_frame(binding, frame)
                     checkpoint()
                     result = None
                     if (frame is not None and type(stamp) in (float, int) and math.isfinite(stamp)

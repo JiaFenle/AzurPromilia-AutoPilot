@@ -559,6 +559,7 @@ export interface UiPreferences {
   persistent_scan?: boolean
   persistent_auto_refresh?: boolean
   persistent_buoy?: boolean
+  persistent_yolo?: boolean
   persistent_buoy_interval?: 0.5 | 1 | 2
   persistent_buoy_max_lines?: 1 | 2 | 3
   persistent_coverage?: 'off' | '60m' | '90m'

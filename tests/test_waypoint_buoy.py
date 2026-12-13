@@ -127,7 +127,7 @@ def test_upscale_fallback_maps_coordinates(monkeypatch):
     x, y, w, h = target["box"]
     # 原图坐标 = 中央区域原点 + 缩放坐标/1.5
     assert abs(x - (189 + round(10 / 1.5))) <= 2
-    assert abs(y - (188 + round(10 / 1.5))) <= 2
+    assert abs(y - (163 + round(10 / 1.5))) <= 2
     assert w >= 26 and h >= 13
     assert target["direction"] in wb.NAMES
 

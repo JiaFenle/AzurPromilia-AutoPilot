@@ -220,7 +220,8 @@ class Api:
                 preferences = self._preferences.patch(patch)
                 self._manual_preference_generation += 1
                 any_manual = bool(preferences.get('persistent_coordinates') or preferences.get('persistent_scan')
-                                  or preferences.get('persistent_auto_refresh') or preferences.get('persistent_buoy'))
+                                  or preferences.get('persistent_auto_refresh')
+                                  or preferences.get('persistent_yolo'))
                 if (not any_manual
                         or self._manual.map_id not in (None, preferences['last_map_id'])):
                     self._manual.stop()
@@ -228,11 +229,10 @@ class Api:
                     self._manual.set_scan_enabled(bool(preferences.get('persistent_scan')))
                     self._manual.set_auto_refresh(bool(preferences.get('persistent_auto_refresh')))
                     self._manual.set_coverage_mode(str(preferences.get('persistent_coverage') or '60m'))
-                    self._manual.set_buoy_interval(preferences.get('persistent_buoy_interval', 1.0))
-                    self._manual.set_buoy_max_lines(preferences.get('persistent_buoy_max_lines', 2))
-                    self._manual.set_buoy_enabled(bool(preferences.get('persistent_buoy')))
+                    self._manual.set_yolo_enabled(bool(preferences.get('persistent_yolo')))
                 if ('persistent_coordinates' in patch or 'persistent_scan' in patch
                         or 'persistent_auto_refresh' in patch or 'persistent_buoy' in patch
+                        or 'persistent_yolo' in patch
                         or 'persistent_buoy_interval' in patch or 'persistent_buoy_max_lines' in patch
                         or 'persistent_coverage' in patch or 'last_map_id' in patch):
                     self._manual.rearm()
@@ -323,11 +323,12 @@ class Api:
         hud_on = bool(prefs.get('persistent_coordinates'))
         scan_on = bool(prefs.get('persistent_scan'))
         buoy_on = bool(prefs.get('persistent_buoy'))
+        yolo_on = bool(prefs.get('persistent_yolo'))
         buoy_interval = prefs.get('persistent_buoy_interval')
         buoy_interval = float(buoy_interval) if buoy_interval in (0.5, 1.0, 2.0) else 1.0
         buoy_max_lines = prefs.get('persistent_buoy_max_lines')
         buoy_max_lines = int(buoy_max_lines) if buoy_max_lines in (1, 2, 3) else 2
-        enabled = hud_on or scan_on or buoy_on
+        enabled = hud_on or scan_on or yolo_on
         status = self.manual_observation_status()
         if not enabled:
             status = {**status, 'status': 'idle', 'current': None, 'stage': '常驻观察已关闭'}
@@ -337,6 +338,7 @@ class Api:
             status = {**status, 'status': 'idle', 'current': None, 'stage': '任务期间使用任务自身的位置观察'}
         return {'ok': True, 'readonly': self.readonly, 'enabled': enabled,
                 'hud_enabled': hud_on, 'scan_enabled': scan_on, 'buoy_enabled': buoy_on,
+                'yolo_enabled': yolo_on,
                 'buoy_interval': buoy_interval, 'buoy_max_lines': buoy_max_lines,
                 'observation': status}
 
@@ -345,7 +347,7 @@ class Api:
         return service.window() if service is not None else None
 
     def reconcile_manual_observation(self):
-        """HUD 宿主低频协调；勾选常驻HUD、常驻扫描或常驻浮标识别且引擎空闲时启动被动观察源。"""
+        """HUD 宿主低频协调；任一同类常驻开关开启且引擎空闲时启动被动观察源。"""
         if getattr(self, '_manual', None) is None:
             return
         if not self._manual_reconcile_lock.acquire(blocking=False):
@@ -358,13 +360,9 @@ class Api:
             hud_on = bool(prefs.get('persistent_coordinates'))
             scan_on = bool(prefs.get('persistent_scan'))
             auto_refresh_on = bool(prefs.get('persistent_auto_refresh'))
-            buoy_on = bool(prefs.get('persistent_buoy'))
-            buoy_interval = prefs.get('persistent_buoy_interval')
-            buoy_interval = float(buoy_interval) if buoy_interval in (0.5, 1.0, 2.0) else 1.0
-            buoy_max_lines = prefs.get('persistent_buoy_max_lines')
-            buoy_max_lines = int(buoy_max_lines) if buoy_max_lines in (1, 2, 3) else 2
+            yolo_on = bool(prefs.get('persistent_yolo'))
             coverage_mode = str(prefs.get('persistent_coverage') or '60m')
-            if (not (hud_on or scan_on or auto_refresh_on or buoy_on)
+            if (not (hud_on or scan_on or auto_refresh_on or yolo_on)
                     or getattr(self.runtime, 'simulate', True)
                     or self._resource_busy() or self._start_resources_busy()
                     or not callable(getattr(self.runtime, 'acquire_manual_observation', None))):
@@ -393,9 +391,7 @@ class Api:
             if self._manual.worker is not None:
                 if self._manual.key == key and not self._manual.done.is_set():
                     self._manual.set_scan_enabled(scan_on)
-                    self._manual.set_buoy_interval(buoy_interval)
-                    self._manual.set_buoy_max_lines(buoy_max_lines)
-                    self._manual.set_buoy_enabled(buoy_on)
+                    self._manual.set_yolo_enabled(yolo_on)
                     self._manual.set_auto_refresh(auto_refresh_on, interval_s=refresh_interval, party_keys=party_keys)
                     self._manual.set_coverage_mode(coverage_mode)
                     return
@@ -429,7 +425,7 @@ class Api:
                 self._manual.start(mid, ManualWindowSource,
                     lambda checkpoint: production_observer(world, units, mask, assets, self.root, checkpoint, manual=True),
                     key=key, scanner_factory=_make_scanner, scan_enabled=scan_on,
-                    buoy_enabled=buoy_on, buoy_interval=buoy_interval, buoy_max_lines=buoy_max_lines)
+                    yolo_enabled=yolo_on)
         except (KeyError, ValueError, RuntimeError, OSError) as exc:
             self._manual.stop()
             if isinstance(exc, RuntimeError) and '清理' in str(exc):

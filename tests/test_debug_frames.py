@@ -1,4 +1,5 @@
 """调试存帧器：默认关闭零副作用、节流、非阻塞丢帧、close 冲刷。"""
+import inspect
 import time
 
 import cv2
@@ -100,3 +101,23 @@ def test_close_flushes_and_file_count_matches_saved(tmp_path):
     assert stats["saved"] == 3
     assert stats["dropped"] == 0
     assert len(_frames(out)) == stats["saved"]
+
+
+# ── 接线守卫：farm 执行器（静态断言，不真跑刷闪线路）────────────────
+
+def test_farm_route_runner_wires_debug_frame_saver():
+    """接线守卫：刷闪执行器创建/投递/关闭存帧器；默认关闭零开销由上面的 disabled 用例覆盖。"""
+    from src.tasks import farm_route_runner
+
+    source = inspect.getsource(farm_route_runner)
+    assert "DebugFrameSaver(bool(getattr(task,'config',{}).get('调试存帧', False)))" in source
+
+    wrapper = source.split("def run_farm_route(", 1)[1].split("def _run_farm_route_impl(", 1)[0]
+    assert "try:" in wrapper and "finally:" in wrapper
+    assert "saver.close()" in wrapper
+
+    grab = source.split("def _grab_world():", 1)[1].split("heading_reader =", 1)[0]
+    assert "saver.submit(f)" in grab
+    # 必须在确认有效世界帧之后、任何用帧逻辑之前投递
+    assert grab.index('!= "world"') < grab.index("saver.submit(f)")
+    assert grab.index("saver.submit(f)") < grab.index("get_debug_overlay")

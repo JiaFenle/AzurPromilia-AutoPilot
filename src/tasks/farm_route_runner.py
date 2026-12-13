@@ -629,19 +629,26 @@ def _build_station_plan(planned, route_entries: list[dict[str, Any]], fp: dict[s
 
 def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: dict[str, Any]) -> dict[str, Any]:
     """执行刷怪 / 刷闪线路（TP 已由上层完成，进入本函数时位于起点附近）。"""
+    from src.autopilot.debug_frames import DebugFrameSaver
     from src.image.waypoint_buoy import BuoyDisplayWorker
 
     # 浮标识别显示：只读 config 开关，默认关闭时零线程/零 OCR；只显示，不参与定位与控制。
     buoy_display = BuoyDisplayWorker(bool(getattr(task, 'config', {}).get('浮标识别显示', False)))
+    # 调试存帧：与巡航共用同一实现；默认关闭时构造直接返回、submit 立即返回，不建目录/不起线程。
+    saver = DebugFrameSaver(bool(getattr(task,'config',{}).get('调试存帧', False)))
     try:
-        return _run_farm_route_impl(task, planned, route_entries, report, buoy_display)
+        return _run_farm_route_impl(task, planned, route_entries, report, buoy_display, saver)
     finally:
+        try:
+            saver.close()   # 冲刷队列并 join（自带超时）；异常吞掉，绝不阻断退出
+        except Exception:
+            pass
         buoy_display.close()   # close 自带超时并吞掉异常；正常/异常/disabled 退出都覆盖
 
 
 def _run_farm_route_impl(task, planned, route_entries: list[dict[str, Any]], report: dict[str, Any],
-                         buoy_display) -> dict[str, Any]:
-    """run_farm_route 的主体；buoy_display 由外层创建并负责关闭，这里只投递最新帧。"""
+                         buoy_display, saver) -> dict[str, Any]:
+    """run_farm_route 的主体；buoy_display/saver 由外层创建并负责关闭，这里只投递最新帧。"""
     from src.image.arrow_heading import heading_from_arrow_sprite
     from src.perception.combat_target import ComboHitTracker
     from src.tasks.combat_farm import _dispatch_lmb
@@ -900,6 +907,11 @@ def _run_farm_route_impl(task, planned, route_entries: list[dict[str, Any]], rep
         f = task.next_frame()
         if f is None or task._diagnostic_screen(f) != "world":
             return None
+        # 调试存帧：有效世界帧立刻投递；默认关闭时 submit 立即返回，节流/队列/写盘异常全部静默。
+        try:
+            saver.submit(f)
+        except Exception:  # noqa: BLE001 - 存帧失败绝不影响导航/战斗
+            pass
         try:
             from src.perception.debug_overlay import get_debug_overlay
             ov_enabled = bool(getattr(task, "config", {}).get("识别框叠加显示", False)

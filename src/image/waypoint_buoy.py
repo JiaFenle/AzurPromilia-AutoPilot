@@ -1,4 +1,11 @@
-"""外部浮标识别接入：距离文字锚点 + 八方向，仅用于屏幕显示。
+"""DEPRECATED：旧「常驻浮标识别」锚点法已退役（由 YOLO+OCR 合并路径取代）。
+
+本模块不再被常驻观察/API 接线，``BuoyDisplayWorker`` 不再创建；仅保留：
+- 屏幕中心/椭圆常量 ``CX, CY, RX, RY`` 与八方向 ``NAMES`` 供
+  :mod:`src.perception.yolo_buoy` 计算方向；
+- 距离解析与 OCR 辅助函数供旧代码/测试参考。
+
+外部浮标识别接入：距离文字锚点 + 八方向，仅用于屏幕显示。
 
 识别思路（替代旧的模板匹配）：
 
@@ -30,9 +37,9 @@ import cv2
 import numpy as np
 
 BASE_W, BASE_H = 1920, 1080
-CX, CY, RX, RY = 949, 557, 760, 353      # 浮标所在的近似椭圆
+CX, CY, RX, RY = 949, 557, 760, 378      # 浮标所在的近似椭圆
 
-# 中央椭圆外接矩形：1080p 下约 x 189..1709, y 204..910。
+# 中央椭圆外接矩形：1080p 下约 x 189..1709, y 179..935。
 # 161m/169m 这类贴底标签会被 y=910 裁掉约 9px，回退路径向下多取 16px。
 CENTER_PAD_Y = 16
 UPSCALE = 1.5
@@ -399,7 +406,9 @@ def format_status(result, limit: int = 2) -> str:
 
 
 class BuoyDisplayWorker:
-    """独立后台线程：节流识别并写左下角叠加层。
+    """DEPRECATED：旧锚点法的显示线程，已不再被常驻观察接线。
+
+    独立后台线程：节流识别并写左下角叠加层。
 
     - ``enabled=False``：不建队列、不建线程、不调用 OCR，``submit`` 立即返回 False。
     - 队列 maxsize=1：只保留最新一帧，旧帧被覆盖。

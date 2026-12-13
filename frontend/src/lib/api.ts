@@ -301,7 +301,7 @@ export const api = {
   resetSpecialKiboAlarmSound: () => request<SpecialKiboAlarmSettings>('/api/special-kibo-alarm/sound', { method: 'DELETE' }),
   testSpecialKiboAlarmSound: () => post<{ ok: true }>('/api/special-kibo-alarm/test', {}),
   uiPreferences: () => request<import('./types').UiPreferencesResponse>('/api/ui-preferences', { cache: 'no-store' }),
-  setUiPreferences: (patch: Partial<Pick<import('./types').UiPreferences, 'last_map_id' | 'persistent_coordinates' | 'persistent_scan' | 'persistent_auto_refresh' | 'persistent_buoy' | 'persistent_buoy_interval' | 'persistent_buoy_max_lines' | 'persistent_coverage' | 'special_icon_model' | 'game_map_overlay_enabled'>>) =>
+  setUiPreferences: (patch: Partial<Pick<import('./types').UiPreferences, 'last_map_id' | 'persistent_coordinates' | 'persistent_scan' | 'persistent_auto_refresh' | 'persistent_buoy' | 'persistent_yolo' | 'persistent_buoy_interval' | 'persistent_buoy_max_lines' | 'persistent_coverage' | 'special_icon_model' | 'game_map_overlay_enabled'>>) =>
     post<import('./types').UiPreferencesResponse>('/api/ui-preferences', patch),
   specialIconModel: () => request<import('./types').SpecialIconModelResponse>('/api/special-icon-model', { cache: 'no-store' }),
   recordingDraft: (session_id: string, smoothing: number, signal?: AbortSignal) =>

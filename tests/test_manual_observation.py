@@ -196,7 +196,7 @@ class ManualObservationTests(unittest.TestCase):
                 api.reconcile_manual_observation(); start.assert_not_called()
                 self.assertEqual(list((Path(temp)/'config').iterdir()), [Path(temp)/'config/ui_preferences.json'])
 
-    def test_api_reconciles_buoy_only_preference_and_reports_flag(self):
+    def test_api_buoy_only_preference_is_compatible_but_starts_nothing(self):
         with TemporaryDirectory() as temp:
             engine = runtime()
             api = Api(engine, Path(temp), readonly=False)
@@ -204,51 +204,36 @@ class ManualObservationTests(unittest.TestCase):
             world = NS()
             api._viewer = NS(maps={'sprout_valley':world}, _map_names={'sprout_valley':('新芽山谷',)})
             with patch('src.image.waypoint_buoy.BuoyDisplayWorker') as worker, \
-                 patch('src.perception.debug_overlay.get_debug_overlay') as overlay, \
                  patch.object(api._manual, 'start', return_value=True) as start:
                 api.reconcile_manual_observation(); start.assert_not_called()
-                api.set_ui_preferences({'persistent_buoy':True})
-                worker.assert_called_once_with(True, interval_s=1.0, max_lines=2)
-                api.reconcile_manual_observation(); start.assert_called_once()
-                self.assertTrue(start.call_args.kwargs['buoy_enabled'])
-                self.assertEqual(start.call_args.kwargs['buoy_interval'], 1.0)
-                self.assertEqual(start.call_args.kwargs['buoy_max_lines'], 2)
-                api.set_ui_preferences({'persistent_buoy_interval': 0.5,
-                                        'persistent_buoy_max_lines': 3})
-                worker.return_value.set_interval.assert_called_with(0.5)
-                worker.return_value.set_max_lines.assert_called_with(3)
+                api.set_ui_preferences({'persistent_buoy': True})
+                worker.assert_not_called()
+                api.reconcile_manual_observation(); start.assert_not_called()
                 status = api.manual_observation_read()
-                self.assertTrue(status['enabled'])
+                self.assertFalse(status['enabled'])
                 self.assertTrue(status['buoy_enabled'])
-                self.assertEqual(status['buoy_interval'], 0.5)
-                self.assertEqual(status['buoy_max_lines'], 3)
                 self.assertFalse(status['hud_enabled']); self.assertFalse(status['scan_enabled'])
-                api.set_ui_preferences({'persistent_buoy':False})
-                worker.return_value.close.assert_called_once()
+                api.set_ui_preferences({'persistent_buoy': False})
                 self.assertFalse(api.manual_observation_read()['buoy_enabled'])
-                overlay.return_value.set_enabled.assert_called_with(True)
-                self.assertNotIn(call(False), overlay.return_value.set_enabled.call_args_list)
+                worker.assert_not_called()
 
-    def test_buoy_switch_creates_and_closes_display_worker(self):
+    def test_buoy_switch_no_longer_creates_display_worker(self):
         engine, source = runtime(), ImageSource()
         observer = NS(reset=Mock(), observe=Mock(return_value=Observation(position=(4., 9.))))
         service = ManualObservationService(engine)
         self.addCleanup(service.close)
-        with patch('src.image.waypoint_buoy.BuoyDisplayWorker') as worker, \
-             patch('src.perception.debug_overlay.get_debug_overlay') as overlay:
+        with patch('src.image.waypoint_buoy.BuoyDisplayWorker') as worker:
             self.assertTrue(service.start('sprout_valley', lambda: source, lambda check: observer,
                                           buoy_enabled=True, buoy_interval=0.5, buoy_max_lines=3))
-            self.wait(lambda: worker.return_value.submit.called)
-            worker.assert_called_once_with(True, interval_s=0.5, max_lines=3)
+            worker.assert_not_called()
             self.assertTrue(service.status()['buoy_enabled'])
             self.assertEqual(service.status()['buoy_interval'], 0.5)
             self.assertEqual(service.status()['buoy_max_lines'], 3)
             self.assertTrue(service.stop())
-            worker.return_value.close.assert_called_once()
+            worker.assert_not_called()
             self.assertTrue(service.status()['buoy_enabled'])   # 偏好仍开启，仅观察停止
             service.set_buoy_enabled(False)
             self.assertFalse(service.status()['buoy_enabled'])
-            self.assertNotIn(call(False), overlay.return_value.set_enabled.call_args_list)
 
 
 class ManualAcquisitionTests(unittest.TestCase):

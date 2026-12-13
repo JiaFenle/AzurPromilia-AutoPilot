@@ -103,9 +103,6 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
   const mid = useUi(s => s.mapId)
   const manual = useManualObservation(mid)
   const hudChecked = useUi(s => s.persistentCoordinates)
-  const buoyChecked = useUi(s => s.persistentBuoy)
-  const buoyInterval = useUi(s => s.persistentBuoyInterval)
-  const buoyMaxLines = useUi(s => s.persistentBuoyMaxLines)
   const scanChecked = useUi(s => s.persistentScan)
   const autoRefreshChecked = useUi(s => s.persistentAutoRefresh)
   const persistentCoverage = useUi(s => s.persistentCoverage)
@@ -129,9 +126,6 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
   const handleToggleHud = (next: boolean) => {
     if (next) setFollowPlayer(true)
     write.mutate({ persistent_coordinates: next })
-  }
-  const handleToggleBuoy = (next: boolean) => {
-    write.mutate({ persistent_buoy: next })
   }
   const handleToggleScan = (next: boolean) => {
     if (next) setFollowPlayer(true)
@@ -161,21 +155,6 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
       { value: 'on', label: '开', disabled },
     ]
     return <footer className="flex flex-col gap-2.5 text-[11px] text-muted-foreground">
-      <div className="flex items-center justify-between gap-3">
-        <Tip
-          content="不跑线路时也持续识别 3D 浮标（距离文字锚点法）并在游戏画面左下角显示；只显示，不参与移动"
-          side="top"
-        >
-          <span className="cursor-default">常驻浮标识别</span>
-        </Tip>
-        <Segmented
-          aria-label="常驻浮标识别"
-          className="w-32 shrink-0"
-          value={buoyChecked ? 'on' : 'off'}
-          options={offOn}
-          onValueChange={(val) => handleToggleBuoy(val === 'on')}
-        />
-      </div>
       <div className="flex items-center justify-between gap-3">
         <Tip content="显示坐标并自动锁定地图跟随当前位置" side="top">
           <span className="cursor-default">常驻HUD</span>
@@ -238,59 +217,11 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
           onValueChange={(val) => write.mutate({ persistent_auto_refresh: val === 'on' })}
         />
       </div>
-      {buoyChecked && <>
-        <div className="flex items-center justify-between gap-3">
-          <Tip content="常驻浮标识别 多久识别一次，越短越费 CPU" side="top">
-            <span className="cursor-default">识别间隔</span>
-          </Tip>
-          <Segmented
-            aria-label="常驻浮标识别间隔"
-            className="w-32 shrink-0"
-            value={String(buoyInterval)}
-            options={[
-              { value: '0.5', label: '0.5s', disabled },
-              { value: '1', label: '1s', disabled },
-              { value: '2', label: '2s', disabled },
-            ]}
-            onValueChange={(val) => write.mutate({ persistent_buoy_interval: Number(val) as 0.5 | 1 | 2 })}
-          />
-        </div>
-        <div className="flex items-center justify-between gap-3">
-          <Tip content="同时显示几个浮标" side="top">
-            <span className="cursor-default">显示条数</span>
-          </Tip>
-          <Segmented
-            aria-label="常驻浮标识别显示条数"
-            className="w-32 shrink-0"
-            value={String(buoyMaxLines)}
-            options={[
-              { value: '1', label: '1条', disabled },
-              { value: '2', label: '2条', disabled },
-              { value: '3', label: '3条', disabled },
-            ]}
-            onValueChange={(val) => write.mutate({ persistent_buoy_max_lines: Number(val) as 1 | 2 | 3 })}
-          />
-        </div>
-      </>}
       {status}
       {(write.error || query.error) && <span role="alert" className="truncate text-destructive">{write.error?.message ?? query.error?.message}</span>}
     </footer>
   }
   return <footer className="flex min-h-8 shrink-0 items-center gap-2 border-t bg-chrome px-4 py-1 text-[11px] text-muted-foreground">
-    <Tip
-      content="不跑线路时也持续识别 3D 浮标（距离文字锚点法）并在游戏画面左下角显示；只显示，不参与移动"
-      side="top"
-    >
-      <button
-        type="button"
-        aria-pressed={buoyChecked}
-        disabled={disabled}
-        onClick={() => handleToggleBuoy(!buoyChecked)}
-        className={toggleBtnCls(buoyChecked)}
-      >
-        常驻浮标识别
-      </button>
-    </Tip>
     <Tip content="显示坐标并自动锁定地图跟随当前位置" side="top">
       <button
         type="button"
