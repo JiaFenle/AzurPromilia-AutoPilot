@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import types
+import unittest
 
 from src.map.discovery_journal import DiscoveryJournal
-from viewer.data import _merge_nearby_regional_groups
+from src.perception.world_range import WorldRangeReading, WorldRangeResult
+from viewer.data import ViewerData, _merge_nearby_regional_groups, kibo_cycle_start
 
 
 class _DummySightings:
@@ -20,6 +25,9 @@ class _DummyClock:
         self._t = t
 
     def time(self) -> float:
+        return self._t
+
+    def perf_counter(self) -> float:
         return self._t
 
 
@@ -135,3 +143,73 @@ def test_co_frame_dual_buoys_not_collapsed_by_regional_merge():
     }
     merged = _merge_nearby_regional_groups([g1, g2], persistent=False, radius_m=38.0)
     assert len(merged) == 2
+
+
+class WorldFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.journal = _make_journal(500.)
+        self.wall = 1_800_000_000.
+
+    def observe(self, category, offset=0., frame=24703, route='route-felis'):
+        stamp = 500. + offset
+        state = self.journal._shared_runtime
+        state.sources[stamp] = dict(state.sources[500.], frame_id=frame, route_id=route)
+        self.journal._clock = types.SimpleNamespace(time=lambda: self.wall + offset + .25,
+                                                   perf_counter=lambda: stamp + .25)
+        readings = tuple(WorldRangeReading(category, center, (400, 740, 32, 16), f'{distance}m', distance, .95)
+                         for center, distance in [((426.5, 721.2), 80), ((692.3, 854.1), 46)])
+        self.journal.accept_world_range(WorldRangeResult(
+            frame, stamp, ('run-issue28', route, 'felis'), 1, readings, 'ok', {category: 2}))
+
+    def test_dual_fallback_survives_archive_and_viewer_without_player_pins(self):
+        self.observe('special')
+        self.observe('special', 1., 24704)
+        rows = self.journal.sightings.records
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertEqual((row['first_seen'], row['last_seen']), (self.wall, self.wall + 1))
+            self.assertEqual(row['capture_timestamp'], 501.)
+            self.assertEqual(row['world_3d_range_probe']['frame_id'], row['frame_id'])
+            self.assertTrue(row['suspected'])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / 'checkpoints/short_full_patrol/run-issue28/special_icons/sightings.json'
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(dict(map_id='felis', units_per_meter=3.2768, sightings=rows)), 'utf-8')
+            viewer = ViewerData(root, create_baseline=False)
+            viewer.maps['felis'] = types.SimpleNamespace(name='felis')
+            viewer._map_names['felis'] = ('felis',)
+            result = viewer.all_sightings('felis')
+        self.assertEqual((result['unlocated_count'], result['located_count']), (2, 0))
+        self.assertEqual({group['ocr_distance_m'] for group in result['groups']}, {46, 80})
+        for group in result['groups']:
+            self.assertEqual(group['cycle_start'], kibo_cycle_start(self.wall))
+            self.assertIsNone(group['estimated_position'])
+            self.assertIsNone(group['estimated_player_pose'])
+            self.assertIsNone(group['player_pose'])
+        self.assertTrue(all(item['raw_record']['player_pose'] for item in result['sightings']))
+
+    def test_egg_fallback_replay_stays_unconfirmed(self):
+        from src.map.special_kibo_sightings import egg_category_confirmed
+        self.observe('egg')
+        self.observe('egg')
+        self.observe('egg', 1., 24704)
+        self.assertEqual(len(self.journal.eggs), 2)
+        for row in self.journal.eggs:
+            self.assertEqual(row['last_seen'], self.wall + 1.)
+            self.assertEqual(row['observations'], 2)
+            self.assertFalse(egg_category_confirmed(row))
+
+    def test_fallback_does_not_cross_route_or_refresh(self):
+        self.wall = kibo_cycle_start(self.wall) - .5
+        self.observe('special')
+        self.observe('special', 1., 24704)
+        self.observe('special', 2., 24705, route='next')
+        self.assertEqual(len(self.journal.sightings.records), 6)
+
+    def test_region_merge_retains_conflicts_from_absorbed_members(self):
+        base = dict(map_id='felis', cycle_start=100, spans_refresh=False, units_per_meter=3.2768,
+                    position=[0, 10], position_allowed=True, suspected=False, last_seen=self.wall)
+        pair = dict(base, _co_frame_buoy_keys=[('run-issue28', '24703')])
+        groups = [dict(base, observations=10), dict(pair, observations=5), dict(pair, observations=2)]
+        self.assertEqual(len(_merge_nearby_regional_groups(groups)), 2)

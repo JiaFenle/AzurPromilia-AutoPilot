@@ -749,6 +749,9 @@ def sighting_view(record, run_id, index, mid, units, *, egg=False, geometry=None
     observations = observations if isinstance(observations, int) and not isinstance(observations, bool) and observations > 0 else 1
     ref = f'{run_id}:egg:{index}' if egg else f'{run_id}:{index}:{record.get("id", "")}'
     est_pos, est_src, est_pose = _rough_estimate(record, units)
+    range_only = raw_record.get('source') == 'world_marker_fallback' and est_src == 'player_pose_only'
+    if range_only:
+        est_pos = est_src = est_pose = None
     raw_bt = record.get('bearing_track')
     compact_bt = []
     if isinstance(raw_bt, list) and raw_bt:
@@ -801,7 +804,7 @@ def sighting_view(record, run_id, index, mid, units, *, egg=False, geometry=None
         'bearing_deg': icon.get('bearing_deg'),
         'edge_clamped': record.get('edge_clamped', icon.get('edge_clamped')),
         # 蛋的玩家位姿只保留在原始证据；旧界面会把顶层 player_pose 当地图落点。
-        'player_pose': xy(record.get('player_pose')) if not spans_refresh and not egg else None,
+        'player_pose': xy(record.get('player_pose')) if not spans_refresh and not egg and not range_only else None,
         'estimated_position': est_pos,
         'estimated_position_source': est_src,
         'estimated_player_pose': est_pose,
@@ -1066,11 +1069,14 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
     # 1) 汇总未定位记录的全部 2D 方位射线与 3D 浮标落点，先向已知刷新点/蛋巢投票并同时算纯几何 Huber 交汇中心；
     # 2) 高分且广视差唯一收敛（或 >=2 个 3D 落点紧凑汇聚）-> 晋升为确认点（离已知刷新点 <=20m 吸附目录点，否则用纯几何交点）；
     # 3) 低分/窄视差/歧义 -> 合并为单个保守疑似点 '?'，投影在最高分刷新点或几何中心上，绝不留多条重复鬼影或全部丢弃。
+    def unplaced_identity(item):
+        return item['ref'] if mapping(item.get('raw_record')).get('co_frame_buoy_ids') else None
+
     voted_groups = []
     if unplaced and (spawn_sites or len(unplaced) >= 1):
         cycle_buckets = {}
         for s in unplaced:
-            ckey = (s['map_id'], None if persistent else s['cycle_start'], s['spans_refresh'])
+            ckey = (s['map_id'], None if persistent else s['cycle_start'], s['spans_refresh'], unplaced_identity(s))
             cycle_buckets.setdefault(ckey, []).append(s)
         remaining_unplaced = []
         for _ckey, bucket in cycle_buckets.items():
@@ -1264,7 +1270,7 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
     # batch, not a swarm of guessed boxes or a claimed single creature identity.
     batches = {}
     for s in unplaced:
-        key = (s['map_id'], s['run_id'], None if persistent else s['cycle_start'], s['spans_refresh'])
+        key = (s['map_id'], s['run_id'], None if persistent else s['cycle_start'], s['spans_refresh'], unplaced_identity(s))
         batches.setdefault(key, []).append(s)
     groups.extend(batches.values())
     all_grouped = [(m, None) for m in groups] + voted_groups
@@ -1485,6 +1491,7 @@ def _merge_nearby_regional_groups(groups, *, persistent=False, radius_m=35.0):
             kept.append(g)
             continue
 
+        target['_co_frame_buoy_keys'] = sorted(co_base | co_g)
         bpos = _display_pos(target)
         bw = max(1.0, float(target.get('observations') or 1)) * (2.0 if _is_confirmed(target) else 1.0)
         gw = max(1.0, float(g.get('observations') or 1)) * (2.0 if _is_confirmed(g) else 1.0)

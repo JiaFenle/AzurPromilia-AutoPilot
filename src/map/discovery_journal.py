@@ -442,6 +442,8 @@ class DiscoveryJournal:
             from src.perception.world_range import unique_range_evidence
             from src.autopilot.scan_pulse import project_3d_distance_to_horizontal
             for label, row in records:
+                if row.get('source') == 'world_marker_fallback':
+                    continue
                 if row.get('frame_id') != result.frame_id or row.get('capture_timestamp') != result.captured_at:
                     continue
                 # 纯文本记录同帧 3D 浮标详细观测（屏幕坐标、OCR 原文、距离、置信度、图标计数），便于与同帧小地图 JPG 对照
@@ -516,10 +518,13 @@ class DiscoveryJournal:
                 pxy = (pose_ev.get('position') if isinstance(pose_ev, dict)
                        else getattr(pose_ev, 'position', None)) if pose_ev is not None else None
                 now_ts = float(result.captured_at)
+                observed_at = self._clock.time() - max(0., self._clock.perf_counter() - now_ts)
+                cycle = math.floor((observed_at + 4 * 3600) / 86400)
+                scope = (result.context, cycle)
                 fbuf = getattr(self, '_world_buoy_fallback_buf', None)
                 if fbuf is None:
                     fbuf = self._world_buoy_fallback_buf = []
-                fbuf[:] = [b for b in fbuf if now_ts - b['last_t'] <= 3.5]
+                fbuf[:] = [slot for slot in fbuf if slot['scope'] == scope and now_ts - slot['last_t'] <= 3.5]
                 # 同帧多浮标互斥分配（双通道 special/egg 通用）：
                 # 1) 同帧每个浮标最多只能匹配一条未占用的同类记录，绝不允许同一帧两个浮标重复写入同一条目标；
                 # 2) 多读数对多候选时按距离物理一致性做 1 对 1 贪心最优匹配，剩余浮标进入独立兜底建档。
@@ -534,7 +539,9 @@ class DiscoveryJournal:
                     cat_counts[_rd.category] = cat_counts.get(_rd.category, 0) + 1
 
                 def _buoy_row_compatible(rr, dm_val):
-                    if abs(float(rr.get('capture_timestamp') or rr.get('last_seen') or 0.0) - now_ts) > 4.0:
+                    if rr.get('source') == 'world_marker_fallback' or rr.get('capture_timestamp') is None:
+                        return False
+                    if abs(float(rr['capture_timestamp']) - now_ts) > 4.0:
                         return False
                     bt = rr.get('bearing_track') or ()
                     last_bt = bt[-1] if bt and isinstance(bt[-1], dict) else {}
@@ -704,19 +711,22 @@ class DiscoveryJournal:
                             return False
                         return True
 
-                    hit = next((b for b in fbuf if _fbuf_match(b)), None)
+                    hit = min((slot for slot in fbuf if _fbuf_match(slot)),
+                              key=lambda slot: math.dist(slot['center'], rd_center), default=None)
                     if hit is None:
-                        hit = dict(cat=cat, dist=dm, center=rd_center, first_t=now_ts, last_t=now_ts, count=1, emitted=False)
+                        hit = dict(scope=scope, cat=cat, dist=dm, center=rd_center, last_t=now_ts, count=1)
                         fbuf.append(hit)
                     else:
+                        if now_ts <= hit['last_t']:
+                            claimed_fbuf_ids.add(id(hit))
+                            continue
                         hit['dist'] = dm
                         hit['center'] = rd_center
                         hit['last_t'] = now_ts
                         hit['count'] += 1
                     claimed_fbuf_ids.add(id(hit))
-                    if hit['emitted'] or not (dm <= 110 or hit['count'] >= 2):
+                    if not (dm <= 110 or hit['count'] >= 2):
                         continue
-                    hit['emitted'] = True
                     if pxy is None or len(pxy) != 2:
                         continue
                     px, py = float(pxy[0]), float(pxy[1])
@@ -730,16 +740,19 @@ class DiscoveryJournal:
                             return False
                         if result.frame_id in (rr.get('co_frame_buoy_ids') or ()):
                             return False
-                        return (
-                            abs(float(rr.get('last_seen') or 0.0) - now_ts) <= 10.0
-                            or (isinstance(rr.get('player_pose'), (list, tuple)) and len(rr['player_pose']) == 2
-                                and math.hypot(rr['player_pose'][0] - px, rr['player_pose'][1] - py) <= 80.0 * self.units)
-                        )
+                        return (tuple(str(rr.get(key)) for key in ('run_id', 'route_id', 'map_id')) == result.context
+                                and math.floor((rr['first_seen'] + 4 * 3600) / 86400) == cycle
+                                and 0 < now_ts - rr['capture_timestamp'] <= 10.0
+                                and abs(rr['ocr_distance_m'] - dm) <= 45
+                                and math.dist(rr['buoy_icon_center'], rd_center) <= 140.0)
 
-                    dup = next((rr for rr in reversed(target_rows) if _is_fallback_dup(rr)), None)
+                    dup = min((row for row in reversed(target_rows) if _is_fallback_dup(row)),
+                              key=lambda row: math.dist(row['buoy_icon_center'], rd_center), default=None)
                     if dup is not None:
                         claimed_row_keys.add((cat, id(dup)))
-                        dup['last_seen'] = now_ts
+                        dup.update(last_seen=observed_at, capture_timestamp=now_ts, frame_id=result.frame_id,
+                                   screen_xy=rd_center, world_3d_range_probe=probe_snapshot,
+                                   player_pose=[round(px, 1), round(py, 1)])
                         dup['observations'] = int(dup.get('observations') or 1) + 1
                         dup['ocr_distance_m'] = dm
                         dup['buoy_icon_center'] = rd_center
@@ -758,8 +771,8 @@ class DiscoveryJournal:
                             run_id=source.get('run_id'),
                             route_id=source.get('route_id'),
                             map_id=str(self.map_id),
-                            first_seen=now_ts,
-                            last_seen=now_ts,
+                            first_seen=observed_at,
+                            last_seen=observed_at,
                             capture_timestamp=now_ts,
                             frame_id=result.frame_id,
                             observations=1,
@@ -771,7 +784,6 @@ class DiscoveryJournal:
                             screen_xy=rd_center,
                             buoy_icon_center=rd_center,
                             player_pose=[round(px, 1), round(py, 1)],
-                            estimated_position=[round(px, 1), round(py, 1)],
                             world_3d_range_probe=probe_snapshot,
                         )
                         if same_cat_cnt >= 2:
@@ -789,8 +801,8 @@ class DiscoveryJournal:
                             run_id=source.get('run_id'),
                             route_id=source.get('route_id'),
                             map_id=str(self.map_id),
-                            first_seen=now_ts,
-                            last_seen=now_ts,
+                            first_seen=observed_at,
+                            last_seen=observed_at,
                             capture_timestamp=now_ts,
                             frame_id=result.frame_id,
                             observations=1,
@@ -802,7 +814,6 @@ class DiscoveryJournal:
                             screen_xy=rd_center,
                             buoy_icon_center=rd_center,
                             player_pose=[round(px, 1), round(py, 1)],
-                            estimated_position=[round(px, 1), round(py, 1)],
                             world_3d_range_probe=probe_snapshot,
                         )
                         if same_cat_cnt >= 2:
