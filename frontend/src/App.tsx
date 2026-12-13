@@ -12,6 +12,7 @@ import { DialogHost } from '@/components/ui/dialog'
 import { DiscoveriesPanel } from '@/features/discoveries/DiscoveriesPanel'
 import { GatheringPanel } from '@/features/gathering/GatheringPanel'
 import { HistoryPanel } from '@/features/history/HistoryPanel'
+import { MillPanel } from '@/features/mill/MillPanel'
 import { CoordinatesPreference, MapOverlay } from '@/features/map/MapOverlay'
 import { PatrolPanel } from '@/features/patrol/PatrolPanel'
 import { RoutesPanel } from '@/features/routes/RoutesPanel'
@@ -64,6 +65,8 @@ function TaskPanel({ page }: { page: Page }) {
       return <EggThiefPanel />
     case 'gathering':
       return <GatheringPanel />
+    case 'mill':
+      return <MillPanel />
     case 'routes':
       return <RoutesPanel />
     case 'shinylab':

@@ -78,6 +78,14 @@ class EggThiefSkipBody(BaseModel, extra='forbid'):
     attempt_id: StrictStr = Field(min_length=1, max_length=128)
 
 
+class MillStartBody(BaseModel, extra='forbid'):
+    products: list[StrictStr] | None = None
+    prefer_high_quality: bool = False
+    loop_enabled: bool = False
+    loop_interval_sec: float = Field(0.0, ge=0.0, le=86400.0)
+    skip_on_recipe_error: bool = True
+
+
 class RecordingStartBody(BaseModel):
     map_id: StrictStr
     takeoff_mode: StrictStr
@@ -954,6 +962,19 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     @app.post('/api/maps/{mid}/egg-thief/skip', dependencies=[PATROL_TOKEN])
     def egg_thief_skip(mid: str, body: EggThiefSkipBody):
         return egg_call(api.egg_thief_skip, mid, body.run_id, body.target_id, body.attempt_id)
+
+    @app.get('/api/mill/status', dependencies=[PATROL_TOKEN])
+    def mill_status():
+        return JSONResponse(jsonable(api.mill_status()), headers={'Cache-Control': 'no-store'})
+
+    @app.post('/api/mill/start', dependencies=[PATROL_TOKEN])
+    def mill_start(body: MillStartBody):
+        res = api.mill_start(body.model_dump())
+        return JSONResponse(jsonable(res), 400 if res.get('ok') is False else 200, headers={'Cache-Control': 'no-store'})
+
+    @app.post('/api/mill/stop', dependencies=[PATROL_TOKEN])
+    def mill_stop():
+        return JSONResponse(jsonable(api.mill_stop()), headers={'Cache-Control': 'no-store'})
 
     @app.get('/api/maps/{mid}/eggs')
     def eggs(mid: str):

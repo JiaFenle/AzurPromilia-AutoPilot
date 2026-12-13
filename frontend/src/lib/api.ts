@@ -113,10 +113,33 @@ export interface CloudStatus {
   height?: number
 }
 
+export interface MillStartPayload {
+  products?: string[]
+  prefer_high_quality?: boolean
+  loop_enabled?: boolean
+  loop_interval_sec?: number
+  skip_on_recipe_error?: boolean
+}
+
+export interface MillStatus {
+  ok: boolean
+  running: boolean
+  started_count: number
+  last_error: string | null
+  started_at: number | null
+  finished_at: number | null
+  logs: string[]
+  config: Required<MillStartPayload>
+  available_products: { key: string; label: string }[]
+}
+
 export const api = {
   cloudStatus: () => get<CloudStatus>('/api/cloud-game'),
   cloudCommand: (action: 'open' | 'close' | 'layout', bounds?: number[] | null, radius?: number) =>
     post<CloudStatus>('/api/cloud-game', { action, bounds, radius }),
+  millStatus: () => get<MillStatus>('/api/mill/status'),
+  millStart: (body: MillStartPayload) => post<MillStatus>('/api/mill/start', body),
+  millStop: () => post<MillStatus>('/api/mill/stop'),
   childSessionStatus: () => get<ChildSessionStatus>('/api/child-session/status'),
   childSessionRefresh: () => get<ChildSessionStatus>('/api/child-session/status?refresh=true'),
   childSessionSetMode: (body: Pick<ChildSessionConfig, 'mode'>) => post<ChildSessionStatus>('/api/child-session/mode', body),
