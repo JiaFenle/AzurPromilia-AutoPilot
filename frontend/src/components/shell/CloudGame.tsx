@@ -24,6 +24,7 @@ export function CloudGame() {
     refetchIntervalInBackground: true,
     retry: false,
   })
+  const wasBusyRef = useRef(false)
   const command = useMutation({
     mutationFn: (action: 'open' | 'close') => api.cloudCommand(action),
     async onSuccess(data) {
@@ -34,6 +35,14 @@ export function CloudGame() {
   })
   const game = status.data
   const visible = expanded && !!game?.active
+
+  useEffect(() => {
+    const isBusy = Boolean(busy)
+    if (isBusy && !wasBusyRef.current && expanded) {
+      setExpanded(false)
+    }
+    wasBusyRef.current = isBusy
+  }, [busy, expanded, setExpanded])
 
   useEffect(() => {
     void client.invalidateQueries({ queryKey: ['gates'] })
@@ -98,7 +107,9 @@ export function CloudGame() {
             <div className="flex-1">
               <h2 className="text-sm font-semibold">云·蓝色星原</h2>
               <p className="text-muted-foreground">
-                {game.ready ? `${game.width} × ${game.height} · 进入游戏世界后，返回工作台开始巡航或开启常驻扫描` : game.message}
+                {busy
+                  ? '脚本运行中，请勿点击或移动鼠标以免干扰自动操作'
+                  : (game.ready ? `${game.width} × ${game.height} · 进入游戏世界后，返回工作台开始巡航或开启常驻扫描` : game.message)}
               </p>
             </div>
             <Button

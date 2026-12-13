@@ -14,26 +14,55 @@ from skibo.cloud_webview import CloudWebView
 # Never capture the page, login form, cookies or other WebView content.
 _PROBE = r"""((capture, focus) => {
   const host = document.getElementById('gameVideo');
-  const video = host?.querySelector('video');
-  const playing = !!(video && !host.closest('[inert]') && video.readyState >= 2 && !video.paused && !video.ended);
+  const video = host?.tagName === 'VIDEO' ? host : (host?.querySelector('video') || document.querySelector('video'));
+  const canvasEl = document.getElementById('WelinkGameVideo')
+    || (host?.tagName === 'CANVAS' ? host : host?.querySelector('canvas'))
+    || [...document.querySelectorAll('canvas')].find(c => c.width >= 1280 && c.height >= 720)
+    || null;
+  const media = video || canvasEl;
+  const container = host || media?.parentElement || null;
+  const inert = !!(container && container.closest('[inert]'));
+  const isVideo = media?.tagName === 'VIDEO';
+  const isCanvas = media?.tagName === 'CANVAS';
+  const playing = !!(media && !inert && (
+    (isVideo && media.readyState >= 2 && !media.paused && !media.ended)
+    || (isCanvas && media.width > 0 && media.height > 0)
+  ));
+  const vw = isVideo ? (media.videoWidth || 0) : (isCanvas ? (media.width || 0) : 0);
+  const vh = isVideo ? (media.videoHeight || 0) : (isCanvas ? (media.height || 0) : 0);
+  const r = media ? media.getBoundingClientRect() : {left:0, top:0, width:0, height:0};
+  const hitEl = (r.width > 0 && r.height > 0) ? document.elementFromPoint(r.left + r.width/2, r.top + r.height/2) : null;
+  const hitInHost = !!(hitEl && container && (container.contains(hitEl) || hitEl === media));
   if (playing) {
-    const w = video.videoWidth, h = video.videoHeight;
-    const r = video.getBoundingClientRect();
-    if (w < 1280 || h < 720 || Math.abs(w/h - 16/9) > .025)
-      return {state:'resolution', width:w, height:h};
-    if (r.width > 0 && r.height > 0 && host.contains(document.elementFromPoint(
-        r.left + r.width/2, r.top + r.height/2))) {
-      if (focus && !host.contains(document.activeElement)) host.focus({preventScroll:true});
-      const scale = Math.min(r.width/w, r.height/h);
-      const result = {state:'ready', width:w, height:h,
-        rect:[r.left+(r.width-w*scale)/2, r.top+(r.height-h*scale)/2, w*scale, h*scale],
-        serial:video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime};
+    if (vw < 1280 || vh < 720 || Math.abs(vw/vh - 16/9) > .025)
+      return {state:'resolution', width:vw, height:vh};
+    if (hitInHost) {
+      if (focus) {
+        if (container) {
+          if (container.tabIndex < 0) container.tabIndex = -1;
+          if (!container.contains(document.activeElement)) container.focus({preventScroll:true});
+        }
+        if (media && isCanvas && document.activeElement !== media) {
+          if (media.tabIndex < 0) media.tabIndex = -1;
+          media.focus({preventScroll:true});
+        }
+      }
+      const scale = Math.min(r.width/vw, r.height/vh);
+      const result = {state:'ready', width:vw, height:vh,
+        rect:[r.left+(r.width-vw*scale)/2, r.top+(r.height-vh*scale)/2, vw*scale, vh*scale],
+        serial: isVideo
+          ? (media.getVideoPlaybackQuality?.().totalVideoFrames || media.currentTime)
+          : performance.now()};
       if (capture) {
         try {
-          const canvas = document.createElement('canvas');
-          canvas.width=1920; canvas.height=1080;
-          canvas.getContext('2d', {alpha:false}).drawImage(video,0,0,1920,1080);
-          result.jpeg = canvas.toDataURL('image/jpeg', .94).split(',')[1];
+          let canvas = window.__apapCapCanvas;
+          if (!canvas) {
+            canvas = window.__apapCapCanvas = document.createElement('canvas');
+            canvas.width = 1920;
+            canvas.height = 1080;
+          }
+          canvas.getContext('2d', {alpha:false}).drawImage(media, 0, 0, 1920, 1080);
+          result.jpeg = canvas.toDataURL('image/jpeg', .82).split(',')[1];
         } catch { return {state:'unreadable'}; }
       }
       return result;
@@ -46,7 +75,7 @@ _PROBE = r"""((capture, focus) => {
     return {state:'login'};
   if (/取消排队|排队中|最小化排队|进入游戏/.test(text)) return {state:'queue'};
   if (/开始游戏|时长不足/.test(text)) return {state:'lobby'};
-  if (!playing) return {state:host ? 'waiting' : 'loading'};
+  if (!playing) return {state:(host || media) ? 'waiting' : 'loading'};
   return {state:'blocked'};
 })"""
 MESSAGES = {
@@ -74,6 +103,9 @@ class CloudGame:
         self._verified = False
         self._stamp = 0.
         self._last_frame = None
+        self._rect = None
+        self._last_probe_ts = 0.
+        self._last_capture_ts = 0.
         self._monitor = threading.Thread(target=self._watch, name='cloud-state', daemon=True)
 
     def start(self):
@@ -113,7 +145,8 @@ class CloudGame:
                     if not focused:
                         self.web.dispatch('Emulation.setFocusEmulationEnabled', enabled=True)
                         focused = True
-                    self.probe()
+                    if time.perf_counter() - self._last_probe_ts >= 0.35:
+                        self.probe()
                 except Exception:
                     self._state = 'failed'
             else:
@@ -133,12 +166,14 @@ class CloudGame:
     def probe(self, capture=False, *, focus=False):
         with self._lock:
             stamp = time.perf_counter()
+            self._last_probe_ts = stamp
             # Confirm canvas access at least once before sending any input.
             args = f"({str(capture or not self._verified).lower()},{str(focus).lower()})"
             result = self.web.evaluate(_PROBE + args) or {}
             state = result.get('state', 'failed')
             self._size = result.get('width', 0), result.get('height', 0)
             if state == 'ready':
+                self._rect = result.get('rect') or self._rect
                 if not self._verified:
                     self._verified = bool(result.get('jpeg'))
                 if result['serial'] != self._serial:
@@ -152,6 +187,7 @@ class CloudGame:
                 result['stamp'] = self._stamp
             else:
                 self._serial = self._last_frame = None
+                self._rect = None
                 self._stamp = 0.
                 self._verified = False
             self._state = state
@@ -160,6 +196,34 @@ class CloudGame:
     def capture_frame(self):
         if not self.ready:
             return None, None
+        now = time.perf_counter()
+        if now - self._last_capture_ts < 0.06:
+            return None, None
+        self._last_capture_ts = now
+        rect = self._rect
+        if not rect:
+            data = self.probe(False)
+            rect = data.get('rect') if data else None
+        if rect and len(rect) == 4 and rect[2] > 0 and rect[3] > 0:
+            try:
+                x, y, w, h = rect
+                shot = self.web.dispatch(
+                    'Page.captureScreenshot',
+                    format='jpeg',
+                    quality=82,
+                    fromSurface=True,
+                    clip={'x': float(x), 'y': float(y), 'width': float(w), 'height': float(h), 'scale': 1},
+                )
+                b64 = shot.get('data') if isinstance(shot, dict) else None
+                if b64:
+                    raw = np.frombuffer(base64.b64decode(b64), np.uint8)
+                    frame = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+                    if frame is not None and self.ready:
+                        if frame.shape[:2] != (1080, 1920):
+                            frame = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_LINEAR)
+                        return frame, time.perf_counter()
+            except Exception:
+                pass
         data = self.probe(True)
         if not data or data['serial'] == self._last_frame:
             return None, None
