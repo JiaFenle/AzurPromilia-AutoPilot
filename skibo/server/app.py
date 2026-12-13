@@ -47,6 +47,7 @@ PATROL_TOKEN = Security(APIKeyHeader(name=TOKEN_HEADER, scheme_name='KiboToken')
 
 
 class EngineCommandBody(BaseModel):
+    forced_rounds: StrictInt | None = Field(default=None, ge=0, le=999)
     expected_perception: StrictStr | None = None
     recovery_token: StrictStr | None = None
     mode: StrictStr | None = None

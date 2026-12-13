@@ -39,6 +39,8 @@ export interface Snapshot {
   paused: boolean
   enabled: boolean
   /** 已接受启动、尚在校验/排队；同样锁定配置，仍可停止。 */
+  shutdown_remaining?: number
+  patrol_loop?: { round: number; total: number; waiting: boolean }
   preparing?: boolean
   /** 手飞录制独占游戏观察，不是巡航任务，不显示暂停/恢复。 */
   recording_active?: boolean
@@ -71,7 +73,7 @@ export interface RecordedFollowPreflight {
   expires_in_seconds: number
 }
 export type EngineCommand = EngineAction
-  | { action: 'start'; mode?: never; expected_perception?: string; recovery_token?: string }
+  | { action: 'start'; mode?: never; forced_rounds?: number; expected_perception?: string; recovery_token?: string }
   | ({ action: 'start'; expected_perception?: string } & Pick<RecordedFollowPreflight, 'mode' | 'map_id' | 'route_id' | 'launch_token'>)
 export type PerceptionMode = 'existing' | 'shadow' | 'eggtrial'
 

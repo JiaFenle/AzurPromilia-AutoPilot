@@ -572,7 +572,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "_巡航航线选择": self.tr("选择本次巡航需要飞行的航线。留空则按默认顺序依次执行当前地图的所有航线。"),
             "巡航航线": self.tr("选择本次巡航需要飞行的航线。留空则按默认顺序依次执行当前地图的所有航线。"),
             "巡航循环次数": "整轮巡航（含跨图联跑）连续执行的轮数：1=跑 1 轮（默认），2~999=循环指定轮数，0=无限循环直到手动停止或触发急停热键。",
-            "循环完成后自动关机": "仅在有限循环轮数（单轮或指定轮数）正常跑完后生效：先倒计时 30 秒（期间点击停止或触发急停可随时取消），倒计时结束自动执行 Windows 关机。",
+            "循环完成后自动关机": "有限巡航结束（含报错终止）后倒计时 30 秒关机。强制循环按总轮数结算，失败计入轮数。无限循环不关机，停止或急停可取消。",
             "_全图巡航时长上限(秒)": self.tr("全地图连续巡航的总执行时间保护上限。"),
             "急停热键": self.tr("全局紧急停止快捷键。按下后立即停止飞行并释放所有按键（建议设置为常用空闲功能键如 Pause 或 F8）。"),
             "启动热键": self.tr("全局开始任务快捷键。按下后在空闲状态下直接启动当前已选任务（建议设置为空闲功能键如 F7 或 Ctrl+F7）。"),
@@ -1334,7 +1334,7 @@ class SpecialKiboScanTask(BaseGameTask):
                     if mid == cur_mid or target_name == cur_map_name:
                         continue
                     map_queue.append((mid, target_name, [str(r) for r in rids if isinstance(r, str) and r]))
-            raw_loop = self.config.get("巡航循环次数", 1)
+            raw_loop = 1 if getattr(self, "_forced_patrol_round", False) else self.config.get("巡航循环次数", 1)
             if is_single_override or type(raw_loop) is bool:
                 loop_count = 1
             else:
@@ -1351,7 +1351,6 @@ class SpecialKiboScanTask(BaseGameTask):
             orig_mask = self.config.get("小地图图标遮挡掩膜", False)
             exp_prefs = self.config.get("_地图探索偏好")
             round_num = 0
-            patrol_completed_normally = False
             self._shiny_stop_all = False
             self._shiny_stop_hold = False
             prev_round_started = time.perf_counter()
@@ -1445,20 +1444,16 @@ class SpecialKiboScanTask(BaseGameTask):
                         self._shiny_stop_hold = True
                         self.log_info("【遇闪最高优先级】已发现异色奇波并传送回起点，立即结束全部循环、跨图队列与后续定时任务。", notify=True)
                         break
+                    # 外层控制器负责总轮数。单次返回不代表整批巡航完成。
+                    if getattr(self, '_forced_patrol_round', False):
+                        break
                     if loop_count > 0 and round_num >= loop_count:
-                        if not self.exit_event.is_set() and getattr(self, 'enabled', True):
-                            patrol_completed_normally = True
                         break
             finally:
                 self.config["地图"] = orig_map
                 self.config["巡航航线"] = orig_routes
                 self.config["小地图图标遮挡掩膜"] = orig_mask
                 self.info.pop("循环轮次", None)
-            if patrol_completed_normally:
-                self._maybe_auto_shutdown_after_patrol(
-                    completed_rounds=round_num,
-                    loop_count=loop_count,
-                )
         except NavigationError as exc:
             egg_failure = str(exc)
             self._position_verified = False
@@ -5693,61 +5688,6 @@ class SpecialKiboScanTask(BaseGameTask):
                 'reason': 'clamped to [0.5, 2.0]'})
             self.log_info(f"{key}={raw} 超出 [0.5, 2.0]，本次钳制为 {gain}", notify=True)
         return gain
-
-    def _maybe_auto_shutdown_after_patrol(
-        self,
-        *,
-        completed_rounds: int,
-        loop_count: int,
-        countdown_seconds: int = 30,
-        _shutdown_runner=None,
-    ) -> bool:
-        """巡航有限轮数正常跑完后按配置执行可取消的自动关机。
-
-        先倒计时 30 秒（期间点击停止或触发急停热键可随时取消），倒计时结束才调用
-        Windows ``shutdown /s /t 15``（再留 15 秒系统缓冲，可用 ``shutdown /a`` 撤回）。
-        """
-        if not bool(self.config.get("循环完成后自动关机", False)):
-            return False
-        if loop_count <= 0 or completed_rounds < loop_count:
-            return False
-        if self.exit_event.is_set() or not getattr(self, "enabled", True):
-            return False
-
-        total = max(0, int(countdown_seconds))
-        self.log_info(
-            f"巡航已完成全部 {completed_rounds}/{loop_count} 轮，已开启「循环完成后自动关机」："
-            f"{total} 秒后将自动关机（期间点击停止或触发急停可取消）",
-            notify=True,
-        )
-        try:
-            for remaining in range(total, 0, -1):
-                if self.exit_event.is_set() or not getattr(self, "enabled", True):
-                    self.log_info("已取消循环完成后自动关机", notify=True)
-                    return False
-                self.info_set("自动关机", f"{remaining} 秒后关机（停止可取消）")
-                if remaining in (15, 5):
-                    self.log_info(f"自动关机倒计时：{remaining} 秒（点击停止可取消）", notify=True)
-                self.sleep(1.0)
-            if self.exit_event.is_set() or not getattr(self, "enabled", True):
-                self.log_info("已取消循环完成后自动关机", notify=True)
-                return False
-            self.info_set("自动关机", "正在执行关机…")
-            self.log_info("自动关机倒计时结束，正在执行系统关机（shutdown /s /t 15）", notify=True)
-            if _shutdown_runner is not None:
-                _shutdown_runner(["shutdown", "/s", "/t", "15"])
-            else:
-                import subprocess
-                subprocess.Popen(
-                    ["shutdown", "/s", "/t", "15"],
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-            return True
-        except Exception as exc:
-            self.log_info(f"自动关机调用失败: {exc}", notify=True)
-            return False
-        finally:
-            self.info.pop("自动关机", None)
 
     def _patrol_selected_routes(self, world_map):
         """全地图巡航 route selection: stored routes ordered by route ID ascending,
