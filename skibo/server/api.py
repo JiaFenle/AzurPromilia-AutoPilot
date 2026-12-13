@@ -157,6 +157,7 @@ class Api:
         self._meta_ready = threading.Event()
         self._viewer = None
         self._egg_thief_service = None
+        self._mill_service = None
         self._route_selections: dict[str, list[str]] = {}  # 各地图本次会话的巡航选择
         self._recorded_follow_launch: _RecordedFollowLaunch | None = None
         self._override: dict = {}       # 模拟模式下的内存配置改写
@@ -1732,6 +1733,22 @@ class Api:
             return {'ok': True, 'data': jsonable(self._vd().all_eggs(mid))}
         except Exception as exc:
             return {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+
+    def _mill(self):
+        from src.tasks.mill import MillService
+        with self._lock:
+            if self._mill_service is None:
+                self._mill_service = MillService(self.root, readonly=self.readonly)
+            return self._mill_service
+
+    def mill_status(self) -> dict:
+        return self._mill().status()
+
+    def mill_start(self, payload: dict) -> dict:
+        return self._mill().start(payload)
+
+    def mill_stop(self) -> dict:
+        return self._mill().stop()
 
     def _egg_service(self):
         from skibo.egg_thief import EggThiefService

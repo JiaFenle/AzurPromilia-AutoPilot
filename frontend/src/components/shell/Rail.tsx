@@ -1,4 +1,4 @@
-import { Bot, Compass, Egg, Globe, History, Mountain, Palette, PanelLeftClose, PanelLeftOpen, Route, Settings, Sparkles, Sprout, Swords, Zap } from 'lucide-react'
+import { Bot, Compass, Egg, Globe, History, Mountain, Palette, PanelLeftClose, PanelLeftOpen, Route, Settings, Sparkles, Sprout, Swords, Wheat, Zap } from 'lucide-react'
 import type { ComponentType } from 'react'
 import { Tip } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
@@ -22,6 +22,7 @@ const GROUPS: { title: string; items: { page: Page; label: string; icon: Icon; b
       { page: 'gathering', label: '采集', icon: Sprout },
       { page: 'discoveries', label: '发现', icon: Sparkles },
       { page: 'eggthief', label: '偷蛋大王', icon: Egg, beta: true },
+      { page: 'mill', label: '磨坊', icon: Wheat, beta: true },
     ],
   },
   {
