@@ -195,7 +195,7 @@ class NativeHost:
         self.pending = {}
         self.lock = threading.Lock()
 
-    def request(self, cmd, *, timeout=20, **fields):
+    def request(self, cmd, *, timeout=20, cancel=None, **fields):
         request_id = uuid.uuid4().hex
         reply = queue.Queue()
         write_failed = False
@@ -245,7 +245,29 @@ class NativeHost:
         if write_failed:
             raise SessionError(self._exit_message(process, diagnostics, stderr_reader))
         try:
-            result = reply.get(timeout=timeout)
+            expires = time.monotonic() + timeout
+            while True:
+                remaining = expires - time.monotonic()
+                if remaining <= 0 or (cancel is not None and cancel.is_set()):
+                    if cmd in ('connect', 'launch'):
+                        with self.lock:
+                            try:
+                                process.stdin.write(json.dumps({'cmd': 'cancel', 'target': request_id}) + '\n')
+                                process.stdin.flush()
+                            except (OSError, ValueError):
+                                pass
+                        # Keep the request registered until native cleanup acknowledges cancellation.
+                        result = reply.get(timeout=18)
+                        if result.get('ok') and cancel is not None:
+                            cancel.set()
+                        break
+                    raise queue.Empty
+                try:
+                    result = reply.get(timeout=min(remaining, .2) if cancel is not None else remaining)
+                    break
+                except queue.Empty:
+                    if cancel is None:
+                        raise
         except queue.Empty:
             detail = diagnostics.summary()
             raise SessionError(f'子会话宿主操作超时：{cmd}' + (f'；stderr: {detail}' if detail else '')) from None
@@ -339,7 +361,7 @@ class NativeHost:
             self._close_stream(process.stdin)
             self._close_stream(process.stdout)
             if not self.closed:
-                self._emit_event({'type': 'event', 'event': 'log', 'level': 'error', 'message': error})
+                self._emit_event({'type': 'event', 'event': 'state_changed', 'state': 'error', 'level': 'error', 'message': error})
 
     def close(self, logoff):
         with self.lock:
@@ -351,7 +373,7 @@ class NativeHost:
         try:
             if process.poll() is None:
                 try:
-                    self.request('shutdown', logoff=logoff, timeout=8)
+                    self.request('shutdown', logoff=logoff, timeout=22)
                     process.wait(timeout=5)
                 except (SessionError, OSError, subprocess.TimeoutExpired):
                     process.terminate()
@@ -389,6 +411,56 @@ def _game_sessions():
         return sessions, ctypes.windll.kernel32.WTSGetActiveConsoleSessionId()
     except (OSError, subprocess.SubprocessError):
         return set(), None
+
+
+class EngineLease:
+    """Process-owned byte lock shared across Windows sessions for this data root."""
+    def __init__(self, root):
+        self.file = None
+        self.path = Path(root) / 'configs' / '.apap-engine.lock'
+
+    def acquire(self):
+        if sys.platform != 'win32':
+            return
+        import msvcrt
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.path.open('a+b')
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            handle.close()
+            raise SessionConflict('同一数据目录已有引擎运行，请先停止旧实例') from exc
+        self.file = handle
+
+    def release(self):
+        if self.file:
+            self.file.close()
+            self.file = None
+
+
+def _worker_identity(launched, reported, session):
+    if type(launched) is not int or launched <= 0 or type(reported) is not int or reported <= 0:
+        return False
+    if launched == reported:
+        return True
+    if sys.platform != 'win32' or getattr(sys, 'frozen', False) or sys.prefix == sys.base_prefix:
+        return False
+    # Windows venv redirectors wait for a direct child running the base interpreter.
+    import psutil
+    try:
+        parent, worker = psutil.Process(launched), psutil.Process(reported)
+        if worker.ppid() != launched or not os.path.samefile(parent.exe(), sys.executable):
+            return False
+        if not os.path.samefile(worker.exe(), sys._base_executable):
+            return False
+        for pid in (launched, reported):
+            sid = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(sid)) or sid.value != session:
+                return False
+        return parent.is_running() and worker.is_running()
+    except (psutil.Error, OSError, AttributeError):
+        return False
 
 
 class ProcessWatch:
@@ -457,8 +529,19 @@ class ChildSessionManager:
         self.worker_port = None
         self.worker_token = None
         self.worker_process = None
+        self.identity_error = False
         self.env = {}
-        self.env_checked = False
+        self.env_until = 0
+        self.env_lock = threading.Lock()
+        self.start_lock = threading.Lock()
+        self.attempt = ''
+        self.attempt_logs = deque(maxlen=160)
+        self.stage = 'idle'
+        self.started_at = None
+        self.failure = ''
+        self.abort = threading.Event()
+        self.lease = EngineLease(root)
+        self.log_lock = threading.Lock()
         self.last_error = ''
         self.logs = deque(maxlen=80)
         self.lock = threading.Lock()
@@ -473,12 +556,93 @@ class ChildSessionManager:
         level = level if level in ('debug', 'info', 'warning', 'error') else 'info'
         with self.lock:
             self.logs.append({'ts': datetime.now().strftime('%H:%M:%S'), 'level': level, 'message': message})
+            self.attempt_logs.append(self.logs[-1].copy())
         _persist_log(level, message)
+        try:
+            with self.log_lock:
+                path = self.root / 'logs' / 'child-session-startup.log'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.exists() and path.stat().st_size > 2_000_000:
+                    path.replace(path.with_suffix('.log.1'))
+                with path.open('a', encoding='utf-8') as out:
+                    out.write(f'{datetime.now().isoformat(timespec="milliseconds")} {self.attempt or "-"} {level} {message!r}\n')
+        except OSError:
+            pass
+
+    def _failure_bundle(self, stage, error, session_id=None):
+        # Never let diagnostic I/O replace the original failure or delay cleanup.
+        try:
+            import zipfile
+            from skibo.diag_export import _app_version_tag
+
+            with self.lock:
+                attempt = self.attempt
+                entries = list(self.attempt_logs)
+            if not attempt:
+                return
+
+            def clean(value):
+                text = self._diagnostic(value)
+                return re.sub(r'(?i)[a-z]:[\\/]users[\\/][^\\/\s]+', '<profile>', text)
+
+            now = datetime.now().astimezone()
+            info = dict(schema=1, app_version=_app_version_tag(), attempt=attempt,
+                        time=now.isoformat(), stage=stage, error=clean(error),
+                        elapsed_s=round(time.monotonic() - self.started_at, 2) if self.started_at else None,
+                        session_id=session_id, host_available=self.host.exe.is_file(),
+                        windows=sys.getwindowsversion().build if hasattr(sys, 'getwindowsversion') else None,
+                        packaged=bool(getattr(sys, 'frozen', False)),
+                        config={k: self.config.values.get(k) for k in (
+                            'width', 'height', 'suppress_startup_apps', 'logoff_on_exit', 'auto_launch_game')},
+                        preview_read_only=self.preview_read_only,
+                        os_display_name=clean(self.env.get('os_display_name', '')),
+                        environment={k: self.env[k] for k in (
+                            'is_windows_64bit', 'is_system_supported', 'is_child_sessions_enabled',
+                            'is_term_service_running', 'is_schedule_service_running', 'is_rdp_hardware_gpu_enabled',
+                            'active_child_session_id', 'is_ready') if k in self.env})
+            folder = self.root / 'exports'
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f'APAP-child-session-{now:%Y%m%d-%H%M%S}-{attempt}.zip'
+            tmp = path.with_suffix('.tmp')
+            try:
+                with zipfile.ZipFile(tmp, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+                    z.writestr('summary.json', json.dumps(info, ensure_ascii=False, indent=2))
+                    z.writestr('child-session.log', '\n'.join(
+                        f"{e['ts']} {e['level']} {clean(e['message'])}" for e in entries))
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
+            self._log('info', f'子会话诊断包已保存到 exports/{path.name}，可反馈给作者')
+            archives = [f for f in folder.glob('APAP-child-session-*.zip')
+                        if re.fullmatch(r'APAP-child-session-[0-9]{8}-[0-9]{6}-[a-f0-9]{12}\.zip', f.name)
+                        and f != path]
+            for old in sorted(archives, key=lambda f: f.stat().st_mtime, reverse=True)[9:]:
+                try:
+                    old.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except Exception as exc:
+            self._log('warning', f'子会话诊断包写入失败 ({type(exc).__name__})')
+
+    def cancel_start(self, reason='启动已取消'):
+        with self.lock:
+            if self.state not in ('connecting', 'launching_worker'):
+                return
+            self.failure = self.failure or reason
+            self.abort.set()
 
     def _event(self, event):
+        dropped = False
         message = self._diagnostic(event['message']) if event.get('message') else ''
+        if event.get('event') == 'transport_lost':
+            self.cancel_start(message or '子会话连接已断开')
         if event.get('event') == 'state_changed':
             with self.lock:
+                if (self.state in ('connecting', 'launching_worker') and
+                        event.get('state') in ('disconnected', 'error', 'disconnecting')):
+                    self.failure = self.failure or message or '启动期间子会话已断开'
+                    self.abort.set()
+                previous_session = self.session_id
                 self.session_id = event.get('session_id')
                 self.preview_visible = bool(event.get('preview_visible'))
                 if 'preview_read_only' in event:
@@ -487,26 +651,44 @@ class ChildSessionManager:
                         event.get('state') in ('disconnected', 'error', 'disconnecting')):
                     self.state = 'error'
                     self.last_error = message or '子会话连接已断开'
+                    dropped = True
         if message:
             self._log(event.get('level', 'info'), message)
+
+        if dropped:
+            self._failure_bundle('disconnected', self.last_error, previous_session)
 
     @property
     def worker_ready(self):
         return self.state == 'ready'
 
-    def status(self, local_engine_loaded):
-        if self.host.exe.is_file() and not self.env_checked:
-            self.env_checked = True
+    def refresh_environment(self, force=False):
+        with self.env_lock:
+            if not force and time.monotonic() < self.env_until:
+                return self.env
+            self.env_until = 0
+            self.env = {}
+            env = self.host.request('check_env', timeout=5)
+            if not isinstance(env, dict) or not isinstance(env.get('is_ready'), bool):
+                raise SessionError('子会话体检未返回有效结果')
+            self.env = env
+            self.env_until = time.monotonic() + 30
+            return env
+
+    def status(self, local_engine_loaded, refresh=False):
+        if self.host.exe.is_file() and self.state not in ('connecting', 'launching_worker', 'disconnecting'):
             try:
-                self.env = self.host.request('check_env', timeout=5)
+                self.refresh_environment(refresh)
             except (SessionError, OSError) as exc:
                 self._log('warning', str(exc))
         sessions, console = _game_sessions()
+        exited = False
         with self.lock:
             if self.worker_ready and self.worker_process and self.worker_process.exited(0):
                 self.state = 'error'
                 self.last_error = '子会话工作进程已退出'
-            return dict(ok=True, mode=self.mode, state=self.state, session_id=self.session_id,
+                exited = True
+            snapshot = dict(ok=True, mode=self.mode, state=self.state, session_id=self.session_id,
                         preview_visible=self.preview_visible, preview_read_only=self.preview_read_only,
                         worker_port=self.worker_port,
                         worker_ready=self.worker_ready, host_available=self.host.exe.is_file(),
@@ -516,10 +698,14 @@ class ChildSessionManager:
                         config=self.config.values.copy(), env=self.env.copy(),
                         last_error=self.last_error, logs=list(self.logs))
 
+        if exited:
+            self._failure_bundle('worker_exit', snapshot['last_error'], snapshot['session_id'])
+        return snapshot
+
     def repair(self):
-        self.env_checked = True
+        self.env_until = 0
         self.host.request('repair_env', timeout=120)
-        self.env = self.host.request('check_env')
+        self.refresh_environment(True)
 
     def preview(self, visible, read_only=None):
         fields = {'visible': visible}
@@ -551,70 +737,122 @@ class ChildSessionManager:
             conn.close()
 
     def connect(self, show_preview=False, auto_launch_game=None):
-        if self.worker_ready:
-            return
-        if self.worker_port is not None or self.session_id is not None:
-            try:
-                self.disconnect(force_cleanup=True)
-            except (SessionError, OSError) as cleanup:
-                self._log('warning', str(cleanup))
-        config = self.config.values
-        self.state = 'connecting'
-        self.last_error = ''
+        if not self.start_lock.acquire(False):
+            raise SessionConflict('子会话正在启动')
         try:
-            result = self.host.request('connect', timeout=300, width=config['width'], height=config['height'],
+            if self.worker_ready:
+                return
+            if self.worker_port is not None or self.session_id is not None:
+                self.disconnect(require_idle=True)
+            self._connect(show_preview, auto_launch_game)
+        finally:
+            self.start_lock.release()
+
+    def _connect(self, show_preview, auto_launch_game):
+        config = self.config.values
+        with self.lock:
+            self.attempt = uuid.uuid4().hex[:12]
+            self.attempt_logs.clear()
+        started = time.monotonic()
+        self.started_at = started
+        deadline = started + 300
+        with self.lock:
+            self.failure = self.last_error = ''
+            self.abort.clear()
+            self.state = 'connecting'
+
+        def budget(stage, seconds):
+            self.stage = stage
+            if self.abort.is_set() or self.cancel_connect.is_set():
+                raise SessionError(self.failure or '启动已取消')
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise SessionError('子会话启动总时限已到')
+            self._log('info', f'{stage} elapsed={time.monotonic()-started:.2f}s')
+            return min(seconds, left)
+
+        try:
+            budget('preflight', 5)
+            env = self.refresh_environment(True)
+            if not env['is_ready']:
+                raise SessionError('子会话环境未就绪 ' + ' '.join(env.get('diagnostics', [])))
+            result = self.host.request('connect', timeout=budget('rdp', 300), cancel=self.abort, width=config['width'], height=config['height'],
                                        show_preview=show_preview, suppress_startup=config['suppress_startup_apps'],
                                        logoff_on_exit=config['logoff_on_exit'])
             self.session_id = result.get('session_id', self.session_id)
+            budget('desktop', 5)
             if self.session_id is None:
                 raise SessionError('宿主未返回子会话 ID')
             self.preview_visible = bool(result.get('preview_visible', show_preview))
             self.state = 'launching_worker'
-            port = _worker_port()
-            token = secrets.token_urlsafe(32)
-            frozen = getattr(sys, 'frozen', False)
-            args = [] if frozen else ['-B', str(self.repo_root / 'app_desktop.py')]
-            args += ['--real', '--serve-only', '--child-worker', '--port', str(port), '--token', token,
-                     '--parent-pid', str(os.getpid()), '--data-root', str(self.root)]
-            self.worker_port, self.worker_token = port, token
-            try:
-                result = self.host.request('launch', timeout=60, session_id=self.session_id, exe=sys.executable,
-                                           args=subprocess.list2cmdline(args), no_window=True, elevated=True,
-                                           cwd=str(Path(sys.executable).parent if frozen else self.repo_root))
-            except HostCommandError as exc:
-                error = self._diagnostic(exc)
-                self.worker_port = self.worker_token = None
-                raise HostCommandError(error) from None
-            pid = result.get('pid') or result.get('process_id')
-            if pid and sys.platform == 'win32':
-                self.worker_process = ProcessWatch(pid)
-            deadline = time.monotonic() + 45
-            while (remaining := deadline - time.monotonic()) > 0 and not self.cancel_connect.is_set():
-                if self.worker_process and self.worker_process.exited(0):
-                    raise SessionError('子会话工作进程提前退出')
+            for retry in range(2):
+                port = _worker_port()
+                token = secrets.token_urlsafe(32)
+                frozen = getattr(sys, 'frozen', False)
+                args = [] if frozen else ['-B', str(self.repo_root / 'app_desktop.py')]
+                args += ['--real', '--serve-only', '--child-worker', '--port', str(port), '--token', token,
+                         '--parent-pid', str(os.getpid()), '--data-root', str(self.root)]
+                launch_timeout = budget('worker', 60)
+                self.worker_port, self.worker_token = port, token
                 try:
-                    status, health = self.worker_request('/api/health', timeout=min(2, remaining))
-                    if status == 200 and (self.worker_process is not None or health.get('worker_pid')):
-                        if self.worker_process is None and sys.platform == 'win32':
-                            self.worker_process = ProcessWatch(health['worker_pid'])
+                    result = self.host.request('launch', timeout=launch_timeout, cancel=self.abort, session_id=self.session_id, exe=sys.executable,
+                                               args=subprocess.list2cmdline(args), no_window=True, elevated=True,
+                                               cwd=str(Path(sys.executable).parent if frozen else self.repo_root))
+                except HostCommandError as exc:
+                    error = self._diagnostic(exc)
+                    self.worker_port = self.worker_token = None
+                    raise HostCommandError(error) from None
+                pid = result.get('pid') or result.get('process_id')
+                if pid and sys.platform == 'win32':
+                    self.worker_process = ProcessWatch(pid)
+                health_deadline = time.monotonic() + budget('health', 45)
+                while (remaining := health_deadline - time.monotonic()) > 0 and not self.cancel_connect.is_set() and not self.abort.is_set():
+                    if self.worker_process and self.worker_process.exited(0):
+                        if retry or frozen:
+                            raise SessionError('子会话工作进程提前退出')
+                        self.worker_process.close()
+                        self.worker_process = None
+                        self.worker_port = self.worker_token = None
+                        self._log('warning', f'工作进程 {pid} 已退出，等待桌面稳定后重试一次')
+                        self.abort.wait(1.5)
                         break
-                except (OSError, http.client.HTTPException, ValueError):
-                    pass
-                self.cancel_connect.wait(0.25)
-            else:
-                raise SessionError('子会话工作进程未就绪')
-            self.state = 'ready'
+                    try:
+                        status, health = self.worker_request('/api/health', timeout=min(2, remaining))
+                        if status == 200 and isinstance(health, dict) and health.get('ok') is True:
+                            if not _worker_identity(pid, health.get('worker_pid'), self.session_id):
+                                self.identity_error = True
+                                raise SessionError('工作进程健康检查 PID 不匹配')
+                            if pid != health['worker_pid']:
+                                self._log('info', f"venv launcher={pid} worker={health['worker_pid']}")
+                            if self.worker_process is None and sys.platform == 'win32':
+                                self.worker_process = ProcessWatch(health['worker_pid'])
+                            break
+                    except (OSError, http.client.HTTPException, ValueError):
+                        pass
+                    self.abort.wait(0.25)
+                else:
+                    raise SessionError('子会话工作进程未就绪')
+                if self.worker_process is not None or self.worker_port is not None:
+                    break
+            with self.lock:
+                if self.abort.is_set() or self.cancel_connect.is_set() or self.session_id is None:
+                    raise SessionError(self.failure or '启动已取消')
+                self.state = 'ready'
+            self._log('info', f'ready elapsed={time.monotonic()-started:.2f}s')
         except (SessionError, OSError) as exc:
-            original_error = self._diagnostic(exc)
+            failed_session = self.session_id
+            original_error = self._diagnostic(self.failure or exc)
             self.last_error = original_error
             self._log('error', original_error)
             self.state = 'error'
             try:
-                self.disconnect(force_cleanup=True)
+                self.disconnect(logoff=False, force_cleanup=True)
             except (SessionError, OSError) as cleanup:
                 self._log('error', str(cleanup))
             self.last_error = original_error
             self.state = 'error'
+            if not self.cancel_connect.is_set() and original_error != '启动已取消':
+                self._failure_bundle(self.stage, original_error, failed_session)
             error_type = HostCommandError if isinstance(exc, HostCommandError) else SessionError
             raise error_type(original_error) from None
         launch_game = config['auto_launch_game'] if auto_launch_game is None else auto_launch_game
@@ -625,7 +863,6 @@ class ChildSessionManager:
         logoff = self.config.values['logoff_on_exit'] if logoff is None else logoff
         prior_state = self.state
         self.state = 'disconnecting'
-        worker_error = None
         try:
             if self.worker_port is not None:
                 try:
@@ -633,14 +870,8 @@ class ChildSessionManager:
                 except (SessionError, OSError) as exc:
                     if not force_cleanup:
                         raise
-                    worker_error = SessionError(self._diagnostic(exc))
-                    self.worker_port = self.worker_token = None
-                    if self.worker_process is not None:
-                        try:
-                            self.worker_process.close()
-                        except OSError:
-                            pass
-                        self.worker_process = None
+                    # Retain the handle and endpoint until a later stop confirms exit.
+                    raise SessionError(self._diagnostic(exc)) from exc
             if self.session_id is not None:
                 self.host.request('disconnect', logoff=logoff)
         except SessionConflict:
@@ -654,11 +885,11 @@ class ChildSessionManager:
         self.preview_visible = False
         self.preview_read_only = False
         self.state = 'disconnected'
-        if worker_error is not None:
-            raise worker_error
 
     def _stop_worker(self, require_idle):
         process = self.worker_process
+        if self.identity_error and (process is None or not process.exited(0)):
+            raise SessionError('工作进程身份无法确认，已阻止向该端口发送停止请求')
         if process is None and sys.platform == 'win32':
             try:
                 status, health = self.worker_request('/api/health')
@@ -686,9 +917,11 @@ class ChildSessionManager:
         elif sys.platform == 'win32':
             raise SessionError('无法确认子会话工作进程已退出')
         self.worker_port = self.worker_token = None
+        self.identity_error = False
 
     def shutdown(self):
         self.cancel_connect.set()
+        self.cancel_start()
         try:
             self.disconnect()
         finally:

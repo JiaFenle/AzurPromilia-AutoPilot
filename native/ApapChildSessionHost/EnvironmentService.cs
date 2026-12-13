@@ -50,7 +50,7 @@ internal static class EnvironmentService
         bool schedule = Check(IsRunning("Schedule"), "Task Scheduler (Schedule) is not running.");
         bool gpu = Check(policy?.GetValue(GpuValue) is 1, "Remote Desktop hardware GPU policy is not enabled.");
         return new(x64, supported, $"{name} (build {version.Build})", enabled, term, schedule, gpu,
-            TryGetChildSessionId(), supported && enabled && term && schedule && gpu, diagnostics.ToArray());
+            TryGetChildSessionId(), supported && enabled && term && schedule, diagnostics.ToArray());
     }
 
     public static uint? TryGetChildSessionId() =>
@@ -58,6 +58,50 @@ internal static class EnvironmentService
 
     public static bool TryLogoffSession(uint sessionId, bool wait = false) =>
         WTSLogoffSession(IntPtr.Zero, sessionId, wait);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SessionInfo
+    {
+        public uint Id;
+        public IntPtr Name;
+        public int State;
+    }
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    private static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr buffer, out int count);
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr buffer);
+
+    internal static bool IsDisconnected(uint id)
+    {
+        if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out var buffer, out int count)) return false;
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var row = Marshal.PtrToStructure<SessionInfo>(buffer + i * Marshal.SizeOf<SessionInfo>());
+                if (row.Id == id) return row.State == 4; // WTSDisconnected
+            }
+            return false;
+        }
+        finally { WTSFreeMemory(buffer); }
+    }
+
+    // Counts all WTS listeners, not proof that a specific child endpoint is usable.
+    internal static string ListenerStatus()
+    {
+        if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out var buffer, out int count))
+            return $"unknown(win32={Marshal.GetLastWin32Error()})";
+        try
+        {
+            int listeners = 0;
+            for (int i = 0; i < count; i++)
+                if (Marshal.PtrToStructure<SessionInfo>(buffer + i * Marshal.SizeOf<SessionInfo>()).State == 6) // WTSListen
+                    listeners++;
+            return listeners.ToString();
+        }
+        finally { WTSFreeMemory(buffer); }
+    }
 
     public static bool IsAdministrator()
     {

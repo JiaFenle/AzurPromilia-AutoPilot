@@ -30,19 +30,27 @@ def _configure_compute_threads() -> int:
     else:
         cpus = os.cpu_count() or 8
         limit = min(4, max(2, cpus // 4))
+        if '--child-worker' in sys.argv:
+            limit = min(limit, 2)
+            os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
+            os.environ.setdefault('KMP_BLOCKTIME', '0')
     for name in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
                  'NUMEXPR_NUM_THREADS', 'OPENCV_FOR_THREADS_NUM', 'BLIS_NUM_THREADS',
                  'VECLIB_MAXIMUM_THREADS'):
         os.environ.setdefault(name, str(limit))
+    return limit
+
+
+def _configure_engine_cv(limit):
+    # A child-mode gateway does not run vision. Import OpenCV only in an engine.
     try:
         import cv2
         cv2.setNumThreads(limit)
     except Exception:
         pass
-    return limit
 
 
-_configure_compute_threads()
+_COMPUTE_THREADS = _configure_compute_threads()
 
 from skibo.desktop import (WEBVIEW2_DOWNLOAD, DesktopInstance, StartupFeedback, StartupTrace,
                            data_root, is_admin, notify_error, resource_root, webview2_version)
@@ -270,6 +278,8 @@ def _startup_lifetime(run):
             return 1
         finally:
             _cleanup_startup(startup)
+            if hasattr(startup, "engine_lease"):
+                startup.engine_lease.release()
             if instance is not None:
                 instance.close()
             trace.close()
@@ -407,7 +417,9 @@ def main(args, startup):
     manager = None
     worker = None
     if child_worker:
-        from skibo.child_session import WorkerLifetime
+        from skibo.child_session import EngineLease, WorkerLifetime
+        startup.engine_lease = EngineLease(root)
+        startup.engine_lease.acquire()
         worker = startup.worker = WorkerLifetime(args.parent_pid)
         if worker.stopping.is_set():
             return 0
@@ -432,6 +444,7 @@ def main(args, startup):
     dispatcher = None
 
     def make_local_app():
+        _configure_engine_cv(_COMPUTE_THREADS)
         started = time.perf_counter()
         trace.event('runtime_construct', 'begin')
         runtime, readonly = _make_runtime(args.real, root)

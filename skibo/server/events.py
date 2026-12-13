@@ -17,9 +17,10 @@ from skibo.server.contract import jsonable
 
 
 class EventHub:
-    def __init__(self, runtime, poll_interval: float = 0.5, queue_size: int = 200, *, on_poll=None):
+    def __init__(self, runtime, poll_interval: float = 0.5, queue_size: int = 200, *, on_poll=None, child_worker=False):
         self.runtime = runtime
         self._on_poll = on_poll
+        self._child_worker = child_worker
         self.poll_interval = poll_interval
         self.queue_size = queue_size
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -64,6 +65,8 @@ class EventHub:
     def unsubscribe(self, q: asyncio.Queue) -> None:
         with self._lock:
             self._subs.discard(q)
+            if self._child_worker and not self._subs:
+                self._last_snapshot = ""
 
     @property
     def clients(self) -> int:
@@ -76,7 +79,9 @@ class EventHub:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
-        data = jsonable(event)
+        self._dispatch(loop, jsonable(event))
+
+    def _dispatch(self, loop, data):
         try:
             loop.call_soon_threadsafe(self._fanout, data)
         except RuntimeError:  # 事件循环已关闭
@@ -101,6 +106,19 @@ class EventHub:
         self.publish({'type': 'boot', 'stage': str(stage), 'error': str(error or '')})
 
     def _publish_snapshot(self, snapshot: dict) -> None:
+        if self._child_worker:
+            # The websocket handler sends a fresh snapshot on each connection.
+            # Leave alarm polling active even without dashboard subscribers.
+            loop = self._loop
+            if not self.clients or loop is None or loop.is_closed():
+                return
+            data = jsonable(snapshot)
+            key = json.dumps({k: v for k, v in data.items() if k != 'elapsed'},
+                             ensure_ascii=False, sort_keys=True)
+            if key != self._last_snapshot:
+                self._last_snapshot = key
+                self._dispatch(loop, {'type': 'state', 'data': data})
+            return
         # elapsed 每次都变，去重时剔除，避免轮询每 0.5s 都推一次
         key = json.dumps(jsonable({k: v for k, v in snapshot.items() if k != 'elapsed'}),
                          ensure_ascii=False, sort_keys=True)

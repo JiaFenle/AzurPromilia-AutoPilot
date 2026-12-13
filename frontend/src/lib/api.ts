@@ -118,6 +118,7 @@ export const api = {
   cloudCommand: (action: 'open' | 'close' | 'layout', bounds?: number[] | null, radius?: number) =>
     post<CloudStatus>('/api/cloud-game', { action, bounds, radius }),
   childSessionStatus: () => get<ChildSessionStatus>('/api/child-session/status'),
+  childSessionRefresh: () => get<ChildSessionStatus>('/api/child-session/status?refresh=true'),
   childSessionSetMode: (body: Pick<ChildSessionConfig, 'mode'>) => post<ChildSessionStatus>('/api/child-session/mode', body),
   childSessionSaveConfig: (body: Partial<ChildSessionConfig>) => post<ChildSessionStatus>('/api/child-session/config', body),
   childSessionRepair: () => post<ChildSessionStatus>('/api/child-session/repair'),

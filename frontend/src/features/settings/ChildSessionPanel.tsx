@@ -2,10 +2,17 @@ import { useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import { useChildSessionRepair, useChildSessionSaveConfig, useChildSessionStatus } from '@/lib/queries'
+import { useRefreshChildEnvironment, useChildSessionRepair, useChildSessionSaveConfig, useChildSessionStatus } from '@/lib/queries'
 import type { ChildSessionStatus } from '@/lib/types'
 import { ChildSessionControls, ChildSessionMode, useChildSessionBusy } from '../patrol/ChildSessionBar'
+
+const resolutions = [
+  { value: '1280x720', label: '1280 × 720' },
+  { value: '1600x900', label: '1600 × 900' },
+  { value: '1920x1080', label: '1920 × 1080（默认）' },
+]
 
 const behaviorOptions = [
   ['auto_connect_on_start', '打开 APAP 时自动连接子会话'],
@@ -30,6 +37,9 @@ function BehaviorConfig({ status, disabled }: { status: ChildSessionStatus; disa
   const save = useChildSessionSaveConfig()
   const [pathDraft, setPathDraft] = useState<string | null>(null)
   const { config, detected_game_path: detectedPath } = status
+  const resolution = [config.width, config.height].join('x')
+  const options = resolutions.some(item => item.value === resolution) ? resolutions
+    : [...resolutions, { value: resolution, label: resolution.replace('x', ' × ') + '（自定义）' }]
   const path = pathDraft ?? config.game_exe_path
 
   return (
@@ -58,8 +68,17 @@ function BehaviorConfig({ status, disabled }: { status: ChildSessionStatus; disa
           </label>
         ))}
       </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm">子会话分辨率</span>
+        <Select aria-label="子会话分辨率" className="w-52" value={resolution}
+          options={options} disabled={disabled || save.isPending}
+          onValueChange={(value) => {
+            const [width, height] = value.split('x').map(Number)
+            save.mutate({ width, height })
+          }} />
+      </div>
       <p className="text-xs text-muted-foreground">
-        子会话固定分辨率为 {config.width}×{config.height}（默认 1920×1080）。缩放预览窗口不会改变子会话内的分辨率。
+        选择后自动保存，下次连接子会话时生效。缩放预览窗口不会改变分辨率。
       </p>
       {save.error && <p role="alert" className="text-xs text-destructive">{save.error.message}</p>}
     </section>
@@ -68,6 +87,7 @@ function BehaviorConfig({ status, disabled }: { status: ChildSessionStatus; disa
 
 export function ChildSessionPanel({ locked }: { locked: boolean }) {
   const query = useChildSessionStatus()
+  const refresh = useRefreshChildEnvironment()
   const status = query.data
   const busy = useChildSessionBusy(status)
   const repair = useChildSessionRepair()
@@ -120,8 +140,8 @@ export function ChildSessionPanel({ locked }: { locked: boolean }) {
           </ul>
         )}
         <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" disabled={query.isFetching || busy}
-            onClick={() => void query.refetch()}>
+          <Button size="sm" variant="outline" disabled={query.isFetching || refresh.isPending || busy}
+            onClick={() => refresh.mutate()}>
             刷新检测
           </Button>
           <Button size="sm" disabled={disabled || !status?.host_available} onClick={() => repair.mutate()}>

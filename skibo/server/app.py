@@ -302,7 +302,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     api = Api(runtime, root, readonly=readonly)
     api.resource_install_enabled = allow_resource_install
     api.frontend_dir = Path(static_dir).resolve() if static_dir is not None else None
-    hub = EventHub(runtime, on_poll=api.poll_special_kibo_alarm
+    hub = EventHub(runtime, child_worker=child_worker_stop is not None, on_poll=api.poll_special_kibo_alarm
                    if not api.readonly and getattr(runtime, 'simulate', True) is False else None)
 
     @asynccontextmanager
