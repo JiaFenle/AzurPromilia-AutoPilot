@@ -166,6 +166,9 @@ DAILY_CLAIM_SAFE_CLICK_REL_CANDIDATES = (
     (0.18, 0.86),
     (0.82, 0.22),
 )
+#: 仅在每日 03:55–04:05（本地时间）自动点击月卡/奖励领取弹窗，其余时段交由用户手动处理。
+DAILY_CLAIM_AUTO_WINDOW_START = (3, 55)
+DAILY_CLAIM_AUTO_WINDOW_END = (4, 5)
 
 
 def _without_patrol_hud(method):
@@ -10114,15 +10117,27 @@ class SpecialKiboScanTask(BaseGameTask):
                 click_up(hwnd)
         return target
 
+    @staticmethod
+    def _in_daily_claim_window(now: time.struct_time | None = None) -> bool:
+        """判断当前本地时间是否处于每日月卡自动点击窗口（03:55–04:05）。"""
+        lt = now if now is not None else time.localtime()
+        minute_of_day = lt.tm_hour * 60 + lt.tm_min
+        start_min = DAILY_CLAIM_AUTO_WINDOW_START[0] * 60 + DAILY_CLAIM_AUTO_WINDOW_START[1]
+        end_min = DAILY_CLAIM_AUTO_WINDOW_END[0] * 60 + DAILY_CLAIM_AUTO_WINDOW_END[1]
+        return start_min <= minute_of_day <= end_min
+
     def _patrol_dismiss_daily_claim_overlay(self, frame=None, *, max_clicks=5, allow_unmatched_fallback=False) -> bool:
         """识别并安全点击关闭每日 04:00 订阅月卡（2 段式：先点领订阅，再点关“获得”结算）弹窗。
 
+        - 仅在本地时间 03:55–04:05 窗口内自动点击，其余时段直接跳过交由用户自行处理；
         - 绝不点击大地图；
         - 第一段若带倒计时（如“点击任意处领取今日订阅配送(3)”），先等倒计时结束再点击；
         - 点击位置严格避开屏幕正中间（默认左下留白区 18%, 86%）；
         - 支持两段式弹窗（第 1 点领月卡 -> 等 1.3s 结算动画 -> 第 2 点关“获得”界面），最多尝试 ``max_clicks`` 次；
         - ``allow_unmatched_fallback=True`` 仅在按 M 开大地图已失败且画面无正常大世界操作键时启用。
         """
+        if not self._in_daily_claim_window():
+            return False
         clicked = 0
         cur_frame = frame
         for step in range(max(1, int(max_clicks))):
