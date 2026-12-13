@@ -315,7 +315,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
             from skibo.game_map_overlay import GameMapOverlay
             prefs_res = api.ui_preferences()
             overlay_on = bool((prefs_res.get('preferences') or {}).get('game_map_overlay_enabled', False)) if prefs_res.get('ok') else False
-            overlay = GameMapOverlay(root, game_map_overlay_url, enabled=overlay_on)
+            overlay = GameMapOverlay(root, game_map_overlay_url, enabled=overlay_on, busy_fn=api._resource_busy)
             api.set_game_map_overlay(overlay)
             overlay.start()
         try:

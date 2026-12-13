@@ -2159,32 +2159,61 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
         pane: 'trajectoryPane',
       }).bindTooltip(tooltip('切人扫描点 · 95m 实际覆盖')).addTo(g.estimated),
     )
+    const minStepSq = (2.0 * (upm || 1)) ** 2
+    const cosTurnMax = Math.cos((3.0 * Math.PI) / 180)
+    const thinSegment = <T extends { x: number; y: number }>(pts: T[]): T[] => {
+      if (pts.length <= 2) return pts
+      const out: T[] = [pts[0]]
+      for (let i = 1; i < pts.length - 1; i += 1) {
+        const prev = out[out.length - 1]
+        const cur = pts[i]
+        const dx1 = cur.x - prev.x
+        const dy1 = cur.y - prev.y
+        const d1Sq = dx1 * dx1 + dy1 * dy1
+        if (d1Sq >= minStepSq) {
+          out.push(cur)
+          continue
+        }
+        if (d1Sq > 1e-6) {
+          const nxt = pts[i + 1]
+          const dx2 = nxt.x - cur.x
+          const dy2 = nxt.y - cur.y
+          const d2Sq = dx2 * dx2 + dy2 * dy2
+          if (d2Sq > 1e-6 && dx1 * dx2 + dy1 * dy2 < cosTurnMax * Math.sqrt(d1Sq * d2Sq)) {
+            out.push(cur)
+          }
+        }
+      }
+      out.push(pts[pts.length - 1])
+      return out
+    }
     const previous = trajectoryLayers.current
     const next: typeof previous = []
     for (const [index, segment] of paths.entries()) {
       const first = segment[0], line = segment.length > 1 && first.kind !== 'verified'
+      const displaySegment = line ? thinSegment(segment) : segment
       const kind = `${first.kind}:${line ? 'line' : 'point'}`
       const color = first.kind === 'verified' ? '#4bd2ac' : colors.estimated ?? '#ff5964'
       const old = previous[index]
       let layer: L.Polyline | L.CircleMarker
       if (old?.kind === kind) {
         layer = old.layer
-        if (old.points.length !== segment.length || old.points.some((p, i) => p.x !== segment[i].x || p.y !== segment[i].y)) {
-          if (layer instanceof L.Polyline) layer.setLatLngs(segment.map(p => toLatLng(p.x, p.y)))
+        if (old.points.length !== displaySegment.length || old.points.some((p, i) => p.x !== displaySegment[i].x || p.y !== displaySegment[i].y)) {
+          if (layer instanceof L.Polyline) layer.setLatLngs(displaySegment.map(p => toLatLng(p.x, p.y)))
           else layer.setLatLng(toLatLng(first.x, first.y))
         }
         if (old.color !== color) layer.setStyle({ color })
       } else {
         if (old) g.estimated.removeLayer(old.layer)
-        layer = line ? L.polyline(segment.map(p => toLatLng(p.x, p.y)), {
-          color, weight: 2.5, opacity: .9, smoothFactor: 0, pane: 'trajectoryPane',
+        layer = line ? L.polyline(displaySegment.map(p => toLatLng(p.x, p.y)), {
+          color, weight: 2.5, opacity: .9, smoothFactor: 1, pane: 'trajectoryPane',
         }).bindTooltip(tooltip(first.kind === 'input_track_fix'
           ? '输入轨原生定位的显示形状；同源短缺口连接，扫掠仅为观测示意' : '融合估计的显示形状；保留原始观察点'))
           : L.circleMarker(toLatLng(first.x, first.y), { radius: first.kind === 'verified' ? 3 : 2,
             weight: 1, color, fillOpacity: .8, pane: 'trajectoryPane' })
         layer.addTo(g.estimated)
       }
-      next.push({ layer, kind, points: segment, color })
+      next.push({ layer, kind, points: displaySegment, color })
     }
     for (const old of previous.slice(next.length)) g.estimated.removeLayer(old.layer)
     trajectoryLayers.current = next

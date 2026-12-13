@@ -137,10 +137,16 @@ class WgcCapture:
             raw_ts = ticks / 10_000_000
             now = self._clock()
             if self._ts_offset is None:
-                # 任何超过 50ms 的时钟偏置都自动对齐到 perf_counter，避免 0.5~10s 偏置导致帧被静默全丢。
-                self._ts_offset = (now - raw_ts) if abs(now - raw_ts) > 0.05 else 0.0
+                # 任何超过 50ms 的时钟偏置，或源时间戳超前于 perf_counter（20~50ms 区间会触发下游 QPC 守卫拒帧）都自动对齐
+                diff = now - raw_ts
+                self._ts_offset = diff if (diff < 0.0 or diff > 0.05) else 0.0
             timestamp = raw_ts + self._ts_offset
             age = now - timestamp
+            if math.isfinite(timestamp) and -self.FUTURE_TOLERANCE <= age < -0.015:
+                # 首帧回调延迟略大、后续帧更快到达导致 timestamp 仍超前 perf_counter 时，收紧偏移避免下游持续拒帧
+                self._ts_offset = now - raw_ts
+                timestamp = now
+                age = 0.0
             if not math.isfinite(timestamp) or age > self.MAX_AGE or age < -self.FUTURE_TOLERANCE:
                 return
             with self._condition:

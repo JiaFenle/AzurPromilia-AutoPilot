@@ -513,6 +513,28 @@ class Brain:
             self._pass(t, "minimap_navigation_arrival", "sift", t)
             self._after_pass(t)
             return
+        if self._stopped_at is not None:
+            # 停稳后拿到 2 帧有效小地图定位即可立即判断：普通急转弯拐角贴边直接放行，明显偏外立刻重接近，不再干等 2 秒
+            post_fixes = [f for f in fixes
+                          if f["source"] in ("sift", "dense_ncc", "spectral_dense")
+                          and f["captured_at"] >= max(self._cursor_at, self._stopped_at)
+                          and 0.0 <= t - f["captured_at"] <= self.cfg.arrival_fix_max_age]
+            if len(post_fixes) >= 2 and post_fixes[-1]["captured_at"] - post_fixes[0]["captured_at"] >= self.cfg.arrival_min_span:
+                tol_radius = (
+                    max(wp.radius * 1.6, wp.radius + 6.0 * self.g.units)
+                    if wp.has_action
+                    else max(wp.radius * 1.35, wp.radius + 3.0 * self.g.units)
+                    if not wp.must_reach
+                    else wp.radius
+                )
+                dists = [math.dist(f["position"], wp.xy) for f in post_fixes[-2:]]
+                if not wp.must_reach and all(d <= tol_radius for d in dists):
+                    self._pass(t, "minimap_navigation_arrival", "sift", post_fixes[-1]["captured_at"])
+                    self._after_pass(t)
+                    return
+                if all(d > tol_radius for d in dists):
+                    self._reapproach(t, st, "reapproach")
+                    return
         if t - self._phase_at >= self.cfg.stopped_wait_s:
             # 停在几乎无纹理区域时，若卡尔曼位姿精度可靠且已落入动作点制动容差内，直接放行避免反复重进死循环。
             action_radius = max(wp.radius * 1.6, wp.radius + 6.0 * self.g.units)

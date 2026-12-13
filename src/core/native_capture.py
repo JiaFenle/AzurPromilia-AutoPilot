@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import mmap
 import os
 import struct
@@ -163,9 +164,14 @@ class NativeWgcCapture:
                         now = self._clock()
                         raw_ts = (qpc_ticks / float(qpc_freq)) if qpc_freq > 0 else now
                         if self._ts_offset is None:
-                            self._ts_offset = (now - raw_ts) if abs(now - raw_ts) > 0.05 else 0.0
+                            diff = now - raw_ts
+                            self._ts_offset = diff if (diff < 0.0 or diff > 0.05) else 0.0
                         ts = raw_ts + self._ts_offset
                         age = now - ts
+                        if math.isfinite(ts) and -self.FUTURE_TOLERANCE <= age < -0.015:
+                            self._ts_offset = now - raw_ts
+                            ts = now
+                            age = 0.0
                         if -self.FUTURE_TOLERANCE <= age <= self.MAX_AGE:
                             return image, ts
 
