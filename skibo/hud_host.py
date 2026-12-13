@@ -2,7 +2,7 @@
 
 在 app_desktop 既有 try 内创建 HudHost(runtime, app.state.api).start()，
 在对应 finally 内、runtime.shutdown() 之前调用 close()。默认 Mock/readonly
-不创建控制线程，真引擎关闭开关时只保留 PatrolHud 的低频配置轮询。
+不创建控制线程。F12 调试面板独立于巡航 HUD 开关。
 实际 Config.file_path 的关闭值也会撤掉旧宿主显示，不重载其他执行参数。
 本模块不替宿主改写配置，也不绕过 Api.command('start') 的启动门控。
 ETA 优先读取 _hud_source_fixes 的同路线源帧位置；旧 trajectory 仅接受显式
@@ -236,6 +236,10 @@ def _project_patrol(runtime, result):
     report = _mapping(source_report)
     if report.get('finalized') is True:
         return result
+    # 与 DiscoveryJournal 的显示计数一致，同一发现的多帧观测不重复计入。
+    sightings = report.get('special_discoveries')
+    if isinstance(sightings, list) and report.get('special_icon_detection') != 'DISABLED':
+        patrol['special_count'] = len(sightings)
     current = _mapping(report.get('current_route'))
     task_route = getattr(task, '_patrol_active_route_id', None)
     route_id = _route_id(current) or task_route
@@ -339,6 +343,7 @@ class HudHost:
         self._saved_hud_enabled = True
         self._manual_stop = threading.Event()
         self._manual_thread = None
+        self._debug_panel = None
 
     def _allowed(self):
         return (getattr(self.runtime, 'simulate', None) is False
@@ -352,6 +357,10 @@ class HudHost:
                                           geometry_provider=self._geometry_provider, recording_stop=self._stop_recording,
                                           close_hud=self._close_hud)
                 self._hud.start()
+                if self._factory is PatrolHud:
+                    from skibo.debug_panel import DebugPanel
+                    self._debug_panel = DebugPanel(self)
+                    self._debug_panel.start()
                 reconcile = getattr(self.api, 'reconcile_manual_observation', None)
                 if callable(reconcile):
                     self._manual_thread = threading.Thread(target=self._observe_idle, name='hud-observation', daemon=True)
@@ -376,6 +385,8 @@ class HudHost:
             hud = self._hud
             workers = tuple(self._workers.values())
         self._manual_stop.set()
+        if self._debug_panel is not None:
+            self._debug_panel.stop_event.set()
         manual = getattr(self.api, 'close_manual_observation', None)
         complete = manual(timeout=max(0., deadline-time.monotonic())) is not False if callable(manual) else True
         if self._manual_thread is not None and self._manual_thread is not threading.current_thread():
@@ -387,6 +398,9 @@ class HudHost:
                 with self._lock:
                     if self._hud is hud:
                         self._hud = None
+        if self._debug_panel is not None:
+            self._debug_panel.join(max(0., deadline-time.monotonic()))
+            complete = not self._debug_panel.is_alive() and complete
         for thread in workers:
             if thread is not threading.current_thread():
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -397,6 +411,12 @@ class HudHost:
         """只读实际输入通道的绑定；失效时隐藏，禁止改选另一个游戏实例。"""
         if self.config().get(CONFIG_KEY) is not True:
             return None
+        return self._bound_geometry(debug=False)
+
+    def debug_geometry(self):
+        return self._bound_geometry(debug=True)
+
+    def _bound_geometry(self, *, debug):
         try:
             if getattr(self.runtime, 'recording_active', False) is True:
                 binding = self.api.recording_window()
@@ -414,10 +434,11 @@ class HudHost:
                 geometry = _window_geometry(hwnd)
                 checked = HudGeometry.from_client(geometry)
                 return geometry if checked and (checked.hwnd, checked.process_id) == (hwnd, pid) else None
-            state = self.snapshot()
-            if not state.get('hud_visible'):
+            if not debug and not self.snapshot().get('hud_visible'):
                 return None
             task = getattr(self.runtime, 'task', None)
+            if debug and not (getattr(task, 'enabled', False) or getattr(task, 'paused', False)):
+                return _default_geometry()
             interaction = getattr(task, '_background_interaction', None)
             if interaction is None:
                 interaction = getattr(task, '_interaction', None)
@@ -436,6 +457,8 @@ class HudHost:
                 pid = getattr(interaction, '_pid', None)
                 return geometry if projected and projected.hwnd == hwnd and (
                     pid is None or projected.process_id == pid) else None
+            if debug:
+                return None
             state = _lifecycle_snapshot(self.runtime)
             if state.get('stop_only') or any(
                     state.get(key) is True for key in ('running', 'paused', 'enabled')):

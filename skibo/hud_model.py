@@ -132,6 +132,17 @@ class HudState:
     guide: str = ''
     guide_phase: str = ''
     guide_substep: str = ''
+    special_count: int | None = None
+
+    @property
+    def special_text(self):
+        if self.recording_id:
+            return ''
+        return f'特殊奇波 {self.special_count if self.special_count is not None else MISSING}'
+
+    @property
+    def title_right(self):
+        return 140 if self.special_text else 222
 
     @property
     def action(self) -> str:
@@ -234,9 +245,13 @@ def project_snapshot(snapshot) -> HudState:
     manual = data.get('manual_observation')
     if isinstance(manual, Mapping) and manual.get('status') == 'observing':
         position, heading = _current_pose(manual.get('current'))
+        stats = manual.get('scan_stats')
+        sightings = (_count(stats.get('sightings')) if isinstance(stats, Mapping)
+                     and manual.get('scan_enabled') is not False else None)
         return HudState(theme='light' if appearance.get('theme') == 'light' else 'dark',
                         palette='neutral' if appearance.get('palette') == 'neutral' else 'sprout',
                         coordinates_only=True, route_name='常驻HUD', position=position, heading=heading,
+                        special_count=sightings,
                         status='只读观察', guide=_text(manual.get('stage')))
     recording = data.get('recording')
     if (isinstance(recording, Mapping) and recording.get('status') == 'recording'
@@ -279,6 +294,7 @@ def project_snapshot(snapshot) -> HudState:
         remaining_routes=str(remaining) if remaining is not None else MISSING,
         total_routes=str(total) if total is not None else MISSING,
         done_routes=done_routes,
+        special_count=_count(patrol.get('special_count')),
         passed_waypoints=str(passed_waypoints) if passed_waypoints is not None else MISSING,
         total_waypoints=str(total_waypoints) if total_waypoints is not None else MISSING,
         points=points, position=position, pos_z=pos_z, show_xyz=show_xyz,
@@ -341,6 +357,14 @@ class Minimap:
     target: tuple[int, int] | None = None
     # 与 state.points 一一对应的投影坐标（缺失点为 None），供渲染器画编号/标记。
     waypoints: tuple[tuple[int, int] | None, ...] = ()
+
+
+def coordinate_cells(state):
+    x, y = state.position or (None, None)
+    for i, (axis, value) in enumerate(zip('XYZ', (x, y, state.pos_z))):
+        left = 8 + i*88
+        label = f'{axis} {value:.1f}' if value is not None else f'{axis} —'
+        yield label, (left, 32, left+84, 53)
 
 
 def heading_chevron(position, heading):

@@ -1,4 +1,4 @@
-"""HUD 实时 XYZ 行离线合同：默认 140 布局不变、162 时 Z 突出、GDI 坐标同步平移。"""
+"""HUD 实时 XYZ 行离线合同：默认 140 布局不变、162 时 XYZ 对齐、GDI 坐标同步平移。"""
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -59,28 +59,23 @@ class XyzModelTests(unittest.TestCase):
 
 
 class XyzRenderTests(unittest.TestCase):
-    def test_xyz_row_has_ink_and_z_is_visually_larger_than_xy(self):
+    def test_xyz_row_has_three_aligned_equal_size_values(self):
         image = render_hud(xyz_state())
         row = ink(image, 8, 276, 32, 53)
         self.assertIsNotNone(row)
         self.assertGreaterEqual(row[0], 8)
         self.assertLessEqual(row[3], 53)
-        # X/Y 用 12px small 小字，Z 用 17px metric 大字，两者墨迹高度应有明显差距。
-        xy = ink(image, 8, 90, 32, 53)
-        z = ink(image, 90, 200, 32, 53)
-        self.assertIsNotNone(xy)
-        self.assertIsNotNone(z)
-        self.assertGreater(z[3] - z[1], xy[3] - xy[1] + 2)
-        # Z 使用 primary 主色（绿色系），比 X/Y 的 muted_foreground 更亮更醒目。
-        pixels = image.load()
-        bright = max((pixels[x, y][:3] for y in range(z[1], z[3] + 1)
-                      for x in range(z[0], z[2] + 1) if pixels[x, y][3] > 200), key=sum)
-        self.assertGreater(bright[1], bright[0])
+        cells = [ink(image, x, x+84, 32, 53) for x in (8, 96, 184)]
+        for bounds, start in zip(cells, (8, 96, 184)):
+            self.assertIsNotNone(bounds)
+            self.assertLessEqual(abs(bounds[0]-start), 1)
+            self.assertLessEqual(abs(bounds[1]-cells[0][1]), 1)
+            self.assertLessEqual(abs(bounds[3]-cells[0][3]), 1)
 
     def test_status_row_and_three_metrics_shift_down_22(self):
         image = render_hud(xyz_state())
-        # 原状态行位置（y32..51）在右栏应为空，证明文字确实下移。
-        self.assertIsNone(ink(image, 190, 274, 34, 50))
+        # 右栏上方只显示 Z，状态文字随指标下移。
+        self.assertIsNone(ink(image, 220, 274, 34, 50))
         dot = ink(image, 176, 190, 56, 70)
         self.assertIsNotNone(dot)
         self.assertGreaterEqual(dot[1], 60)
@@ -90,10 +85,8 @@ class XyzRenderTests(unittest.TestCase):
         self.assertGreaterEqual(status[1], 54)
         self.assertLessEqual(status[3], 73)
         for center in (87, 113, 139):
-            icon_bounds = ink(image, 170, 195, center - 10, center + 10)
-            self.assertIsNotNone(icon_bounds)
-            self.assertLessEqual(abs((icon_bounds[1] + icon_bounds[3]) / 2 - center), 2)
-            text_bounds = ink(image, 196, 280, center - 13, center + 13)
+            self.assertIsNone(ink(image, 174, 180, center - 10, center + 10))
+            text_bounds = ink(image, 180, 270, center - 13, center + 13)
             self.assertIsNotNone(text_bounds)
             self.assertLessEqual(abs((text_bounds[1] + text_bounds[3]) / 2 - center), 2)
 
@@ -214,12 +207,13 @@ class XyzGdiContractTests(unittest.TestCase):
         self.window._paint(9999)
         self.assertEqual(self.gui.FillRect.call_args.args[1], (0, 0, HUD_WIDTH, HUD_XYZ_HEIGHT))
         texts = {call.args[1]: call.args[3] for call in self.gui.DrawText.call_args_list}
-        self.assertEqual(texts['X 30.0  Y 20.0'], (8, 32, 144, 53))
-        self.assertEqual(texts['Z 42.5'], (150, 30, 274, 55))
+        self.assertEqual(texts['X 30.0'], (8, 32, 92, 53))
+        self.assertEqual(texts['Y 20.0'], (96, 32, 180, 53))
+        self.assertEqual(texts['Z 42.5'], (184, 32, 268, 53))
         self.assertEqual(texts['运行中'][1], 55)   # 状态行从 33 下移到 55
         for value, center in (('1/3', 87), ('4/5', 113), ('剩余约8分钟', 139)):
             left, top, right, bottom = texts[value]
-            self.assertEqual(left, 196)
+            self.assertEqual(left, 180)
             self.assertEqual((top + bottom) / 2, center)
         for call in self.gui.DrawText.call_args_list:
             left, top, right, bottom = call.args[3]

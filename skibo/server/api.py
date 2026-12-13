@@ -36,6 +36,7 @@ from src.perception.selection import (MODE_KEY as PERCEPTION_MODE_KEY, MODEL_KEY
 # ── 任务配置分类（与 Qt 版 page_task.py 一致）──────────────
 PANIC_HOTKEY_KEY = '急停热键'
 START_HOTKEY_KEY = '启动热键'
+DEBUG_HOTKEY_KEY = '调试叠加层热键'
 
 CATEGORIES = [
     ('base', '基础与模式', ['运行模式', '地图', '扫描方式', '校准策略', '截图后端', '巡航循环次数', '循环完成后自动关机', '月卡自动领取时间']),
@@ -51,7 +52,7 @@ CATEGORIES = [
                                '小地图低分连击上限', '小地图图标遮挡掩膜', '盲推额度倍率', '小地图朝向算法', '小地图定位方案']),
     ('test', '测试与诊断', ['巡航测试按键时长(秒)', '失败截图调试', '诊断模式', '超级诊断模式', '识别框叠加显示', '快速扫描刷新', '快速扫描间隔(秒)', '快速扫描角色键']),
     ('keybindings', '按键绑定', [
-        START_HOTKEY_KEY, PANIC_HOTKEY_KEY,
+        START_HOTKEY_KEY, PANIC_HOTKEY_KEY, DEBUG_HOTKEY_KEY,
         '按键_地图', '按键_交互', '按键_上升', '按键_下降', '按键_坐骑',
         '按键_星鸣技', '按键_星决技', '按键_奇波技能', '按键_冲刺',
     ]),
@@ -1007,6 +1008,7 @@ class Api:
             '饱食度采样间隔(秒)': 'FlightHudMonitor 饱食度提示（不自动喂食）',
             HUD_CONFIG_KEY: '原生巡航 HUD 宿主', PANIC_HOTKEY_KEY: '全局急停注册与运行时',
             START_HOTKEY_KEY: '全局开始快捷键注册与运行时',
+            DEBUG_HOTKEY_KEY: '游戏前台调试叠加层',
             '按键_地图': '全巡航大地图按键', '按键_交互': '采集/合击交互按键',
             '按键_上升': '起飞/跳跃/爬升按键', '按键_下降': '飞行下降按键',
             '按键_坐骑': '召唤/退出坐骑按键', '按键_星鸣技': '角色星鸣技按键',
@@ -1190,11 +1192,27 @@ class Api:
                     patch[key] = float(value)
                 elif isinstance(task.default_config.get(key), dict) and not isinstance(value, dict):
                     raise ValueError(f'{key}必须是JSON对象')
-                elif key == PANIC_HOTKEY_KEY:
-                    # 先注册成功再保存：被占用的组合不会写进配置。
-                    patch[key] = self._apply_panic_hotkey(value) or ''
-                elif key == START_HOTKEY_KEY:
-                    patch[key] = self._apply_start_hotkey(value) or ''
+                elif key in (PANIC_HOTKEY_KEY, START_HOTKEY_KEY, DEBUG_HOTKEY_KEY):
+                    from skibo.panic_hotkey import parse_hotkey
+                    try:
+                        parsed = parse_hotkey(value)
+                    except ValueError as exc:
+                        raise ValueError(str(exc).replace(PANIC_HOTKEY_KEY, key)) from exc
+                    if parsed:
+                        for other in (PANIC_HOTKEY_KEY, START_HOTKEY_KEY, DEBUG_HOTKEY_KEY):
+                            if other == key:
+                                continue
+                            try:
+                                taken = parse_hotkey(current.get(other))
+                            except ValueError:
+                                continue
+                            if taken == parsed:
+                                raise ValueError(f'{key} {parsed[0]} 与{other}冲突，请换一个组合')
+                    if key == DEBUG_HOTKEY_KEY:
+                        patch[key] = parsed[0] if parsed else ''
+                    else:
+                        apply = self._apply_panic_hotkey if key == PANIC_HOTKEY_KEY else self._apply_start_hotkey
+                        patch[key] = apply(value) or ''
                 elif key.startswith('按键_'):
                     from src.interaction.key_config import GAME_KEY_DEFAULTS, normalize_game_key
                     if key in GAME_KEY_DEFAULTS:
@@ -1341,7 +1359,7 @@ class Api:
         if task is None:
             return {'ok': False, 'error': '任务元数据未就绪'}
         if key in experiment_registry.KEYS or key in (
-                   '地图', MINIMAP_MASK_CONFIG_KEY, LEGACY_SCHEME_CONFIG_KEY, HUD_CONFIG_KEY,
+                   DEBUG_HOTKEY_KEY, '地图', MINIMAP_MASK_CONFIG_KEY, LEGACY_SCHEME_CONFIG_KEY, HUD_CONFIG_KEY,
                    BACKGROUND_CONFIG_KEY, SCHEME_CONFIG_KEY, MAP_EXPLORATION_CONFIG_KEY,
                    PERCEPTION_MODE_KEY, PERCEPTION_MODEL_KEY, '截图后端', ESC_RECOVERY_KEY, ESC_BYPASS_KEY):
             result = self.config_set(key, task.default_config.get(key))
