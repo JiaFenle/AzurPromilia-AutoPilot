@@ -230,7 +230,7 @@ class MobileVerticalCoordinator:
     def try_dispatch_terrain_boost(self, now, st, cmd, *, cruise_aligned) -> bool | None:
         """Path 3 dispatch: 3D terrain boost gated by the exact same braking-boundary & path checks."""
         r = self.r
-        # 「追踪距离Z校正」只维护估计/HUD；自动补升须由旧开关显式授权。
+        # 「避障后重校准Z」只在卡死避障时触发测高与升降；自动前瞻补升仍由旧开关显式授权。
         if getattr(r._terrain_alt, 'boosts_enabled', True) is False:
             return None
         if not (r._terrain_alt is not None and r._terrain_alt.enabled

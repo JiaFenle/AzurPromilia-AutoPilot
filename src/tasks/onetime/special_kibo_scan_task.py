@@ -430,7 +430,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "起飞方式": "连续跳跃",
             "_起飞方式已确认": True,
             "3D地形防触底抬升": False,
-            "追踪距离Z校正": False,
+            "避障后重校准Z": False,
             "F替代键": "i",
             "陆行镜头灵敏度自校准": False,
             "冲刺加速": True,
@@ -490,7 +490,7 @@ class SpecialKiboScanTask(BaseGameTask):
         self.config_description = {
             GAME_LANGUAGE_KEY: "选择游戏客户端语言。繁体中文时，OCR 结果会先转成简体再匹配界面与地名，无需改动其他设置；命令行 --game-locale 优先于此处。",
             "3D地形防触底抬升": "巡航期间根据 3D 地形高度预判贴地时自动边飞边抬升；默认关闭，避免经过山洞或贴地低空航段时被误抬升。",
-            "追踪距离Z校正": "实验项（默认关闭）：每条航线起飞前自动在大地图标记一个基准资源点并开启追踪，巡航中异步读取屏幕上的 3D 距离反解玩家高度并校正 Z 估计；需要完整基准点位表（assets/map/official_tables）。任何失败只跳过本线校正，不影响航线执行。",
+            "避障后重校准Z": "默认关闭：平时巡航零开销，仅在触发撞墙/原地卡死避障时，自动小幅拉升退避并在附近可靠平地临时插追踪小旗，通过极速小旗模板+局部 OCR 测距反解真实高度 Z，自动升降修正高度并删除临时标记后继续巡航。",
             "截图后端": "默认自动（WGC 优先，Win10 等环境不支持时自动回退 PrintWindow 实时截图）；也可手动指定 WGC 或兼容模式。停止后修改，下次运行生效。",
             "巡航测试按键时长(秒)": '固定镜头模式单次按键时长上限，范围0.05～2秒；镜头连续飞行不使用此项。',
             "运行模式": self.tr("全地图巡航：自动按规划航线扫描全图并记录目标；录制模式：用于测试或生成新航线的录制模式。"),
@@ -3454,6 +3454,21 @@ class SpecialKiboScanTask(BaseGameTask):
     #: 连续飞切线时 TP 落地已处于空中会跳过原地起飞；为对齐按原地起飞设计的路线高度，开头补升 3.0m。
     AIRBORNE_TAKEOFF_COMPENSATION_M = 3.0
 
+    def _patrol_vertical_speed_scale(self) -> float:
+        """按 900 速基准与当前有效 HUD 坐骑速度 × 饱食度返回垂直速度倍率。"""
+        from src.autopilot.terrain_altitude import vertical_speed_scale
+        panel = getattr(self, '_hud_speed_confirmed', None)
+        if not isinstance(panel, (int, float)) or not math.isfinite(panel) or panel <= 0:
+            src = (getattr(self, '_first_report', None) or {}).get('speed_source') or {}
+            try:
+                panel = float(src.get('value') or 0.0)
+            except (TypeError, ValueError):
+                panel = 0.0
+        if not isinstance(panel, (int, float)) or not math.isfinite(panel) or panel <= 0:
+            panel = 900.0
+        satiety = getattr(self, '_patrol_satiety_speed_ratio', 1.0)
+        return vertical_speed_scale(panel, satiety_ratio=satiety)
+
     @_without_patrol_hud
     def _patrol_takeoff(self, ascent=0., *, departure=False):
         """起飞进入悬停。爬升高度由航线起飞点的“升降(秒)”决定（各 TP 地形不同，203 先陆行），
@@ -3472,14 +3487,17 @@ class SpecialKiboScanTask(BaseGameTask):
             eff_ascent = float(ascent or 0.0)
             if before_airborne and departure and self.AIRBORNE_TAKEOFF_COMPENSATION_M > 0:
                 from src.autopilot.terrain_altitude import vertical_seconds_for_delta
-                comp_s = round(max(0.0, vertical_seconds_for_delta(self.AIRBORNE_TAKEOFF_COMPENSATION_M, 'stop')), 2)
+                v_scale = self._patrol_vertical_speed_scale()
+                comp_s = round(max(0.0, vertical_seconds_for_delta(
+                    self.AIRBORNE_TAKEOFF_COMPENSATION_M, 'stop', speed_scale=v_scale)), 2)
                 if comp_s > 0:
                     eff_ascent += comp_s
                     attempt['airborne_compensation_m'] = self.AIRBORNE_TAKEOFF_COMPENSATION_M
                     attempt['airborne_compensation_seconds'] = comp_s
+                    attempt['vertical_speed_scale'] = round(v_scale, 3)
                     self.log_info(
                         f"连续飞行传送落地已处于空中，跳过起飞并补升 {self.AIRBORNE_TAKEOFF_COMPENSATION_M:g}m"
-                        f"（{comp_s:.2f}s）对齐原地起飞高度"
+                        f"（{comp_s:.2f}s，速比 {v_scale:.2f}x）对齐原地起飞高度"
                     )
             self._super_diag_capture("takeoff_start", cursor=0, extra={"before_airborne": before_airborne, "ascent": eff_ascent})
             if not before_airborne:
@@ -4541,7 +4559,7 @@ class SpecialKiboScanTask(BaseGameTask):
         只决定"是否值得跑线前开图选点"：镜头模式仅 AA；固定镜头 AA/默认且非
         仅大地图。matcher 此时可能尚未构建（起飞后才建），不在此门控。
         """
-        if not bool(self.config.get("追踪距离Z校正", False)):
+        if not bool(self.config.get("避障后重校准Z", False)):
             return False
         control = getattr(self, '_patrol_control_settings', None) or self._patrol_control_config()
         scheme = (getattr(self, 'config', None) or {}).get(SCHEME_CONFIG_KEY, SCHEME_DEFAULT)
@@ -4626,98 +4644,198 @@ class SpecialKiboScanTask(BaseGameTask):
             return False
 
     @_without_patrol_hud
-    def _patrol_track_anchor(self, route):
-        """跑线前在大地图标记基准资源点并点击「创建并追踪」。
-
-        成功写入 ``self._tracked_anchor``（map_x, map_y, world_y_alt）与
-        ``self._tracked_anchor_key``；任何失败只记日志、清空锚点、确保地图
-        已关并返回 False，绝不抛出中断任务。
-        """
-        self._tracked_anchor = None
-        self._tracked_anchor_key = ""
-        if not bool(self.config.get("追踪距离Z校正", False)):
-            return False
-        # 上一条线收尾清理失败时先补删；仍失败则本线不建新标记，避免游戏里越积越多。
+    def _patrol_place_z_cal_pin(self, map_x: float, map_y: float) -> bool:
+        """在大地图指定坐标放置临时追踪小旗（「创建并追踪」），失败绝不抛出。"""
         if getattr(self, '_track_marker_created', False):
             if not self._patrol_remove_track_marker('pre_new'):
-                self.log_warning("追踪距离Z校正：上一条航线的追踪标记未清理成功，本线不创建新标记以免累积")
+                self.log_warning("避障后重校准Z：上一次临时标记未清理成功，跳过本次插旗以免累积")
                 return False
-        mid = str(getattr(self, '_patrol_map_id', '') or '')
-        route_xy = []
-        for entry in route or ():
-            if not isinstance(entry, dict) or entry.get('departure_ref'):
-                continue
-            try:
-                x, y = float(entry['x']), float(entry['y'])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if math.isfinite(x) and math.isfinite(y):
-                route_xy.append((x, y))
-        if not mid or not route_xy:
-            self.log_warning("追踪距离Z校正：缺少地图或有效航点，本线跳过锚点追踪")
-            return False
-        try:
-            from src.map.official_tables import load_map_points, select_track_anchor
-            from src.map.terrain import resolve_map_units_per_meter
-            upm = resolve_map_units_per_meter(mid, getattr(self, 'storage_root', None))
-            # world_y_alt 缺失（NaN）的点无法反解 Z，先剔除再选覆盖最优者。
-            points = [point for point in load_map_points(mid)
-                      if math.isfinite(point.world_y_alt)]
-            choice = select_track_anchor(points, route_xy, units_per_meter=upm)
-        except Exception as exc:  # noqa: BLE001 - 点位表/选点失败只降级
-            self.log_warning(f"追踪距离Z校正：锚点选择失败（{type(exc).__name__}: {exc}），本线跳过")
-            return False
-        if choice is None:
-            self.log_warning("追踪距离Z校正：基准点位表没有可用锚点，本线跳过")
-            return False
         try:
             self._patrol_budget()
             self._flight.release_all()
             self._special_motion = None
             self._first_transition("bigmap", fatal=False)
-            self._patrol_map_frame(what="追踪锚点")
+            self._patrol_map_frame(what="插旗校准Z")
             self._patrol_ensure_target_adventure_map()
-            frame, stamp = self._patrol_map_frame(what="追踪锚点")
+            frame, stamp = self._patrol_map_frame(what="插旗校准Z")
             self._first_report.setdefault('teleport', {})
             matrix = self._patrol_tp_affine(frame, stamp)
-            px, py = self._bigmap_registrar.world_to_px(
-                choice.point.map_x, choice.point.map_y, matrix)
+            px, py = self._bigmap_registrar.world_to_px(float(map_x), float(map_y), matrix)
             if not _map_clickable(px, py):
-                self.log_warning(f"追踪距离Z校正：锚点投影 ({px:.0f},{py:.0f}) 不在可点击区，本线跳过")
+                self.log_warning(f"避障后重校准Z：插点投影 ({px:.0f},{py:.0f}) 不在可点击区，跳过")
                 return False
-            # 左键点击空白地图 -> 右侧弹出标点面板（与 TP 选点同一输入路径）。
             self._patrol_map_input(round(px), round(py))
             self.sleep(.5)
             box = self._patrol_track_button_box()
             if box is None:
-                self.log_warning("追踪距离Z校正：未识别到「创建并追踪」按钮，本线跳过")
+                self.log_warning("避障后重校准Z：未识别到「创建并追踪」按钮，跳过")
                 return False
-            click_x = round(box.x + box.width / 2)
-            click_y = round(box.y + box.height / 2)
-            self._patrol_map_input(click_x, click_y, allow_panel=True)
+            self._patrol_map_input(round(box.x + box.width / 2),
+                                   round(box.y + box.height / 2), allow_panel=True)
             self.sleep(.4)
-            self._tracked_anchor = (float(choice.point.map_x), float(choice.point.map_y),
-                                    float(choice.point.world_y_alt))
-            self._tracked_anchor_key = f"{mid}:{choice.point.id}"
-            # 记账自建标记（地图单位）：收尾只按此坐标删除自己的标记。
             self._track_marker_created = True
-            self._track_marker_xy = (float(choice.point.map_x), float(choice.point.map_y))
-            self.log_info(
-                f"追踪距离Z校正：已追踪锚点 {self._tracked_anchor_key}"
-                f"（{choice.point.name}）覆盖率 {choice.coverage_ratio:.0%}，"
-                f"最远 {choice.max_distance_m:.0f}m", notify=True)
+            self._track_marker_xy = (float(map_x), float(map_y))
             return True
         except Exception as exc:  # noqa: BLE001 - 任何失败都不得中断航线
-            self.log_warning(f"追踪距离Z校正：锚点追踪失败（{type(exc).__name__}: {exc}），本线继续")
-            self._tracked_anchor = None
-            self._tracked_anchor_key = ""
+            self.log_warning(f"避障后重校准Z：大地图插旗失败（{type(exc).__name__}: {exc}）")
             return False
         finally:
-            if not self._patrol_close_track_map():
-                # 未确认回到大世界时不把锚点交给运行器，避免在错误画面上继续。
-                self.log_warning("追踪距离Z校正：关图未确认，已清空锚点", notify=True)
-                self._tracked_anchor = None
-                self._tracked_anchor_key = ""
+            self._patrol_close_track_map()
+
+    def _patrol_recalibrate_z_after_obstacle(
+        self,
+        current_xy,
+        *,
+        altitude_loop=None,
+        target_wp_z=None,
+        skip_backoff: bool = False,
+        dry_run: bool = False,
+        pin_override: tuple[float, float, float] | None = None,
+    ) -> dict:
+        """避障后重校准Z 闭环：拉升退避 → 就近可靠平地插旗 → 小旗模板+局部OCR测距 → 反解Z并升降修正 → 删旗。"""
+        mid = str(getattr(self, '_patrol_map_id', '') or '')
+        out = {'ok': False, 'map_id': mid}
+        try:
+            px0, py0 = float(current_xy[0]), float(current_xy[1])
+        except Exception:
+            out['reason'] = 'invalid_xy'
+            return out
+
+        # 1. 卡死脱困：先小幅拉升 1.0s 脱离障碍高度，再后退 1.8s
+        if not skip_backoff:
+            try:
+                self._flight.release_all()
+                asc_key = str((self.config or {}).get('按键_上升', 'space') or 'space')
+                self._flight.hold(asc_key, 1.0)
+                if altitude_loop is not None:
+                    altitude_loop.on_stationary_vertical(1.0, (px0, py0))
+                self.sleep(0.15)
+                self._flight.hold('s', 1.8)
+                self.sleep(0.25)
+            except Exception as exc:  # noqa: BLE001
+                self.log_warning(f"避障后重校准Z：拉升退避异常（{type(exc).__name__}: {exc}）")
+
+        # 2. 确定插点坐标与可靠地面高程 z0
+        from src.map.terrain import resolve_map_units_per_meter
+        from src.map.z_cal_pins import find_nearest_z_cal_pin
+        from src.map.elevation import load_elevation_field, sample_elevation
+        from src.perception.tracked_distance import read_pin_flag_distance
+        from src.autopilot.z_from_range import solve_player_z
+        from src.autopilot.terrain_altitude import vertical_seconds_for_delta
+
+        upm = resolve_map_units_per_meter(mid, getattr(self, 'storage_root', None)) or 3.2768
+        pin_x, pin_y, pin_z = px0, py0, None
+        pin_dist_m = 0.0
+        if pin_override is not None:
+            pin_x, pin_y, pin_z = float(pin_override[0]), float(pin_override[1]), float(pin_override[2])
+            pin_dist_m = math.hypot(pin_x - px0, pin_y - py0) / upm
+        else:
+            hit = find_nearest_z_cal_pin(getattr(self, 'storage_root', None), mid, (px0, py0), max_radius_m=90.0)
+            if hit is not None:
+                pin, pin_dist_m = hit
+                pin_x, pin_y, pin_z = pin.x, pin.y, pin.z
+            else:
+                ef = load_elevation_field(Path(self.storage_root), mid) if getattr(self, 'storage_root', None) else None
+                pin_z = sample_elevation(ef, px0, py0)
+        if pin_z is None or not math.isfinite(pin_z):
+            out['reason'] = 'no_ground_z'
+            return out
+        out.update(pin=(round(pin_x, 2), round(pin_y, 2), round(pin_z, 2)), pin_dist_m=round(pin_dist_m, 1))
+
+        # 3. 临时插旗 → 读小旗 3D 距离 → 反解 Z → 主动升降修正 → 必删临时旗
+        placed = False
+        try:
+            placed = self._patrol_place_z_cal_pin(pin_x, pin_y)
+            if not placed:
+                out['reason'] = 'place_pin_failed'
+                return out
+            self.sleep(0.35)
+            assets_dir = Path(self.storage_root) / 'assets' if getattr(self, 'storage_root', None) else None
+            readings = []
+            last_flag_frame = None
+            for _ in range(4):
+                frame, _ = self._first_fresh_frame()
+                if frame is not None:
+                    last_flag_frame = frame
+                    rd = read_pin_flag_distance(frame, self.ocr, assets_dir=assets_dir)
+                    if rd is not None:
+                        readings.append(rd)
+                        if len(readings) >= 2:
+                            break
+                self.sleep(0.15)
+            # 保存一次校准瞬间截图到本次运行输出目录，便于事后核对小旗识别与高度偏差
+            try:
+                out_dir = getattr(self, '_first_out', None)
+                if out_dir is not None and last_flag_frame is not None:
+                    import cv2 as _cv2
+                    _cv2.imwrite(str(Path(out_dir) / f"z_recal_{int(time.time())}.png"), last_flag_frame)
+            except Exception:
+                pass
+            if not readings:
+                self.log_warning("避障后重校准Z：未在椭圆视野内读到小旗距离，跳过高度修正")
+                out['reason'] = 'flag_ocr_miss'
+                return out
+            readings.sort(key=lambda r: r.distance_m)
+            best_rd = readings[len(readings) // 2]
+            dist_m = float(best_rd.distance_m)
+            obs = solve_player_z(
+                (pin_x, pin_y, pin_z),
+                (px0, py0),
+                dist_m,
+                meters_per_unit=1.0 / upm,
+                min_vertical_m=5.0,
+                max_jump_m=120.0,
+                anchor_key=f"{mid}:pin",
+            )
+            if obs is None:
+                self.log_warning(f"避障后重校准Z：距离 {dist_m:.0f}m 与水平距 {pin_dist_m:.1f}m 几何无效，跳过")
+                out['reason'] = 'invalid_geometry'
+                out['distance_m'] = dist_m
+                return out
+
+            pred_z = None
+            if altitude_loop is not None:
+                pred_z = altitude_loop.live_est_z(time.perf_counter())
+                altitude_loop.observe_absolute_z(obs.z, sigma=obs.sigma, source='obstacle_pin_recal')
+            bias_m = (obs.z - pred_z) if (pred_z is not None and math.isfinite(pred_z)) else None
+
+            target_z = pin_z + 35.0
+            if target_wp_z is not None and math.isfinite(float(target_wp_z)):
+                target_z = max(target_z, float(target_wp_z))
+            delta_z = target_z - obs.z
+            hold_s = 0.0
+            if not dry_run and abs(delta_z) >= 2.5:
+                v_scale = self._patrol_vertical_speed_scale()
+                if altitude_loop is not None:
+                    altitude_loop.speed_scale = v_scale
+                hold_s = max(-6.0, min(6.0, vertical_seconds_for_delta(delta_z, mode='stop', speed_scale=v_scale)))
+                if abs(hold_s) >= 0.35:
+                    key = str((self.config or {}).get('按键_上升' if hold_s > 0 else '按键_下降',
+                                                      'space' if hold_s > 0 else 'c')
+                              or ('space' if hold_s > 0 else 'c'))
+                    self._flight.hold(key, abs(hold_s))
+                    if altitude_loop is not None:
+                        altitude_loop.on_stationary_vertical(hold_s, (px0, py0))
+
+            bias_str = f"，相对预测偏差 {bias_m:+.1f}m" if bias_m is not None else ""
+            self.log_info(
+                f"避障后重校准Z：小旗测距 {dist_m:.0f}m（水平 {pin_dist_m:.1f}m，地面 {pin_z:.1f}m）"
+                f"→ 实测 Z={obs.z:.1f}m{bias_str}，目标 {target_z:.1f}m，补调 {hold_s:+.2f}s",
+                notify=True,
+            )
+            out.update(
+                ok=True,
+                distance_m=dist_m,
+                z_measured=round(obs.z, 2),
+                z_predicted=round(pred_z, 2) if pred_z is not None else None,
+                bias_m=round(bias_m, 2) if bias_m is not None else None,
+                target_z=round(target_z, 2),
+                hold_s=round(hold_s, 2),
+            )
+            return out
+        finally:
+            if placed or getattr(self, '_track_marker_created', False):
+                self._patrol_remove_track_marker('z_recal')
 
     def _patrol_audit_track_marker_panel(self, tag=''):
         """删除前审计：原始 OCR（不 match）读右侧面板文字，只写 debug 日志。
@@ -5852,7 +5970,7 @@ class SpecialKiboScanTask(BaseGameTask):
         # 追踪距离 Z 校正：仅把本线锚点交给消费它的 AA 运行器；开关关闭或
         # 无锚点时三个参数显式传 None/空串，与未接线行为完全一致。
         _tracked_on = (getattr(self, '_tracked_anchor', None) is not None
-                       and bool((getattr(self, 'config', None) or {}).get('追踪距离Z校正', False)))
+                       and bool((getattr(self, 'config', None) or {}).get('避障后重校准Z', False)))
         _tracked_kwargs = dict(
             tracked_anchor=self._tracked_anchor if _tracked_on else None,
             tracked_anchor_key=getattr(self, '_tracked_anchor_key', '') if _tracked_on else '',
@@ -7377,10 +7495,18 @@ class SpecialKiboScanTask(BaseGameTask):
             raise NavigationError("航点升降动作无效")
         if not seconds or index in self._patrol_altitude_done:
             return
+        from src.autopilot.terrain_altitude import scale_authored_altitude_seconds
+        v_scale = self._patrol_vertical_speed_scale()
+        authored_seconds = float(seconds)
+        exec_seconds = scale_authored_altitude_seconds(
+            authored_seconds, 'stop', speed_scale=v_scale, max_seconds=22.0
+        )
         started = time.monotonic()
-        requested = effective_altitude_mode(seconds, entry.get('altitude_mode'))
+        requested = effective_altitude_mode(authored_seconds, entry.get('altitude_mode'))
         action = {'route_id': self._patrol_active_route_id, 'waypoint_id': entry['point_id'],
-                  'waypoint_index': index, 'altitude_seconds': float(seconds), 'requested_mode': requested,
+                  'waypoint_index': index, 'authored_altitude_seconds': authored_seconds,
+                  'altitude_seconds': float(exec_seconds), 'vertical_speed_scale': round(v_scale, 3),
+                  'requested_mode': requested,
                   'mode': 'stopped', 'actual_mode': None,
                   'mode_reason': ('航点指定停车升降' if requested == 'stop' else
                                   '起飞或陆行交接点须停车升降' if not brake else '当前导航无法在此前进段同持升降'),
@@ -7397,18 +7523,20 @@ class SpecialKiboScanTask(BaseGameTask):
             action['timing']['before_check_seconds'] = time.monotonic()-started
             self._special_pose = position.as_tuple()
             self._special_pose_verified = False
-            key = self._flight.ascend_key if seconds > 0 else self._flight.descend_key
+            key = self._flight.ascend_key if exec_seconds > 0 else self._flight.descend_key
             brake_started = time.monotonic()
             if brake:
-                brake_key = self._flight.descend_key if seconds > 0 else self._flight.ascend_key
+                brake_key = self._flight.descend_key if exec_seconds > 0 else self._flight.ascend_key
                 if not self._flight.hold(brake_key, .08, screen_guard=self._patrol_world_guard):
                     raise NavigationError('升降前惯性制动输入被中断')
                 self._flight.release_all()
             action['timing']['brake_seconds'] = time.monotonic()-brake_started
-            self.log_info(f"waypoint {index}: {'ascend' if seconds > 0 else 'descend'} "
-                          f"in place for {abs(seconds):g}s before next leg", notify=True)
+            scale_note = (f"（900速基准 {abs(authored_seconds):g}s × 速比 {v_scale:.2f}x）"
+                          if abs(v_scale - 1.0) >= 0.01 else "")
+            self.log_info(f"waypoint {index}: {'ascend' if exec_seconds > 0 else 'descend'} "
+                          f"in place for {abs(exec_seconds):g}s{scale_note} before next leg", notify=True)
             hold_started = time.monotonic()
-            if not self._flight.hold(key, abs(seconds), screen_guard=self._patrol_world_guard):
+            if not self._flight.hold(key, abs(exec_seconds), screen_guard=self._patrol_world_guard):
                 resolution_failure = getattr(self, '_patrol_resolution_failure', None)
                 if resolution_failure:
                     raise NavigationError(resolution_failure)
@@ -8690,17 +8818,9 @@ class SpecialKiboScanTask(BaseGameTask):
                         route_index += 1
                         continue
                 smooth_recovery_require_verified_tp = False
-                # 跑线前追踪资源点锚点（默认关）：仅当本线会进入 _patrol_follow_route
-                # 且最终由 AA 运行器消费时执行；每条线开始前先清空旧锚点。
+                # 「避障后重校准Z」按需在卡死避障时触发，跑线前不再预插远距离固定锚点（零额外开销）。
                 self._tracked_anchor = None
                 self._tracked_anchor_key = ""
-                if self._patrol_tracked_range_eligible():
-                    _is_farm_route = (getattr(planned, 'farm_profile', None) is not None
-                                      if use_route_objects else
-                                      (isinstance(planned, dict) and planned.get('farm_profile') is not None))
-                    if (timeline is None and follow_plan is None and derived_route is None
-                            and macro_track is None and not _is_farm_route):
-                        self._patrol_track_anchor(route)
                 if timeline is not None:
                     self._first_stage('输入轨接手起飞和爬升；不运行航点动作')
                     report['motion_model'] = ('recorded_follow: saved geometry and measured minimap fixes'

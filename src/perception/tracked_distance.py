@@ -242,3 +242,200 @@ def _overlap_ratio(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -
     area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
     area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
     return ix * iy / min(area_a, area_b)
+
+# ── 自定义三角旗浮标极速检测（椭圆视野内两阶段掩码模板匹配 + 局部 2x OCR） ──────────
+
+_PIN_FLAG_TEMPLATE_CACHE: dict[str, tuple[np.ndarray, np.ndarray] | None] = {}
+
+
+def _load_pin_flag_template(assets_dir: Path | None = None) -> tuple[np.ndarray, np.ndarray] | None:
+    """加载 1080p 基准三角小旗 RGBA 模板，返回 (gray_tpl, alpha_mask)。"""
+    from pathlib import Path as _Path
+    key = str(assets_dir or '')
+    if key in _PIN_FLAG_TEMPLATE_CACHE:
+        return _PIN_FLAG_TEMPLATE_CACHE[key]
+    cands = []
+    if assets_dir is not None:
+        cands.append(_Path(assets_dir) / 'map' / 'custom_pin_flag_rgba.png')
+    cands.append(_Path(__file__).resolve().parents[2] / 'assets' / 'map' / 'custom_pin_flag_rgba.png')
+    cands.append(_Path.cwd() / 'assets' / 'map' / 'custom_pin_flag_rgba.png')
+    for p in cands:
+        if p.exists():
+            rgba = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
+            if rgba is not None and rgba.ndim == 3 and rgba.shape[2] == 4:
+                gray = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_BGR2GRAY)
+                mask = (rgba[:, :, 3] > 64).astype(np.uint8) * 255
+                _PIN_FLAG_TEMPLATE_CACHE[key] = (gray, mask)
+                return gray, mask
+    _PIN_FLAG_TEMPLATE_CACHE[key] = None
+    return None
+
+
+def _in_pin_ellipse(cx: float, cy: float, width: int, height: int) -> bool:
+    """与 3D 浮标共用的 1300×760 中心椭圆（底部略放宽 4% 容忍脚底贴边小旗）。"""
+    sx = width / 1920.0
+    sy = height / 1080.0
+    rx = 650.0 * sx
+    ry = 380.0 * sy
+    if rx <= 1.0 or ry <= 1.0:
+        return True
+    nx = (cx - width * 0.5) / rx
+    ny = (cy - height * 0.5) / ry
+    return (nx * nx + ny * ny) <= 1.04
+
+
+def detect_custom_pin_flags(
+    frame_bgr: np.ndarray,
+    *,
+    min_score: float = 0.72,
+    max_hits: int = 4,
+    prefer_bottom_center: bool = True,
+    assets_dir=None,
+) -> list[tuple[tuple[float, float], float]]:
+    """在 3D 浮标中心椭圆内检测自定义三角小旗浮标，返回 [((cx, cy), score), ...]。
+
+    采用两阶段加速（0.5x 初筛 Top-8 -> 1.0x 原分辨率掩码精配 + 白旗前景校验），
+    1080p 下耗时约 6~12ms，不依赖颜色背景，雪地/水面/草地均稳健。
+    """
+    if frame_bgr is None or getattr(frame_bgr, 'ndim', 0) != 3 or frame_bgr.size == 0:
+        return []
+    tpl_pair = _load_pin_flag_template(assets_dir)
+    if tpl_pair is None:
+        return []
+    tpl_gray_1080, tpl_mask_1080 = tpl_pair
+    fh, fw = frame_bgr.shape[:2]
+    sx, sy = fw / 1920.0, fh / 1080.0
+    if abs(sy - 1.0) > 0.02:
+        tw = max(8, int(round(tpl_gray_1080.shape[1] * sy)))
+        th = max(8, int(round(tpl_gray_1080.shape[0] * sy)))
+        tpl_gray = cv2.resize(tpl_gray_1080, (tw, th), interpolation=cv2.INTER_AREA)
+        tpl_mask = (cv2.resize(tpl_mask_1080, (tw, th), interpolation=cv2.INTER_NEAREST) > 64).astype(np.uint8) * 255
+    else:
+        tpl_gray, tpl_mask = tpl_gray_1080, tpl_mask_1080
+    th, tw = tpl_gray.shape[:2]
+
+    # 裁剪到 1300×760 椭圆外接矩形（1080p: x∈[310,1610], y∈[160,928]）
+    rx0 = max(0, int(round(310 * sx)))
+    rx1 = min(fw, int(round(1610 * sx)))
+    ry0 = max(0, int(round(160 * sy)))
+    ry1 = min(fh, int(round(928 * sy)))
+    if rx1 - rx0 <= tw + 4 or ry1 - ry0 <= th + 4:
+        return []
+
+    roi_bgr = frame_bgr[ry0:ry1, rx0:rx1, :3]
+    roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+
+    # 阶段 1：半分辨率掩码初筛
+    roi_half = cv2.resize(roi_gray, (max(1, roi_gray.shape[1] // 2), max(1, roi_gray.shape[0] // 2)),
+                          interpolation=cv2.INTER_AREA)
+    tpl_half = cv2.resize(tpl_gray, (max(4, tw // 2), max(4, th // 2)), interpolation=cv2.INTER_AREA)
+    mask_half = (cv2.resize(tpl_mask, (tpl_half.shape[1], tpl_half.shape[0]),
+                            interpolation=cv2.INTER_NEAREST) > 64).astype(np.uint8) * 255
+    if roi_half.shape[0] <= tpl_half.shape[0] or roi_half.shape[1] <= tpl_half.shape[1]:
+        return []
+    coarse = cv2.matchTemplate(roi_half, tpl_half, cv2.TM_CCOEFF_NORMED, mask=mask_half)
+    coarse = np.where(np.isfinite(coarse), coarse, -1.0)
+
+    # 提取 Top-8 粗候选并在原分辨率 ±6px 窗口内精配
+    hits: list[tuple[tuple[float, float], float]] = []
+    fg_mask = (tpl_gray > 165) & (tpl_mask > 0)
+    fg_count = max(1, int(np.count_nonzero(fg_mask)))
+    pad = max(6, int(round(6 * sy)))
+    for _ in range(8):
+        _, cval, _, cloc = cv2.minMaxLoc(coarse)
+        if cval < min_score - 0.14:
+            break
+        hx, hy = cloc
+        coarse[max(0, hy - 8):hy + 9, max(0, hx - 8):hx + 9] = -1.0
+        fx0 = max(0, hx * 2 - pad)
+        fy0 = max(0, hy * 2 - pad)
+        fx1 = min(roi_gray.shape[1], hx * 2 + tw + pad)
+        fy1 = min(roi_gray.shape[0], hy * 2 + th + pad)
+        if fx1 - fx0 < tw or fy1 - fy0 < th:
+            continue
+        sub_gray = roi_gray[fy0:fy1, fx0:fx1]
+        fine = cv2.matchTemplate(sub_gray, tpl_gray, cv2.TM_CCOEFF_NORMED, mask=tpl_mask)
+        fine = np.where(np.isfinite(fine), fine, -1.0)
+        _, fval, _, floc = cv2.minMaxLoc(fine)
+        if float(fval) < min_score:
+            continue
+        px = fx0 + floc[0]
+        py = fy0 + floc[1]
+        cx = rx0 + px + tw * 0.5
+        cy = ry0 + py + th * 0.5
+        if not _in_pin_ellipse(cx, cy, fw, fh):
+            continue
+        # 白旗前景亮度校验：排除暗色纹理偶然结构相似
+        patch_bgr = roi_bgr[py:py + th, px:px + tw]
+        patch_gray = roi_gray[py:py + th, px:px + tw]
+        if patch_gray.shape != fg_mask.shape:
+            continue
+        bright_ratio = float(np.count_nonzero(patch_gray[fg_mask] >= 180)) / fg_count
+        if bright_ratio < 0.55:
+            continue
+        # 去重（20px 内只保留最高分）
+        if any(math.hypot(cx - ox, cy - oy) < 20.0 * sy for (ox, oy), _ in hits):
+            continue
+        hits.append(((float(cx), float(cy)), float(fval)))
+
+    if prefer_bottom_center and len(hits) > 1:
+        tx, ty = fw * 0.5, fh * 0.83
+        hits.sort(key=lambda item: (math.hypot(item[0][0] - tx, item[0][1] - ty) / max(1.0, fh) - item[1] * 0.35))
+    else:
+        hits.sort(key=lambda item: item[1], reverse=True)
+    return hits[:max_hits]
+
+
+def read_pin_flag_distance(
+    frame_bgr: np.ndarray,
+    ocr: OCREngine | Callable[..., list],
+    *,
+    min_distance_m: int = 1,
+    max_distance_m: int = 250,
+    min_score: float = 0.72,
+    min_confidence: float = 0.65,
+    prefer_bottom_center: bool = True,
+    assets_dir=None,
+) -> TrackedDistance | None:
+    """极速读取自定义三角小旗浮标下方距离（模板定位 + 单次 2x 局部 OCR）。"""
+    if frame_bgr is None or getattr(frame_bgr, 'ndim', 0) != 3 or frame_bgr.size == 0 or ocr is None:
+        return None
+    fh, fw = frame_bgr.shape[:2]
+    sy = fh / 1080.0
+    hits = detect_custom_pin_flags(
+        frame_bgr, min_score=min_score, max_hits=3,
+        prefer_bottom_center=prefer_bottom_center, assets_dir=assets_dir,
+    )
+    if not hits:
+        return None
+    for (cx, cy), _score in hits:
+        x0 = max(0, int(round(cx - 44.0 * sy)))
+        y0 = max(0, int(round(cy + 10.0 * sy)))
+        x1 = min(fw, int(round(cx + 44.0 * sy)))
+        y1 = min(fh, int(round(cy + 46.0 * sy)))
+        if x1 - x0 < 12 or y1 - y0 < 8:
+            continue
+        sub = frame_bgr[y0:y1, x0:x1, :3]
+        up = cv2.resize(sub, (max(1, sub.shape[1] * 2), max(1, sub.shape[0] * 2)),
+                        interpolation=cv2.INTER_CUBIC)
+        cands = parse_distance_candidates(
+            _call_ocr(ocr, up, min_confidence),
+            origin=(x0, y0), scale=2.0, tile_size=(up.shape[1], up.shape[0]),
+            min_distance_m=min_distance_m, max_distance_m=max_distance_m,
+            min_confidence=min_confidence, edge_margin=1.0,
+        )
+        if not cands:
+            # 复杂亮背景兜底：提取纯白文字反色成白底黑字再补跑一次局部 OCR
+            hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+            white = (hsv[:, :, 2] >= 185) & (hsv[:, :, 1] <= 70)
+            enh = np.full_like(up, 255)
+            enh[white] = (0, 0, 0)
+            cands = parse_distance_candidates(
+                _call_ocr(ocr, enh, min_confidence),
+                origin=(x0, y0), scale=2.0, tile_size=(up.shape[1], up.shape[0]),
+                min_distance_m=min_distance_m, max_distance_m=max_distance_m,
+                min_confidence=min_confidence, edge_margin=1.0,
+            )
+        if cands:
+            return max(cands, key=lambda r: r.confidence)
+    return None

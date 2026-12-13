@@ -684,7 +684,7 @@ class AutopilotPatrolRunner:
 
     def _tracked_range_requested(self):
         cfg = getattr(self.task, 'config', None) or {}
-        return bool(cfg.get('追踪距离Z校正', False))
+        return bool(cfg.get('避障后重校准Z', False))
 
     def _submit_tracked_range(self, frame, stamp):
         """控制线程：把当前帧交给异步距离探针；只在世界画面且启用时提交。
@@ -1471,7 +1471,6 @@ class AutopilotPatrolRunner:
         self._control_frame_stamp = stamp if frame is not None else None
         if frame is not None:
             self._perceive(frame, stamp)
-            self._submit_tracked_range(frame, stamp)
         self._timed("collect", self._collect)
         now = self.clock.perf_counter()
         self._guard_check(now)
@@ -1479,10 +1478,6 @@ class AutopilotPatrolRunner:
         if self.brain.phase == 'cruise' and self.act.holding and self.guard.fresh_positive():
             self.est.sync_camera_course(now)
         st = self.est.state(now)
-        try:
-            self._fuse_tracked_range(now, st)
-        except Exception as exc:  # noqa: BLE001 - 可选 Z 校正不得影响控制
-            logger.debug('tracked_range fusion skipped: %s: %s', type(exc).__name__, exc)
         cmd = self._timed("brain", self._decide, now, st)
         for ev in self.brain.events:
             if (ev.get("event") == "pivot_end"
@@ -2700,7 +2695,7 @@ class AutopilotPatrolRunner:
         # HUD 实时 XYZ：开关随配置发布；Z 取高度环的实时插值（未知时为 None）。
         # 渲染线程只读 task 字段，不直接触碰 _terrain_alt。
         cfg = getattr(task, 'config', None) or {}
-        task._hud_xyz = bool(cfg.get('追踪距离Z校正', False))
+        task._hud_xyz = bool(cfg.get('避障后重校准Z', False))
         terrain_alt = getattr(self, '_terrain_alt', None)
         live_z = terrain_alt.live_est_z(now) if terrain_alt is not None else None
         task._hud_z = float(live_z) if live_z is not None else None

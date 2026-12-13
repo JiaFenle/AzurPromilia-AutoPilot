@@ -15,7 +15,10 @@ from pathlib import Path
 from src.map.elevation import load_elevation_field, sample_elevation
 from .geometry import unit
 
-# 2026-12-02 实测标定垂速与起停惯性死区
+# 2026-12-02 实测标定垂速与起停惯性死区（按 900 速坐骑为线路库统一基准）
+VERTICAL_REF_HUD_SPEED = 900.0
+VERTICAL_SPEED_SCALE_MIN = 0.55
+VERTICAL_SPEED_SCALE_MAX = 1.85
 STOP_ASCEND_MPS = 8.74
 STOP_ASCEND_DEADBAND_S = 0.34
 STOP_DESCEND_MPS = 8.72
@@ -48,6 +51,36 @@ ABS_Z_SIGMA_RATE_PER_SEC = 0.15   # 升降死推算每秒累积的 σ，约为 8
 ABS_Z_SIGMA_UNKNOWN_M = 10.0      # 观测 σ 未知时的保守值
 
 
+def vertical_speed_scale(hud_speed: float | None = None, *, satiety_ratio: float = 1.0) -> float:
+    """按 900 速基准与当前有效 HUD 坐骑速度 × 饱食度计算垂直速度缩放倍率。"""
+    if hud_speed is None:
+        return 1.0
+    try:
+        panel = float(hud_speed)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(panel) or panel <= 0.0:
+        return 1.0
+    try:
+        sat = float(satiety_ratio)
+    except (TypeError, ValueError):
+        sat = 1.0
+    if not math.isfinite(sat) or not (0.5 <= sat <= 1.0):
+        sat = 1.0
+    eff = max(300.0, panel * sat)
+    return max(VERTICAL_SPEED_SCALE_MIN, min(VERTICAL_SPEED_SCALE_MAX, eff / VERTICAL_REF_HUD_SPEED))
+
+
+def _clamp_speed_scale(speed_scale: float) -> float:
+    try:
+        s = float(speed_scale)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(s) or s <= 0.0:
+        return 1.0
+    return max(VERTICAL_SPEED_SCALE_MIN, min(VERTICAL_SPEED_SCALE_MAX, s))
+
+
 def _vertical_params(sign: float, mode: str) -> tuple[float, float]:
     """返回 (稳态垂速 m/s, 起停死区秒数)。"""
     is_smooth = (mode == 'smooth')
@@ -56,23 +89,49 @@ def _vertical_params(sign: float, mode: str) -> tuple[float, float]:
     return (SMOOTH_DESCEND_MPS, SMOOTH_DESCEND_DEADBAND_S) if is_smooth else (STOP_DESCEND_MPS, STOP_DESCEND_DEADBAND_S)
 
 
-def vertical_delta_m(signed_seconds: float, mode: str = 'stop') -> float:
-    """给定带符号按键时长（正=升，负=降）计算实际高度变化（米，含起停死区）。"""
+def vertical_delta_m(signed_seconds: float, mode: str = 'stop', *, speed_scale: float = 1.0) -> float:
+    """给定带符号按键时长（正=升，负=降）计算实际高度变化（米，含起停死区与坐骑速度缩放）。"""
     if not math.isfinite(signed_seconds) or abs(signed_seconds) <= 1e-4:
         return 0.0
     sign = 1.0 if signed_seconds > 0 else -1.0
     rate, dead = _vertical_params(sign, mode)
+    scale = _clamp_speed_scale(speed_scale)
     eff = max(0.0, abs(signed_seconds) - dead)
-    return sign * eff * rate
+    return sign * eff * (rate * scale)
 
 
-def vertical_seconds_for_delta(delta_m: float, mode: str = 'stop') -> float:
-    """给定目标高度变化（米，正=升，负=降）反算所需按键时长（秒，含起停死区）。"""
+def vertical_seconds_for_delta(delta_m: float, mode: str = 'stop', *, speed_scale: float = 1.0) -> float:
+    """给定目标高度变化（米，正=升，负=降）反算所需按键时长（秒，含起停死区与坐骑速度缩放）。"""
     if not math.isfinite(delta_m) or abs(delta_m) < 0.5:
         return 0.0
     sign = 1.0 if delta_m > 0 else -1.0
     rate, dead = _vertical_params(sign, mode)
-    return sign * (abs(delta_m) / rate + dead)
+    scale = _clamp_speed_scale(speed_scale)
+    return sign * (abs(delta_m) / max(0.5, rate * scale) + dead)
+
+
+def scale_authored_altitude_seconds(
+    signed_seconds: float,
+    mode: str = 'stop',
+    *,
+    speed_scale: float = 1.0,
+    max_seconds: float = 22.0,
+) -> float:
+    """将按 900 速基准编排的航点升降秒数折算为当前坐骑速度下的等高度按键时长（秒）。"""
+    if not math.isfinite(signed_seconds) or abs(signed_seconds) <= 1e-4:
+        return 0.0
+    scale = _clamp_speed_scale(speed_scale)
+    if abs(scale - 1.0) < 1e-4:
+        return round(float(signed_seconds), 2)
+    sign = 1.0 if signed_seconds > 0 else -1.0
+    target_m = vertical_delta_m(float(signed_seconds), mode, speed_scale=1.0)
+    if abs(target_m) >= 0.5:
+        out = vertical_seconds_for_delta(target_m, mode, speed_scale=scale)
+    else:
+        out = float(signed_seconds) / scale
+    lim = max(1.0, float(max_seconds))
+    out = sign * min(lim, abs(out))
+    return round(out, 2)
 
 
 def smooth_remaining_to_stop_seconds(remaining_smooth_s: float, direction: str = 'ascend') -> float:
@@ -116,11 +175,13 @@ class TerrainAltitudeLoop:
         map_id: str | None,
         start_xy: tuple[float, float] | None = None,
         boosts_enabled: bool = True,
+        speed_scale: float = 1.0,
     ):
         self.field = None
         self.enabled = False
         # 仅控制巡航自动补升派发；绝对 Z 观测/实时估计与 HUD 预览始终可用。
         self.boosts_enabled = bool(boosts_enabled)
+        self.speed_scale = _clamp_speed_scale(speed_scale)
         self.upm = 3.2768
         self.ceiling_z = 9999.0
         self.est_z: float | None = None
@@ -200,6 +261,11 @@ class TerrainAltitudeLoop:
     def end_vertical(self):
         self._active_vertical = None
 
+    def set_speed_scale(self, hud_speed: float | None = None, *, satiety_ratio: float = 1.0) -> float:
+        """按实时 HUD 坐骑速度 × 饱食度刷新垂直速度缩放倍率。"""
+        self.speed_scale = vertical_speed_scale(hud_speed, satiety_ratio=satiety_ratio)
+        return self.speed_scale
+
     def live_est_z(self, now: float | None = None) -> float | None:
         """返回含进行中升降实时插值的瞬时高度 Z，消除爬升期间高度冻结与结束跳变。"""
         if self.est_z is None:
@@ -208,8 +274,8 @@ class TerrainAltitudeLoop:
         if act is None or now is None:
             return self.est_z
         sign, started_at, mode = act
-        elapsed = max(0.0, min(16.0, float(now) - started_at))
-        return self._clamp_z(self.est_z + vertical_delta_m(sign * elapsed, mode), None)
+        elapsed = max(0.0, min(22.0, float(now) - started_at))
+        return self._clamp_z(self.est_z + vertical_delta_m(sign * elapsed, mode, speed_scale=self.speed_scale), None)
 
     def on_stationary_vertical(self, signed_held_seconds: float, xy: tuple[float, float] | None = None):
         self._active_vertical = None
@@ -219,7 +285,9 @@ class TerrainAltitudeLoop:
             self.reset_at_ground(xy, reason='lazy_init')
         if self.est_z is None:
             return
-        self.est_z = self._clamp_z(self.est_z + vertical_delta_m(signed_held_seconds, 'stop'), xy)
+        self.est_z = self._clamp_z(
+            self.est_z + vertical_delta_m(signed_held_seconds, 'stop', speed_scale=self.speed_scale), xy
+        )
         if self.z_sigma is not None:
             self.z_sigma += ABS_Z_SIGMA_RATE_PER_SEC * abs(signed_held_seconds)
 
@@ -231,7 +299,9 @@ class TerrainAltitudeLoop:
             self.reset_at_ground(xy, reason='lazy_init')
         if self.est_z is None:
             return
-        self.est_z = self._clamp_z(self.est_z + vertical_delta_m(signed_held_seconds, 'smooth'), xy)
+        self.est_z = self._clamp_z(
+            self.est_z + vertical_delta_m(signed_held_seconds, 'smooth', speed_scale=self.speed_scale), xy
+        )
         if self.z_sigma is not None:
             self.z_sigma += ABS_Z_SIGMA_RATE_PER_SEC * abs(signed_held_seconds)
 
@@ -357,7 +427,7 @@ class TerrainAltitudeLoop:
             (leg_g if leg_g is not None else nxt_g) + MID_MIN_AGL,
             (leg_o + CRUISE_OBS_MIN_CLEAR_M) if leg_o is not None else -1e9,
         )
-        projected_z = self.est_z + vertical_delta_m(planned_seconds, mode)
+        projected_z = self.est_z + vertical_delta_m(planned_seconds, mode, speed_scale=self.speed_scale)
         if projected_z < min_safe_z:
             self._record(dict(
                 event='trim_clearance_conflict',
@@ -412,7 +482,7 @@ class TerrainAltitudeLoop:
         if self.est_z >= self.ceiling_z - 2.0:
             return None
         boost_m = min(self.ceiling_z - self.est_z, need_m)
-        boost_s = round(max(0.8, min(4.5, vertical_seconds_for_delta(boost_m, 'smooth'))), 1)
+        boost_s = round(max(0.8, min(5.5, vertical_seconds_for_delta(boost_m, 'smooth', speed_scale=self.speed_scale))), 1)
         self._boost_cooldown_until = now + boost_s + 2.8
         self.boosts += 1
         trigger_by = 'obstacle_3d' if need_o > need_g else 'terrain'
@@ -428,6 +498,7 @@ class TerrainAltitudeLoop:
         return dict(
             enabled=self.enabled,
             boosts_enabled=self.boosts_enabled,
+            speed_scale=round(self.speed_scale, 3),
             est_z=round(self.est_z, 1) if self.est_z is not None else None,
             z_sigma=round(self.z_sigma, 2) if self.z_sigma is not None else None,
             boosts=self.boosts,

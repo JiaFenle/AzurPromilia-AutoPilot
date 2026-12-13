@@ -29,8 +29,10 @@ from .geometry import MINIMAP_CENTER_RATIO, REF_HEIGHT, angle_diff, bearing
 from .terrain_altitude import (
     TerrainAltitudeLoop,
     effective_waypoint_altitude_seconds,
+    scale_authored_altitude_seconds,
     vertical_delta_m,
     vertical_seconds_for_delta,
+    vertical_speed_scale,
 )
 from .scan_pulse import ScanPulseController, effective_sphere_ground_radius, make_nonblocking_key_tap
 from .recorder import AARecorder
@@ -319,13 +321,15 @@ class AAPatrolRunner(AutopilotPatrolRunner):
         if getattr(self, '_provided_terrain_altitude', None) is not None:
             self._terrain_alt = self._provided_terrain_altitude
             self.auto_report['terrain_altitude_loop'] = self._terrain_alt.summary()
-        elif bool(cfg.get('3D地形防触底抬升', False)) or bool(cfg.get('追踪距离Z校正', False)):
+        elif bool(cfg.get('3D地形防触底抬升', False)) or bool(cfg.get('避障后重校准Z', False)):
+            v_scale = self._vertical_speed_scale()
             self._terrain_alt = TerrainAltitudeLoop(
                 getattr(self.task, 'storage_root', None),
                 getattr(self.task, '_patrol_map_id', None),
                 departure,
-                # 仅旧开关授权巡航自动补升；「追踪距离Z校正」只更新估计与 HUD。
+                # 仅旧开关授权巡航自动前瞻补升；「避障后重校准Z」只在卡死避障时触发测高与升降。
                 boosts_enabled=bool(cfg.get('3D地形防触底抬升', False)),
+                speed_scale=v_scale,
             )
             # 若 w0 执行了原地起飞爬升（含旧 altitude_seconds 或新版 actions 动作流），将其计入 3D 高度估计器
             if self._deferred_takeoff_climb is not None:
@@ -341,9 +345,25 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                     for a in w0_acts
                 )
                 if 0 in self.task._patrol_altitude_done or w0_act_done:
-                    w0_sec = effective_waypoint_altitude_seconds(w0)
-                    if w0_sec:
-                        self._terrain_alt.on_stationary_vertical(w0_sec, departure)
+                    w0_exec_s = None
+                    try:
+                        rid = getattr(self.task, '_patrol_active_route_id', None)
+                        for rec in reversed((getattr(self.task, '_first_report', None) or {}).get('altitude_actions') or ()):
+                            if (rec.get('waypoint_index') == 0 and rec.get('status') == 'completed'
+                                    and (rid is None or rec.get('route_id') == rid)):
+                                raw_s = float(rec.get('altitude_seconds') or 0.0)
+                                held_s = float(rec.get('actual_hold_seconds') or abs(raw_s))
+                                if raw_s != 0.0 and held_s > 0.0:
+                                    w0_exec_s = (1.0 if raw_s > 0 else -1.0) * held_s
+                                    break
+                    except Exception:
+                        w0_exec_s = None
+                    if w0_exec_s is None:
+                        w0_sec = effective_waypoint_altitude_seconds(w0)
+                        if w0_sec:
+                            w0_exec_s = scale_authored_altitude_seconds(w0_sec, 'stop', speed_scale=v_scale)
+                    if w0_exec_s:
+                        self._terrain_alt.on_stationary_vertical(w0_exec_s, departure)
             self.auto_report['terrain_altitude_loop'] = self._terrain_alt.summary()
         else:
             self._terrain_alt = None
@@ -1036,6 +1056,33 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 raise
             return None
         if cmd.request == 'anchor' and cmd.reason in ('lost','blind_window_ended','envelope_uncertainty','stuck'):
+            if cmd.reason == 'stuck' and bool((getattr(self.task, 'config', None) or {}).get('避障后重校准Z', False)):
+                now_rc = self.clock.perf_counter()
+                last_rc = float(getattr(self, '_last_z_recal_at', -1e9) or -1e9)
+                rc_cnt = int(getattr(self, '_z_recal_count', 0) or 0)
+                recal_fn = getattr(self.task, '_patrol_recalibrate_z_after_obstacle', None)
+                if callable(recal_fn) and rc_cnt < 2 and (now_rc - last_rc) >= 45.0:
+                    self._last_z_recal_at = now_rc
+                    self._z_recal_count = rc_cnt + 1
+                    try:
+                        self.act.release()
+                        self.flight.release_all()
+                        st_rc = self.est.state(now_rc)
+                        wp_rc = self.brain.target
+                        wp_z = getattr(wp_rc, 'z', None) if wp_rc is not None else None
+                        res_rc = recal_fn(
+                            st_rc.position,
+                            altitude_loop=getattr(self, '_terrain_alt', None),
+                            target_wp_z=wp_z,
+                        )
+                        self._event(dict(
+                            event='obstacle_z_recalibrate',
+                            at=self.clock.perf_counter(),
+                            cursor=self.brain.cursor,
+                            result=res_rc,
+                        ))
+                    except Exception as exc:  # noqa: BLE001 - 避障重校准失败不得中断巡航
+                        self.task.log_warning(f"避障后重校准Z：执行异常已跳过（{type(exc).__name__}: {exc}）")
             recovery = self._request_stopped_rejoin(self.clock.perf_counter(),cmd.reason)
             if recovery is not None:
                 return self._request(recovery)
@@ -1297,16 +1344,17 @@ class AAPatrolRunner(AutopilotPatrolRunner):
             )
         self._check_context()
         sign = 1.0 if float(seconds) >= 0 else -1.0
-        target_delta_m = vertical_delta_m(float(seconds), 'smooth')
+        v_scale = self._vertical_speed_scale()
+        target_delta_m = vertical_delta_m(float(seconds), 'smooth', speed_scale=v_scale)
         achieved_delta_m = (
-            vertical_delta_m(sign * float(held_seconds), 'smooth')
+            vertical_delta_m(sign * float(held_seconds), 'smooth', speed_scale=v_scale)
             if (held_seconds and float(held_seconds) > 0.0) else 0.0
         )
         remaining_delta_m = target_delta_m - achieved_delta_m
         if sign * remaining_delta_m <= 0.3:
             stop_sec = 0.0
         else:
-            stop_sec = round(vertical_seconds_for_delta(remaining_delta_m, 'stop'), 2)
+            stop_sec = round(vertical_seconds_for_delta(remaining_delta_m, 'stop', speed_scale=v_scale), 2)
             if abs(stop_sec) < 0.1:
                 stop_sec = 0.0
         # 若原定升降时长已基本完成（如平滑下降 -2.8s 已按满 2.81s 导致贴地/失去飞行 HUD），无需再苛求飞行守卫恢复，直接按完成收尾。
@@ -2218,18 +2266,23 @@ class AAPatrolRunner(AutopilotPatrolRunner):
             panel = 900.0
         return panel
 
+    def _vertical_speed_scale(self) -> float:
+        """按 900 速基线与当前实时面板速度 × 饱食度计算垂直速度缩放倍率，并同步给高度环。"""
+        panel = self._effective_panel_speed()
+        satiety = float(getattr(self, '_satiety_ratio', getattr(self.task, '_patrol_satiety_speed_ratio', 1.0)) or 1.0)
+        scale = vertical_speed_scale(panel, satiety_ratio=satiety)
+        tal = getattr(self, '_terrain_alt', None)
+        if tal is not None:
+            tal.speed_scale = scale
+        return scale
+
     def _scale_smooth_altitude_seconds(self, seconds: float) -> float:
         """边飞边调按 900 速基线 + 实时面板速度 × 饱食度倍率动态调整上升/下降时间。"""
         sec = float(seconds)
         if sec == 0.0:
             return 0.0
-        panel = self._effective_panel_speed()
-        satiety = float(getattr(self, '_satiety_ratio', getattr(self.task, '_patrol_satiety_speed_ratio', 1.0)) or 1.0)
-        if not math.isfinite(satiety) or not (0.5 <= satiety <= 1.0):
-            satiety = 1.0
-        eff_panel = max(300.0, panel * satiety)
-        scale = max(0.55, min(1.85, 900.0 / eff_panel))
-        return round(sec * scale, 2)
+        scale = self._vertical_speed_scale()
+        return scale_authored_altitude_seconds(sec, 'smooth', speed_scale=scale, max_seconds=22.0)
 
     def _corner_smooth_room(self, index, seconds, *, from_pos=None):
         """按 900 面板基准水平推进速度与动态缩放后的边飞边调时长计算航段是否足够容纳。"""
@@ -3033,7 +3086,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
         task._special_pose_verified = self._is_pose_verified(st.position, st.position_sigma)
         # HUD 实时 XYZ：与基类一致，在节流返回前发布开关与实时高度；渲染线程不读高度环。
         cfg = getattr(task, 'config', None) or {}
-        task._hud_xyz = bool(cfg.get('追踪距离Z校正', False))
+        task._hud_xyz = bool(cfg.get('避障后重校准Z', False))
         terrain_alt = getattr(self, '_terrain_alt', None)
         live_z = terrain_alt.live_est_z(now) if terrain_alt is not None else None
         task._hud_z = float(live_z) if live_z is not None else None
