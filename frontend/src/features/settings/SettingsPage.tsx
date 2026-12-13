@@ -1,6 +1,7 @@
 import { ChildSessionPanel } from './ChildSessionPanel'
 import { AboutPage } from './AboutPage'
 import { SpecialKiboAlarmSettings } from './SpecialKiboAlarmSettings'
+import { BackgroundAutoMuteSettings } from './BackgroundAutoMuteSettings'
 import { ResourceSetupPanel } from '@/features/setup/ResourceSetupPanel'
 import { OptimizationModules } from './OptimizationModules'
 import { TriangleAlert } from 'lucide-react'
@@ -353,7 +354,12 @@ export function SettingsPage() {
                   ))
                 )}
               </fieldset>
-              {current.key === 'patrol' && <SpecialKiboAlarmSettings locked={locked} />}
+              {current.key === 'patrol' && (
+                <>
+                  <SpecialKiboAlarmSettings locked={locked} />
+                  <BackgroundAutoMuteSettings />
+                </>
+              )}
               {advancedItems.length > 0 && (
                 <details className="mt-4 border-t border-border/60 pt-3">
                   <summary className="cursor-pointer rounded-lg px-2 py-2 text-sm font-medium outline-none marker:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring">

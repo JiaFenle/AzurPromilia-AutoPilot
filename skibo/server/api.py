@@ -146,6 +146,7 @@ class Api:
         from skibo.ui_preferences import UiPreferences
         self._preferences = UiPreferences(self.root, readonly=self.readonly)
         self._game_map_overlay = None
+        self._background_auto_mute = None
         self._manual = ManualObservationService(runtime)
         self._combat_crop_collector = None
         self._manual_reconcile_lock = threading.Lock()
@@ -214,6 +215,10 @@ class Api:
         with self._lock:
             self._game_map_overlay = overlay
 
+    def set_background_auto_mute(self, service):
+        with self._lock:
+            self._background_auto_mute = service
+
     def set_ui_preferences(self, patch):
         from skibo.ui_preferences import PreferencesError
         try:
@@ -235,6 +240,8 @@ class Api:
                 self._manual_next_try = 0.
                 if self._game_map_overlay is not None and 'game_map_overlay_enabled' in patch:
                     self._game_map_overlay.set_enabled(bool(preferences.get('game_map_overlay_enabled', False)))
+                if self._background_auto_mute is not None and 'background_auto_mute' in patch:
+                    self._background_auto_mute.set_enabled(bool(preferences.get('background_auto_mute', False)))
             return {'ok': True, 'readonly': self.readonly, 'preferences': preferences}
         except PreferencesError as exc:
             return {'ok': False, 'readonly': self.readonly, 'error': str(exc)}

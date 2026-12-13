@@ -564,6 +564,7 @@ export interface UiPreferences {
   special_icon_model: 'existing' | 'experimental' | 'experimental_int8'
   game_map_overlay_enabled?: boolean
   player_cursor?: string
+  background_auto_mute?: boolean
 }
 export interface KiboCursorVariant {
   id: string

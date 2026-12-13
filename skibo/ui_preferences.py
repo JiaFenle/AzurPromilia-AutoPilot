@@ -25,7 +25,8 @@ def _defaults():
                 persistent_scan=False, persistent_auto_refresh=False, persistent_coverage='60m',
                 special_icon_model='existing',
                 game_map_overlay_enabled=False,
-                player_cursor='default')
+                player_cursor='default',
+                background_auto_mute=False)
 
 
 def _identifier(value, *, run=False):
@@ -49,6 +50,8 @@ def _validated(value):
         raise PreferencesError('常驻覆盖范围偏好无效，原文件保持不变。')
     if type(result['game_map_overlay_enabled']) is not bool:
         raise PreferencesError('????????????????????????')
+    if type(result['background_auto_mute']) is not bool:
+        raise PreferencesError('后台自动静音偏好必须是布尔值，原文件保持不变。')
     if result['special_icon_model'] not in ('existing', 'experimental', 'experimental_int8'):
         raise PreferencesError('识别模型偏好无效，原文件保持不变。')
     from skibo.kibo_cursors import is_valid_cursor_id
@@ -117,8 +120,8 @@ class UiPreferences:
             return deepcopy({**_read(self.path), **self._override})
 
     def patch(self, patch):
-        if not isinstance(patch, dict) or set(patch) - {'last_map_id', 'persistent_coordinates', 'persistent_scan', 'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model', 'game_map_overlay_enabled', 'player_cursor'}:
-            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围和识别模型；最近航线由实际执行事件记录。')
+        if not isinstance(patch, dict) or set(patch) - {'last_map_id', 'persistent_coordinates', 'persistent_scan', 'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model', 'game_map_overlay_enabled', 'player_cursor', 'background_auto_mute'}:
+            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、游戏内地图叠加、光标与后台自动静音；最近航线由实际执行事件记录。')
         with _LOCK:
             stored = _read(self.path)
             updated = _validated({**stored, **self._override, **patch})
