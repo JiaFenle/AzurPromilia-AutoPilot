@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import cv2
 
 from src.image.detection_assets import write_image
+from src.map.special_notices import SpecialNoticeGate
 
 #: 两次小地图识别的最短间隔（非 force 调用）。
 CAPTURE_INTERVAL_SECONDS = .35
@@ -152,6 +153,7 @@ class DiscoveryJournal:
         self._egg_notified_ids = set()
         self._pending = []           # 仅保留最近一帧，供延迟 OCR 复核
         self._unnotified_ids = []
+        self._special_notices = SpecialNoticeGate()
         self._displayed_count = None
         self._last_capture = 0.
         self._world_marker_seen = 0.
@@ -2022,7 +2024,10 @@ class DiscoveryJournal:
             if estimate is None and snap.get('status') == 'unique':
                 spot = snap['best']['position']
                 coords = f"方位交会推测刷新点 x {spot[0]:.1f} · y {spot[1]:.1f}"
-            self._log(f"特殊奇波图标发现 [{identity}] {coords}（未确认物种）", notify=True)
+            run_id = record.get('run_id') or (self._live_context and self._live_context[0])
+            notice = dict(record, map_id=self.map_id, run_id=run_id)
+            notify = self._special_notices.accept(notice, self._clock.time(), self.units)
+            self._log(f"特殊奇波图标发现 [{identity}] {coords}（未确认物种）", notify=notify)
         self._unnotified_ids = []
         self._pending.clear()
         # 大世界浮标及其OCR复核暂停；只保存小地图本身的确认与关联证据。

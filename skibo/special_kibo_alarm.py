@@ -120,6 +120,8 @@ def _confirmed(item):
 class ConfirmedSightingGate:
     """只消费当前实时来源；归组别名去重，不让代表变化或档案复读响铃。"""
     def __init__(self):
+        from src.map.special_notices import SpecialNoticeGate
+        self._notices = SpecialNoticeGate()
         self._cycle = None
         self._seen = set()
         self._live = {}
@@ -161,7 +163,14 @@ class ConfirmedSightingGate:
                     fresh = True
                 elif (item['ref'] not in live or (type(first) in (float, int) and first < armed_at)) and _confirmed(item):
                     already = True
-            play |= bool(fresh and not already)
+            if fresh and not already:
+                representative = rows.get(group.get('representative_ref')) or group
+                record = dict(representative.get('raw_record') or {}, run_id=snapshot.run_id,
+                              map_id=snapshot.map_id, position=group.get('position'),
+                              fixed_site_id=group.get('fixed_site_id'),
+                              co_frame_buoy_ids=[frame for run, frame in group.get('_co_frame_buoy_keys', ())
+                                                 if run == snapshot.run_id])
+                play |= self._notices.accept(record, snapshot.published_at, snapshot.units_per_meter)
             self._seen.update(refs)
         return play
 
