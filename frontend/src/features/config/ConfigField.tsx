@@ -369,7 +369,7 @@ function GameKeyInput({
           listening && 'ring-2 ring-ring',
         )}
         value={listening ? '' : formatGameKeyLabel(value)}
-        placeholder={listening ? '按键或侧键…（Esc 取消）' : '未设置'}
+        placeholder={listening ? '按键或鼠标键…（Esc 取消）' : '未设置'}
         onFocus={() => {
           setListening(true)
           setError('')
@@ -382,6 +382,12 @@ function GameKeyInput({
             e.preventDefault()
             e.stopPropagation()
             commitKey(res.value)
+          }
+        }}
+        onContextMenu={(e) => {
+          if (listening) {
+            e.preventDefault()
+            e.stopPropagation()
           }
         }}
         onAuxClick={(e) => {
@@ -401,8 +407,10 @@ function GameKeyInput({
         }}
       />
       {listening && (
-        <div className="mt-1 flex items-center justify-center gap-1">
+        <div className="mt-1 flex flex-wrap items-center justify-center gap-1">
           {([
+            ['lbutton', '左键'],
+            ['rbutton', '右键'],
             ['xbutton1', '侧键1'],
             ['xbutton2', '侧键2'],
           ] as const).map(([code, label]) => (

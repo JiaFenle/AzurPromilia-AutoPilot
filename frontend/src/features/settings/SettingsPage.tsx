@@ -1,5 +1,6 @@
 import { ChildSessionPanel } from './ChildSessionPanel'
 import { AboutPage } from './AboutPage'
+import { AppearancePage } from './AppearancePage'
 import { SpecialKiboAlarmSettings } from './SpecialKiboAlarmSettings'
 import { BackgroundAutoMuteSettings } from './BackgroundAutoMuteSettings'
 import { ResourceSetupPanel } from '@/features/setup/ResourceSetupPanel'
@@ -201,11 +202,18 @@ export function SettingsPage() {
   const childSessionLocked = useEngine((state) => isTaskActive(state.snapshot) || state.snapshot.recording_active === true)
   const { settingsSection, setSettingsSection, experimentalUnlocked, showTerrain3D, setShowTerrain3D } = useUi()
   const cats = visibleConfigCategories(schema.data?.categories, schema.data?.experiments, experimentalUnlocked)
-  const sections = [{ key: 'resources', title: '运行资源' }, { key: 'child-session', title: '后台子会话' }, ...cats.map((c) => ({ key: c.key, title: c.title })), { key: 'about', title: '关于与诊断' }]
+  const sections = [
+    { key: 'resources', title: '运行资源' },
+    { key: 'child-session', title: '后台子会话' },
+    ...cats.map((c) => ({ key: c.key, title: c.title })),
+    { key: 'appearance', title: '外观' },
+    { key: 'about', title: '关于与诊断' },
+  ]
   const about = settingsSection === 'about'
+  const appearance = settingsSection === 'appearance'
   const resources = settingsSection === 'resources'
   const childSession = settingsSection === 'child-session'
-  const activeSection = resources || childSession || about ? settingsSection : (cats.find((c) => c.key === settingsSection) ?? cats[0])?.key
+  const activeSection = resources || childSession || appearance || about ? settingsSection : (cats.find((c) => c.key === settingsSection) ?? cats[0])?.key
   const current = cats.find((c) => c.key === settingsSection) ?? cats[0]
   const experimental = current?.key === 'experimental'
   const commonItems = current?.items.filter((item) => experimental || !isAdvancedConfig(item.key)) ?? []
@@ -249,6 +257,8 @@ export function SettingsPage() {
             <ResourceSetupPanel />
           ) : childSession ? (
             <ChildSessionPanel locked={childSessionLocked} />
+          ) : appearance ? (
+            <AppearancePage />
           ) : about ? (
             <AboutPage />
           ) : !current ? (

@@ -52,6 +52,20 @@ _GAME_KEY_ALIASES: dict[str, str] = {
     "del": "delete",
     "backquote": "`",
     "~": "`",
+    "mouse1": "lbutton",
+    "mb1": "lbutton",
+    "lmb": "lbutton",
+    "mouse_left": "lbutton",
+    "left_click": "lbutton",
+    "左键": "lbutton",
+    "鼠标左键": "lbutton",
+    "mouse2": "rbutton",
+    "mb2": "rbutton",
+    "rmb": "rbutton",
+    "mouse_right": "rbutton",
+    "right_click": "rbutton",
+    "右键": "rbutton",
+    "鼠标右键": "rbutton",
     "mouse4": "xbutton1",
     "mb4": "xbutton1",
     "x1": "xbutton1",
@@ -73,14 +87,14 @@ _GAME_KEY_ALIASES: dict[str, str] = {
 _ALLOWED_NAMED_GAME_KEYS = frozenset({
     "space", "ctrl", "shift", "alt", "tab", "caps_lock",
     "insert", "delete", "home", "end", "page_up", "page_down",
-    "xbutton1", "xbutton2",
+    "lbutton", "rbutton", "xbutton1", "xbutton2",
     *(f"f{n}" for n in range(1, 13)),
 })
 _ALLOWED_PUNCT_GAME_KEYS = frozenset("`-=[]\\;',./")
 
 
 def normalize_game_key(raw: object, fallback: str = "") -> str:
-    """校验并规范化单个游戏内按键（如 'Space' -> 'space', 'Ctrl' -> 'ctrl', 'M' -> 'm', 'Mouse4' -> 'xbutton1'）。"""
+    """校验并规范化单个游戏内按键（如 'Space' -> 'space', 'Ctrl' -> 'ctrl', 'M' -> 'm', 'Mouse2' -> 'rbutton'）。"""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         if fallback:
             return fallback
@@ -95,7 +109,7 @@ def normalize_game_key(raw: object, fallback: str = "") -> str:
         return key
     if key in _ALLOWED_NAMED_GAME_KEYS:
         return key
-    raise ValueError(f"不支持的游戏按键“{raw}”（可用字母、数字、Space、Ctrl、Shift、Alt、Tab、F1–F12 或鼠标侧键 XButton1/XButton2）")
+    raise ValueError(f"不支持的游戏按键“{raw}”（可用字母、数字、Space、Ctrl、Shift、Alt、Tab、F1–F12 或鼠标左键/右键/侧键）")
 
 
 def resolve_game_key(task_or_config: object, config_key: str, default: str | None = None) -> str:

@@ -190,28 +190,24 @@ export function RuntimeEnvControls() {
         showGates && !passed && gateState.status !== 'loading' ? 'border-warning/40' : 'border-border',
       )}
     >
-      <div className="flex items-center gap-2 px-2 py-1.5">
-        <span className="shrink-0 pl-0.5 text-[11px] font-medium text-muted-foreground">运行环境</span>
+      <div className="flex items-center gap-2 px-2.5 py-1.5">
+        <span className="shrink-0 text-[11px] font-medium text-muted-foreground">运行环境</span>
         {(hasChildBar && status) || cloudAvailable ? (
-          <div className="min-w-0 flex-1 rounded-xl bg-muted p-1">
-            <Select
-              aria-label="运行环境"
-              disabled={locked || envBusy}
-              value={currentEnv}
-              onValueChange={(value) => {
-                void handleEnvChange(value)
-              }}
-              className="h-7 w-full rounded-lg border-0 bg-card px-2.5 text-[11px] font-medium text-foreground shadow-sm hover:bg-card/90"
-              options={[
-                { value: 'local', label: '主桌面' },
-                ...(hasChildBar ? [{ value: 'child', label: '后台子会话' }] : []),
-                ...(cloudAvailable ? [{ value: 'cloud', label: '云游戏' }] : []),
-              ]}
-            />
-          </div>
-        ) : (
-          <span className="min-w-0 flex-1" />
-        )}
+          <Select
+            aria-label="运行环境"
+            disabled={locked || envBusy}
+            value={currentEnv}
+            onValueChange={(value) => {
+              void handleEnvChange(value)
+            }}
+            className="h-7 w-[116px] shrink-0 px-2.5 text-xs"
+            options={[
+              { value: 'local', label: '主桌面' },
+              ...(hasChildBar ? [{ value: 'child', label: '后台子会话' }] : []),
+              ...(cloudAvailable ? [{ value: 'cloud', label: '云游戏' }] : []),
+            ]}
+          />
+        ) : null}
         {showGates && (
           <Tip content={gateTip} side="right">
             <button
@@ -220,7 +216,7 @@ export function RuntimeEnvControls() {
               aria-label="展开或收起环境检查详情"
               onClick={() => setChoice({ key: gateKey, open: !expanded })}
               className={cn(
-                'inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors',
+                'ml-auto inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors',
                 passed
                   ? 'text-primary hover:bg-primary/10'
                   : gateState.status === 'loading'

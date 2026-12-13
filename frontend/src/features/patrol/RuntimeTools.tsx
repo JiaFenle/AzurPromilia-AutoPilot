@@ -1,7 +1,7 @@
 import { hasDialog } from '@/lib/dialogs'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Download, ScrollText, Square, X } from 'lucide-react'
+import { Download, Play, ScrollText, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tip } from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
@@ -34,6 +34,7 @@ export function RuntimeTools() {
   const badgeCount = alertTotal > 0 ? alertTotal : errLines.length
   const output = useOpenOutput()
   const info = displayRuntimeInfo((active ? snapshot : lastRun)?.info ?? snapshot.info, simulate)
+  const start = useCallback(() => mutate('start', { onError: () => setOpen(true) }), [mutate])
   const stop = useCallback(() => mutate('stop', { onError: () => setOpen(true) }), [mutate])
   const copySummary = useCallback(async () => {
     const text = diag?.summary_text || errLines.slice(-25).join('\n') || logs.data?.text?.slice(-3000) || ''
@@ -79,12 +80,12 @@ export function RuntimeTools() {
         event.preventDefault()
         stop()
       }
-      if (event.ctrlKey && /^[1-6]$/.test(event.key)) {
+      if (event.ctrlKey && /^[1-5]$/.test(event.key)) {
         event.preventDefault()
         useUi
           .getState()
           .setPage(
-            (['patrol', 'discoveries', 'routes', 'history', 'settings', 'appearance'] as const)[Number(event.key) - 1],
+            (['patrol', 'discoveries', 'routes', 'history', 'settings'] as const)[Number(event.key) - 1],
           )
       }
     }
@@ -93,7 +94,7 @@ export function RuntimeTools() {
   }, [active, connected, stop])
   return (
     <>
-      {(active || !connected) && (
+      {active || !connected ? (
         <Tip content="停止任务（Esc），通过受保护的后端命令执行" side="right">
           <Button
             size="icon-sm"
@@ -104,6 +105,19 @@ export function RuntimeTools() {
             onClick={stop}
           >
             <Square />
+          </Button>
+        </Tip>
+      ) : (
+        <Tip content={snapshot.recording_active ? '录制中，请先结束录制' : '快速开始任务'} side="right">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="快速开始"
+            className="text-primary"
+            disabled={command.isPending || snapshot.recording_active === true}
+            onClick={start}
+          >
+            <Play />
           </Button>
         </Tip>
       )}

@@ -174,19 +174,30 @@ class NativeInteraction:
             wparam = (int(delta) & 0xFFFF) << 16
             return self.post(win32con.WM_MOUSEWHEEL, wparam, self._make_lparam(x, y))
 
-    # ── 前台键盘和鼠标侧键 ───────────────────────────────
+    # ── 前台键盘和鼠标键（左/右/侧键） ─────────────────────
 
     _MOUSE_XBUTTON_DATA = {"xbutton1": 0x0001, "xbutton2": 0x0002}
     _MOUSEEVENTF_XDOWN = 0x0080
     _MOUSEEVENTF_XUP = 0x0100
+    # 鼠标按键 -> (down_flag, up_flag, dwData)
+    _MOUSE_BUTTON_EVENTS = {
+        "lbutton": (0x0002, 0x0004, 0),
+        "rbutton": (0x0008, 0x0010, 0),
+        "xbutton1": (0x0080, 0x0100, 0x0001),
+        "xbutton2": (0x0080, 0x0100, 0x0002),
+    }
 
     @classmethod
     def _mouse_xbutton(cls, key: Any) -> str | None:
         if not isinstance(key, str):
             return None
         low = key.strip().lower()
-        if low in cls._MOUSE_XBUTTON_DATA:
+        if low in cls._MOUSE_BUTTON_EVENTS:
             return low
+        if low in ("mouse1", "mb1", "lmb", "mouse_left", "left_click"):
+            return "lbutton"
+        if low in ("mouse2", "mb2", "rmb", "mouse_right", "right_click"):
+            return "rbutton"
         if low in ("mouse4", "mb4", "x1"):
             return "xbutton1"
         if low in ("mouse5", "mb5", "x2"):
@@ -256,7 +267,8 @@ class NativeInteraction:
                         return True
                     sent = self._live.send(f'HOLD\t{pressed_obj}\t{max(1, int(ttl_ms))}')
                 elif xb is not None:
-                    sent = win32api.mouse_event(self._MOUSEEVENTF_XDOWN, 0, 0, self._MOUSE_XBUTTON_DATA[xb], 0)
+                    down_flag, _, dw_data = self._MOUSE_BUTTON_EVENTS[xb]
+                    sent = win32api.mouse_event(down_flag, 0, 0, dw_data, 0)
                 else:
                     sent = self.keyboard.press(pressed_obj)
                 if sent is not False:
@@ -288,8 +300,9 @@ class NativeInteraction:
                 return identity in self._pressed_keys or self._live.send(f'UP\t{pressed_obj}')
             for _ in range(4):
                 try:
-                    if identity in self._MOUSE_XBUTTON_DATA:
-                        sent = win32api.mouse_event(self._MOUSEEVENTF_XUP, 0, 0, self._MOUSE_XBUTTON_DATA[identity], 0)
+                    if identity in self._MOUSE_BUTTON_EVENTS:
+                        _, up_flag, dw_data = self._MOUSE_BUTTON_EVENTS[identity]
+                        sent = win32api.mouse_event(up_flag, 0, 0, dw_data, 0)
                     else:
                         sent = self.keyboard.release(pressed_obj)
                     if sent is not False:

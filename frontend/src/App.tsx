@@ -31,7 +31,6 @@ const ShinyLabPage = lazy(() => import('@/features/shiny-lab/ShinyLabPage').then
 const RouteHubPage = lazy(() => import('@/features/routes/RouteHubPage').then((module) => ({ default: module.RouteHubPage })))
 const AiAssistantPage = lazy(() => import('@/features/ai/AiAssistantPage').then((module) => ({ default: module.AiAssistantPage })))
 const SettingsPage = lazy(() => import('@/features/settings/SettingsPage').then((module) => ({ default: module.SettingsPage })))
-const AppearancePage = lazy(() => import('@/features/settings/AppearancePage').then((module) => ({ default: module.AppearancePage })))
 
 // 边界仅包住非首屏整页；加载失败仍可回巡航暂停/停止，全局停止始终在 Rail。
 class DeferredPageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -134,11 +133,11 @@ export default function App() {
               {(page === 'routes' || page === 'patrol' || page === 'farm' || page === 'shinylab') && <CoordinatesPreference />}
             </div>
           </aside>
-          {(page === 'settings' || page === 'appearance' || page === 'terrain3d' || page === 'routehub' || page === 'ai') && (
+          {(page === 'settings' || page === 'terrain3d' || page === 'routehub' || page === 'ai') && (
             <div className="absolute inset-0 z-[600] bg-background">
               <DeferredPageBoundary key={page}>
                 <Suspense fallback={<div role="status" className="grid h-full place-items-center text-sm text-muted-foreground">加载页面…</div>}>
-                  {page === 'appearance' ? <AppearancePage /> : page === 'terrain3d' ? <Terrain3DPage /> : page === 'routehub' ? <RouteHubPage /> : page === 'ai' ? <AiAssistantPage /> : <SettingsPage />}
+                  {page === 'terrain3d' ? <Terrain3DPage /> : page === 'routehub' ? <RouteHubPage /> : page === 'ai' ? <AiAssistantPage /> : <SettingsPage />}
                 </Suspense>
               </DeferredPageBoundary>
             </div>

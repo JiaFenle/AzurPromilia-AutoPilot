@@ -1074,6 +1074,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                             st_rc.position,
                             altitude_loop=getattr(self, '_terrain_alt', None),
                             target_wp_z=wp_z,
+                            localizer=getattr(self, 'localizer', None),
                         )
                         self._event(dict(
                             event='obstacle_z_recalibrate',
@@ -2829,16 +2830,20 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                             desired_deg = math.degrees(math.atan2(dy, dx))
                             herr = abs(((desired_deg - float(cur_hdg) + 180.0) % 360.0) - 180.0)
                             if herr <= 12.0:
-                                if self._sprint_tap('shift'):
+                                from src.interaction.key_config import resolve_game_key
+                                sprint_key = resolve_game_key(self.task, '按键_冲刺', 'shift')
+                                if self._sprint_tap(sprint_key):
                                     self._sprint_last_at = now
                                     self.task._patrol_last_sprint_at = time.monotonic()
                                     self._sprint_count += 1
                                     self.auto_report['sprint'] = dict(
-                                        enabled=True, cd_s=self._sprint_cd_s, count=self._sprint_count
+                                        enabled=True, cd_s=self._sprint_cd_s, count=self._sprint_count,
+                                        key=sprint_key,
                                     )
                                     self._event(dict(
                                         event='v77_sprint_shift', at=now, cursor=self.brain.cursor,
                                         dist_m=round(dist_m, 1), herr_deg=round(herr, 1),
+                                        key=sprint_key,
                                     ))
 
     def _choose_wasd_direction(self, now, st) -> str:
@@ -3109,40 +3114,45 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 return
             if lock is not None:
                 locked = lock.acquire(blocking=False)
-                if not locked:
-                    if force:
-                        raise NavigationError('推荐导航最终报告锁未释放，未确认尾段')
-                    return
+                if not locked and force:
+                    raise NavigationError('推荐导航最终报告锁未释放，未确认尾段')
+            report_ready = lock is None or locked
             self._last_publish_at = now
             wp = self.brain.target
-            self.report.update(route_cursor=self.cursor, pulse_count=self.counter,
-                current_target=self.route[self.cursor] if self.cursor < len(self.route) else None)
+            if report_ready:
+                self.report.update(route_cursor=self.cursor, pulse_count=self.counter,
+                    current_target=self.route[self.cursor] if self.cursor < len(self.route) else None)
             stage = PHASES.get(self.brain.phase, self.brain.phase)
             if stage != self._stage:
                 self._stage = stage
                 # 不调用带日志磁盘 handler 的 _first_stage；保留内存及轻 UI。
                 text = f'{self.scheme_label}：{stage}（航点 {min(self.cursor + 1, len(self.route))}/{len(self.route)}）'
-                self.report['stage'] = text
+                if report_ready:
+                    self.report['stage'] = text
                 task.info_set('WASD', text)
             position = Point(*st.position)
             from skibo.live_trajectory import runner_metadata
-            trajectory = self.report.setdefault('trajectory', [])
-            trajectory.append(dict(kind='estimated', x=position.x, y=position.y,
-                timestamp=time.time(), capture_timestamp=now, uncertainty_world=st.position_sigma,
-                segment_id=getattr(task, '_patrol_segment_id', 0), label=f'autopilot:{self.cursor}',
-                seq=len(trajectory) + 1, **runner_metadata(self, now, st)))
+            trajectory = self.report.get('trajectory')
+            if trajectory is None and report_ready:
+                trajectory = self.report.setdefault('trajectory', [])
+            if trajectory is not None:
+                trajectory.append(dict(kind='estimated', x=position.x, y=position.y,
+                    timestamp=time.time(), capture_timestamp=now, uncertainty_world=st.position_sigma,
+                    segment_id=getattr(task, '_patrol_segment_id', 0), label=f'autopilot:{self.cursor}',
+                    seq=len(trajectory) + 1, **runner_metadata(self, now, st)))
             self._visit_path.append(position)
             self._visit_uncertainty = max(self._visit_uncertainty, st.position_sigma)
             if self._visit_flushed_at is None:
                 self._visit_flushed_at = now
             if force or now - self._visit_flushed_at >= self.VISIT_FLUSH_SECONDS:
                 self._flush_visits(now, break_line=force)
-            self._sync_report(st)
-            if force or now - self._checkpoint_at >= 3.0:
-                self.report['status'] = f'patrol running: autopilot:{self.cursor}'
-                self.report['elapsed_seconds'] = now - getattr(task, '_patrol_started', self._started_at)
-                self._checkpoint_at = now
-                self._queue_checkpoint(now, stopped=force)
+            if report_ready:
+                self._sync_report(st)
+                if force or now - self._checkpoint_at >= 3.0:
+                    self.report['status'] = f'patrol running: autopilot:{self.cursor}'
+                    self.report['elapsed_seconds'] = now - getattr(task, '_patrol_started', self._started_at)
+                    self._checkpoint_at = now
+                    self._queue_checkpoint(now, stopped=force)
             if force:
                 self._aa_final_published = True
         finally:

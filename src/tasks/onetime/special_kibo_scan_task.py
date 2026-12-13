@@ -166,9 +166,11 @@ DAILY_CLAIM_SAFE_CLICK_REL_CANDIDATES = (
     (0.18, 0.86),
     (0.82, 0.22),
 )
-#: 仅在每日 03:55–04:05（本地时间）自动点击月卡/奖励领取弹窗，其余时段交由用户手动处理。
-DAILY_CLAIM_AUTO_WINDOW_START = (3, 55)
-DAILY_CLAIM_AUTO_WINDOW_END = (4, 5)
+#: 默认按本机时间整点前后 5 分钟内自动点击月卡/奖励领取弹窗（如默认 4点 对应 03:55–04:05），其余时段交由用户手动处理。
+DAILY_CLAIM_HOUR_KEY = '月卡自动领取时间'
+DAILY_CLAIM_HOUR_OPTIONS = tuple(f'{h}点' for h in range(24))
+DAILY_CLAIM_DEFAULT_HOUR = 4
+DAILY_CLAIM_AUTO_WINDOW_HALF_MIN = 5
 
 
 def _without_patrol_hud(method):
@@ -472,6 +474,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "巡航航线": [],
             "巡航循环次数": 1,
             "循环完成后自动关机": False,
+            DAILY_CLAIM_HOUR_KEY: f"{DAILY_CLAIM_DEFAULT_HOUR}点",
             "_全图巡航时长上限(秒)": 7200,
             "急停热键": "",
             "启动热键": "",
@@ -492,6 +495,7 @@ class SpecialKiboScanTask(BaseGameTask):
         }
         self.config_description = {
             GAME_LANGUAGE_KEY: "选择游戏客户端语言。繁体中文时，OCR 结果会先转成简体再匹配界面与地名，无需改动其他设置；命令行 --game-locale 优先于此处。",
+            DAILY_CLAIM_HOUR_KEY: "按本机电脑时间整点前后 5 分钟内自动点击月卡/每日领取弹窗（默认 4点，即本机 03:55–04:05）；不同地区或区服可直接改为对应本机整点。",
             "3D地形防触底抬升": "巡航期间根据 3D 地形高度预判贴地时自动边飞边抬升；默认关闭，避免经过山洞或贴地低空航段时被误抬升。",
             "避障后重校准Z": "默认关闭：平时巡航零开销，仅在触发撞墙/原地卡死避障时，自动小幅拉升退避并在附近可靠平地临时插追踪小旗，通过极速小旗模板+局部 OCR 测距反解真实高度 Z，自动升降修正高度并删除临时标记后继续巡航。",
             "截图后端": "默认自动（WGC 优先，Win10 等环境不支持时自动回退 PrintWindow 实时截图）；也可手动指定 WGC 或兼容模式。停止后修改，下次运行生效。",
@@ -651,6 +655,7 @@ class SpecialKiboScanTask(BaseGameTask):
             '_起飞方式已确认': {"hidden": True},
             "巡航航线": {"type": "multi_selection", "options": route_options or ["（航线库为空）"]},
             "巡航循环次数": {"min": 0, "max": 999, "step": 1},
+            DAILY_CLAIM_HOUR_KEY: {"type": "drop_down", "options": list(DAILY_CLAIM_HOUR_OPTIONS)},
             "急停热键": {"type": "hotkey"},
             "启动热键": {"type": "hotkey"},
             "按键_地图": {"type": "game_key"},
@@ -4644,6 +4649,7 @@ class SpecialKiboScanTask(BaseGameTask):
     @_without_patrol_hud
     def _patrol_place_z_cal_pin(self, map_x: float, map_y: float) -> bool:
         """在大地图指定坐标放置临时追踪小旗（「创建并追踪」），失败绝不抛出。"""
+        self._z_recal_last_player_xy = None
         if getattr(self, '_track_marker_created', False):
             if not self._patrol_remove_track_marker('pre_new'):
                 self.log_warning("避障后重校准Z：上一次临时标记未清理成功，跳过本次插旗以免累积")
@@ -4657,6 +4663,12 @@ class SpecialKiboScanTask(BaseGameTask):
             self._patrol_ensure_target_adventure_map()
             frame, stamp = self._patrol_map_frame(what="插旗校准Z")
             self._first_report.setdefault('teleport', {})
+            try:
+                meas, _ = self._patrol_locate_bigmap_position(frame, stamp)
+                if meas is not None and meas.point is not None:
+                    self._z_recal_last_player_xy = (float(meas.point.x), float(meas.point.y))
+            except Exception:
+                pass
             matrix = self._patrol_tp_affine(frame, stamp)
             px, py = self._bigmap_registrar.world_to_px(float(map_x), float(map_y), matrix)
             if not _map_clickable(px, py):
@@ -4686,11 +4698,12 @@ class SpecialKiboScanTask(BaseGameTask):
         *,
         altitude_loop=None,
         target_wp_z=None,
+        localizer=None,
         skip_backoff: bool = False,
         dry_run: bool = False,
         pin_override: tuple[float, float, float] | None = None,
     ) -> dict:
-        """避障后重校准Z 闭环：拉升退避 → 就近可靠平地插旗 → 小旗模板+局部OCR测距 → 反解Z并升降修正 → 删旗。"""
+        """避障后重校准Z 闭环：拉升退避 → 刷新坐标 → 就近可靠平地插旗 → 小旗模板+局部OCR测距 → 反解Z并升降修正 → 删旗。"""
         mid = str(getattr(self, '_patrol_map_id', '') or '')
         out = {'ok': False, 'map_id': mid}
         try:
@@ -4703,7 +4716,7 @@ class SpecialKiboScanTask(BaseGameTask):
         if not skip_backoff:
             try:
                 self._flight.release_all()
-                asc_key = str((self.config or {}).get('按键_上升', 'space') or 'space')
+                asc_key = self._game_key('按键_上升')
                 self._flight.hold(asc_key, 1.0)
                 if altitude_loop is not None:
                     altitude_loop.on_stationary_vertical(1.0, (px0, py0))
@@ -4712,6 +4725,17 @@ class SpecialKiboScanTask(BaseGameTask):
                 self.sleep(0.25)
             except Exception as exc:  # noqa: BLE001
                 self.log_warning(f"避障后重校准Z：拉升退避异常（{type(exc).__name__}: {exc}）")
+            # 退避后用小地图快速刷新一次位置，避免沿用退避前旧坐标选点/算水平距
+            if localizer is not None and callable(getattr(localizer, 'locate', None)):
+                try:
+                    rf_frame, _ = self._first_fresh_frame()
+                    if rf_frame is not None:
+                        rf_fix = localizer.locate(rf_frame, prior=(px0, py0))
+                        rf_pos = getattr(rf_fix, 'position', None)
+                        if rf_pos is not None and len(rf_pos) >= 2 and all(math.isfinite(float(v)) for v in rf_pos[:2]):
+                            px0, py0 = float(rf_pos[0]), float(rf_pos[1])
+                except Exception:
+                    pass
 
         # 2. 确定插点坐标与可靠地面高程 z0
         from src.map.terrain import resolve_map_units_per_meter
@@ -4747,6 +4771,12 @@ class SpecialKiboScanTask(BaseGameTask):
             if not placed:
                 out['reason'] = 'place_pin_failed'
                 return out
+            # 优先使用大地图插旗同帧读到的静止角色精确坐标，重算水平距再反解 Z
+            bm_xy = getattr(self, '_z_recal_last_player_xy', None)
+            if bm_xy is not None and len(bm_xy) >= 2 and all(math.isfinite(float(v)) for v in bm_xy[:2]):
+                px0, py0 = float(bm_xy[0]), float(bm_xy[1])
+                pin_dist_m = math.hypot(pin_x - px0, pin_y - py0) / upm
+                out.update(player_xy=(round(px0, 2), round(py0, 2)), pin_dist_m=round(pin_dist_m, 1))
             self.sleep(0.35)
             assets_dir = Path(self.storage_root) / 'assets' if getattr(self, 'storage_root', None) else None
             readings = []
@@ -4808,9 +4838,7 @@ class SpecialKiboScanTask(BaseGameTask):
                     altitude_loop.speed_scale = v_scale
                 hold_s = max(-6.0, min(6.0, vertical_seconds_for_delta(delta_z, mode='stop', speed_scale=v_scale)))
                 if abs(hold_s) >= 0.35:
-                    key = str((self.config or {}).get('按键_上升' if hold_s > 0 else '按键_下降',
-                                                      'space' if hold_s > 0 else 'c')
-                              or ('space' if hold_s > 0 else 'c'))
+                    key = self._game_key('按键_上升' if hold_s > 0 else '按键_下降')
                     self._flight.hold(key, abs(hold_s))
                     if altitude_loop is not None:
                         altitude_loop.on_stationary_vertical(hold_s, (px0, py0))
@@ -10118,25 +10146,41 @@ class SpecialKiboScanTask(BaseGameTask):
         return target
 
     @staticmethod
-    def _in_daily_claim_window(now: time.struct_time | None = None) -> bool:
-        """判断当前本地时间是否处于每日月卡自动点击窗口（03:55–04:05）。"""
+    def _parse_daily_claim_hour(raw) -> int:
+        if isinstance(raw, bool) or raw is None:
+            return DAILY_CLAIM_DEFAULT_HOUR
+        if isinstance(raw, (int, float)):
+            return int(raw) % 24
+        text = str(raw).strip()
+        m = re.match(r'^(\d{1,2})', text)
+        if m:
+            val = int(m.group(1))
+            if 0 <= val <= 23:
+                return val
+        return DAILY_CLAIM_DEFAULT_HOUR
+
+    @classmethod
+    def _in_daily_claim_window(cls, now: time.struct_time | None = None, target_hour: int | str = DAILY_CLAIM_DEFAULT_HOUR) -> bool:
+        """判断当前本机时间是否处于用户所选整点前后 5 分钟窗口内（如 4点 对应 03:55–04:05，0点 支持跨午夜 23:55–00:05）。"""
         lt = now if now is not None else time.localtime()
+        hour = cls._parse_daily_claim_hour(target_hour)
         minute_of_day = lt.tm_hour * 60 + lt.tm_min
-        start_min = DAILY_CLAIM_AUTO_WINDOW_START[0] * 60 + DAILY_CLAIM_AUTO_WINDOW_START[1]
-        end_min = DAILY_CLAIM_AUTO_WINDOW_END[0] * 60 + DAILY_CLAIM_AUTO_WINDOW_END[1]
-        return start_min <= minute_of_day <= end_min
+        center_min = hour * 60
+        diff = (minute_of_day - center_min + 720) % 1440 - 720
+        return abs(diff) <= DAILY_CLAIM_AUTO_WINDOW_HALF_MIN
 
     def _patrol_dismiss_daily_claim_overlay(self, frame=None, *, max_clicks=5, allow_unmatched_fallback=False) -> bool:
-        """识别并安全点击关闭每日 04:00 订阅月卡（2 段式：先点领订阅，再点关“获得”结算）弹窗。
+        """识别并安全点击关闭每日订阅月卡（2 段式：先点领订阅，再点关“获得”结算）弹窗。
 
-        - 仅在本地时间 03:55–04:05 窗口内自动点击，其余时段直接跳过交由用户自行处理；
+        - 仅在用户配置的本机整点前后 5 分钟窗口内自动点击（默认 4点 即 03:55–04:05），其余时段交由用户自行处理；
         - 绝不点击大地图；
         - 第一段若带倒计时（如“点击任意处领取今日订阅配送(3)”），先等倒计时结束再点击；
         - 点击位置严格避开屏幕正中间（默认左下留白区 18%, 86%）；
         - 支持两段式弹窗（第 1 点领月卡 -> 等 1.3s 结算动画 -> 第 2 点关“获得”界面），最多尝试 ``max_clicks`` 次；
         - ``allow_unmatched_fallback=True`` 仅在按 M 开大地图已失败且画面无正常大世界操作键时启用。
         """
-        if not self._in_daily_claim_window():
+        cfg_hour = (getattr(self, 'config', None) or {}).get(DAILY_CLAIM_HOUR_KEY, f'{DAILY_CLAIM_DEFAULT_HOUR}点')
+        if not self._in_daily_claim_window(target_hour=cfg_hour):
             return False
         clicked = 0
         cur_frame = frame

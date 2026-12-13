@@ -241,9 +241,11 @@ export const useUi = create<UiState>()(
       setPage: async (page) => {
         if (!useRouteDraft.getState().saving) {
           const state = get()
-          const layerProfilePage = mapViewFor(page, state.layerProfilePage)
+          const targetPage: Page = page === 'appearance' ? 'settings' : page
+          const layerProfilePage = mapViewFor(targetPage, state.layerProfilePage)
           set({
-            page,
+            page: targetPage,
+            ...(page === 'appearance' ? { settingsSection: 'appearance' } : {}),
             panelOpen: true,
             layerProfilePage,
             layers: resolveLayers(layerProfilePage, state.layerDefaults, state.layerProfiles[layerProfilePage]),
@@ -293,18 +295,22 @@ export const useUi = create<UiState>()(
         const saved = migrateLayers(persisted) as Partial<UiState>
         const showTerrain3D = saved.showTerrain3D === true
         const showShinyPlus = saved.showShinyPlus === true
+        const migratedFromAppearance = saved.page === 'appearance'
         const safePage =
           saved.page === 'shinyplus'
             ? 'shinylab'
-            : (saved.page === 'terrain3d' && !showTerrain3D)
-              ? 'patrol'
-              : saved.page
+            : migratedFromAppearance
+              ? 'settings'
+              : (saved.page === 'terrain3d' && !showTerrain3D)
+                ? 'patrol'
+                : saved.page
         const layerProfilePage = mapViewFor(safePage, saved.layerProfilePage)
         const layerProfiles = cleanProfiles(saved.layerProfiles)
         return {
           ...current,
           ...saved,
           page: safePage ?? current.page,
+          ...(migratedFromAppearance ? { settingsSection: 'appearance' } : {}),
           showTerrain3D,
           showShinyPlus,
           shinyLabTab: saved.shinyLabTab === 'editor' ? 'editor' : 'history',

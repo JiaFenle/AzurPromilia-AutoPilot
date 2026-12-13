@@ -31,6 +31,10 @@ _XBUTTONS = {
     "xbutton1": (0x0001, 0x0020),
     "xbutton2": (0x0002, 0x0040),
 }
+_MOUSE_KEY_BUTTONS = {
+    "lbutton": "left",
+    "rbutton": "right",
+}
 # 消息 VK、用于 MapVirtualKey 的 VK、扩展键标记；修饰键的消息用通用 VK。
 _SPECIAL_KEYS = {
     "lshift": (0x10, 0xA0, False), "rshift": (0x10, 0xA1, False),
@@ -294,11 +298,15 @@ class BackgroundInteraction:
             return None
         name = key.lower()
         name = _KEY_ALIASES.get(name, name)
-        if name in ("mouse4", "mb4", "x1"):
+        if name in ("mouse1", "mb1", "lmb", "mouse_left", "left_click"):
+            name = "lbutton"
+        elif name in ("mouse2", "mb2", "rmb", "mouse_right", "right_click"):
+            name = "rbutton"
+        elif name in ("mouse4", "mb4", "x1"):
             name = "xbutton1"
         elif name in ("mouse5", "mb5", "x2"):
             name = "xbutton2"
-        if name in _XBUTTONS:
+        if name in _XBUTTONS or name in _MOUSE_KEY_BUTTONS:
             return name
         if name in _SPECIAL_KEYS or (len(name) == 1 and name in "abcdefghijklmnopqrstuvwxyz0123456789"):
             return name
@@ -349,6 +357,14 @@ class BackgroundInteraction:
                 self._pressed_keys[name] = count + 1
                 self._pressed_codes[name] = (xbtn, mk_flag, True)
                 return True
+            if name in _MOUSE_KEY_BUTTONS:
+                down_msg, up_msg, mk_flag = _BUTTONS[_MOUSE_KEY_BUTTONS[name]]
+                lparam = self._make_lparam(_REQUIRED_CLIENT_SIZE[0] // 2, _REQUIRED_CLIENT_SIZE[1] // 2)
+                if not self._post(down_msg, mk_flag, lparam):
+                    return False
+                self._pressed_keys[name] = count + 1
+                self._pressed_codes[name] = (down_msg, up_msg, True)
+                return True
             code = self._key_code(name)
             if code is None:
                 return False
@@ -372,6 +388,12 @@ class BackgroundInteraction:
                 wparam = xbtn << 16
                 lparam = self._make_lparam(_REQUIRED_CLIENT_SIZE[0] // 2, _REQUIRED_CLIENT_SIZE[1] // 2)
                 if not self._post(WM_XBUTTONUP, wparam, lparam, releasing=True):
+                    self._residual_keys.add(name)
+                    return False
+            elif name in _MOUSE_KEY_BUTTONS:
+                _, up_msg, _ = _BUTTONS[_MOUSE_KEY_BUTTONS[name]]
+                lparam = self._make_lparam(_REQUIRED_CLIENT_SIZE[0] // 2, _REQUIRED_CLIENT_SIZE[1] // 2)
+                if not self._post(up_msg, 0, lparam, releasing=True):
                     self._residual_keys.add(name)
                     return False
             else:

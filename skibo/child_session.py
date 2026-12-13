@@ -724,8 +724,15 @@ class ChildSessionManager:
         path = Path(exe_path if exe_path is not None else self.config.values['game_exe_path'])
         if not path.is_absolute() or not path.is_file() or path.suffix.lower() != '.exe':
             raise ValueError('请选择有效的游戏或启动器 EXE 路径')
-        self.host.request('launch', timeout=60, session_id=self.session_id, exe=str(path), args='',
-                          cwd=str(path.parent), no_window=False)
+        try:
+            self.host.request('launch', timeout=60, session_id=self.session_id, exe=str(path), args='',
+                              cwd=str(path.parent), no_window=False, elevated=True)
+        except HostCommandError as exc:
+            if 'no linked administrator token' not in str(exc).lower():
+                raise
+            self._log('warning', '当前账户无关联管理员令牌，子会话开游戏回退为标准权限启动')
+            self.host.request('launch', timeout=60, session_id=self.session_id, exe=str(path), args='',
+                              cwd=str(path.parent), no_window=False, elevated=False)
 
     def worker_request(self, path, method='GET', timeout=2):
         conn = http.client.HTTPConnection('127.0.0.1', self.worker_port, timeout=timeout)

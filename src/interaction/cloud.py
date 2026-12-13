@@ -21,7 +21,7 @@ _PUNCTUATION = {
     ']': ('BracketRight', 221), "'": ('Quote', 222),
 }
 _BUTTONS = {'left': 1, 'right': 2, 'middle': 4, 'back': 8, 'forward': 16}
-_SIDE = {'xbutton1': 'back', 'xbutton2': 'forward'}
+_SIDE = {'lbutton': 'left', 'rbutton': 'right', 'xbutton1': 'back', 'xbutton2': 'forward'}
 
 
 def _key_data(key):
@@ -85,7 +85,11 @@ class CloudInteraction:
     def _key_identity(key):
         key = str(key).lower()
         return {'escape': 'esc', 'lshift': 'shift', 'lctrl': 'ctrl', 'control': 'ctrl',
-                'lalt': 'alt', 'return': 'enter'}.get(key, key)
+                'lalt': 'alt', 'return': 'enter',
+                'mouse1': 'lbutton', 'mb1': 'lbutton', 'lmb': 'lbutton',
+                'mouse2': 'rbutton', 'mb2': 'rbutton', 'rmb': 'rbutton',
+                'mouse4': 'xbutton1', 'mb4': 'xbutton1', 'x1': 'xbutton1',
+                'mouse5': 'xbutton2', 'mb5': 'xbutton2', 'x2': 'xbutton2'}.get(key, key)
 
     def _key(self, key, down):
         key = self._key_identity(key)

@@ -38,7 +38,7 @@ PANIC_HOTKEY_KEY = '急停热键'
 START_HOTKEY_KEY = '启动热键'
 
 CATEGORIES = [
-    ('base', '基础与模式', ['运行模式', '地图', '扫描方式', '校准策略', '截图后端', '巡航循环次数', '循环完成后自动关机']),
+    ('base', '基础与模式', ['运行模式', '地图', '扫描方式', '校准策略', '截图后端', '巡航循环次数', '循环完成后自动关机', '月卡自动领取时间']),
     ('camera', '镜头与起飞', ['巡航控制方式', '镜头导航方案', '镜头转向灵敏度(像素/度)', '镜头灵敏度在线标定', '镜头转向反向',
                               '镜头转向死区(度)', '镜头单次转向上限(像素)', '停键点按S刹车', '刹车点按时长(秒)',
                               '终点允许小地图确认', '镜头弧线过点', 'A大角快速转向', 'A跟随宽容恢复', 'B大角两阶段转向', 'B预测偏航恢复', 'B实测航迹镜头纠正', PIVOT_TAP_SCALE_CONFIG_KEY, '起飞方式',
@@ -1752,6 +1752,14 @@ class Api:
         return self._mill().status()
 
     def mill_start(self, payload: dict) -> dict:
+        if self.readonly or getattr(self.runtime, 'simulate', True):
+            return {'ok': False, 'error': '只读或演示模式不能启动磨坊生产'}
+        if getattr(self.runtime, 'cloud_game', None):
+            return {'ok': False, 'error': '磨坊生产暂仅支持主桌面模式，请先关闭云游戏'}
+        state = self.runtime.snapshot()
+        if (any(state.get(key) for key in ('preparing', 'running', 'enabled', 'paused', 'recording_active'))
+                or state.get('egg_thief', {}).get('status') in ('preparing', 'running', 'cancelling')):
+            return {'ok': False, 'error': '请先停止当前巡航、刷闪、偷蛋或录制任务，再启动磨坊生产'}
         return self._mill().start(payload)
 
     def mill_stop(self) -> dict:
