@@ -192,6 +192,15 @@ def xy(value):
     return None
 
 
+def _is_daily_scan_bucket(version):
+    """``daily-scan78-v3-units-3.90095`` 这类按天分桶的键。
+
+    桶名里的单位是写入时该地图的标定值；读取时不再拿它当筛选条件，否则换图/调换算/
+    旧版本留下的数据会被整桶丢弃（点位 ID 与世界坐标本身与单位无关）。
+    """
+    return isinstance(version, str) and version.startswith('daily-scan') and '-v3-units-' in version
+
+
 def _is_preflight_trajectory_record(record, evidence_stem=None):
     """准备阶段坐标仅供诊断；兼容旧报告及同名重试帧，不误伤传送后原点。"""
     if record.get('stage') == 'preflight' or record.get('trajectory_eligible') is False:
@@ -2117,21 +2126,22 @@ class ViewerData:
         except Exception:
             return
 
+    def map_units_per_meter(self, mid):
+        """按地图取「单位/米」，与扫描端同源（src.map.terrain.resolve_map_units_per_meter）。
+
+        新芽山谷与弗利斯城邦的底图比例不同，不能用一份全局配置代表两张图。
+        """
+        from src.map.terrain import resolve_map_units_per_meter
+        return float(resolve_map_units_per_meter(mid, self.root))
+
     def units_per_meter(self, report=None, mid=None):
+        # 优先：本次报告自带的实测值；其次：该地图标定值；最后：旧全局配置与默认值。
         config = self._read_json(self.root / 'configs/SpecialKiboScanTask.json', {})
-        map_units = None
-        if mid:
-            try:
-                from src.map.terrain import resolve_map_units_per_meter
-                map_units = resolve_map_units_per_meter(mid, self.root)
-            except Exception:
-                map_units = None
-        cfg_units = config.get('米↔单位换算')
-        # 旧版全局默认 3.2768 不得覆盖按地图标定的真实换算系数（如新芽山谷 3.900952）
-        if (map_units is not None and isinstance(cfg_units, (int, float))
-                and not isinstance(cfg_units, bool) and abs(float(cfg_units) - 3.2768) < 1e-6):
-            cfg_units = None
-        for value in [(report or {}).get('units_per_meter'), cfg_units, map_units, 3.2768]:
+        values = [(report or {}).get('units_per_meter')]
+        if mid is not None:
+            values.append(self.map_units_per_meter(mid))
+        values += [config.get('米↔单位换算'), 3.2768]
+        for value in values:
             if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
                 return value
 
@@ -2161,7 +2171,7 @@ class ViewerData:
             return {'status': 'valid', 'reason': status['reason'], 'path': str(out_path)}
         try:
             info = capture_corridor(base, world_map.world_size, waypoints,
-                                    self.units_per_meter(), out_path)
+                                    self.map_units_per_meter(mid), out_path)
         except (CorridorError, OSError, ValueError, TypeError) as exc:
             return {'status': 'failed', 'reason': str(exc), 'path': str(out_path)}
         return {'status': 'captured', 'captured_from': status['status'],
@@ -2594,13 +2604,13 @@ class ViewerData:
         if kind == 'sightings':
             snapshot = self._live_discoveries(mid)
             hidden = self.dismissals.dismissed('sightings')
-            return (mid, self.units_per_meter(), frozenset(hidden),
+            return (mid, self.map_units_per_meter(mid), frozenset(hidden),
                     self._live_sig(snapshot, 'sightings'),
                     self._stat_sig(os.path.join('special_icons', 'sightings.json'), 'weak_signals.json',
                                    os.path.join('special_icons', 'classifications.json'), 'summary.json'))
         if kind == 'eggs':
             self.maps[mid]
-            default_units = self.units_per_meter() or 3.2768
+            default_units = self.map_units_per_meter(mid) or 3.2768
             snapshot = self._live_discoveries(mid)
             hidden_eggs = self.dismissals.dismissed('eggs')
             vanished_p = self.root / 'special_kibo_outputs' / 'egg_vanished.json'
@@ -2793,11 +2803,12 @@ class ViewerData:
         result['history'] = {day: sum(len(s.get('confirmed', {})) for s in maps.get(mid, {}).values())
                              for day, maps in histories.items()}
         confirmed = {}
-        current_units = self.units_per_meter(mid=mid)
+        current_units = self.map_units_per_meter(mid)
         current_version = f'daily-scan45-v3-units-{current_units:g}'
-        units_suffix = f'-v3-units-{current_units:g}'
+        # 已访问记录以点位 ID + 世界坐标为准，与“尺子”无关：同图同日的 v3 桶整桶合并，
+        # 不再要求桶名后缀等于当前换算值（换图、调换算、旧版本数据都能正常显示）。
         for version, day_state in histories.get(today, {}).get(mid, {}).items():
-            if version == current_version or (isinstance(version, str) and version.startswith('daily-scan') and version.endswith(units_suffix)):
+            if _is_daily_scan_bucket(version):
                 confirmed.update(day_state.get('confirmed', {}))
         result['visited'] = confirmed
         result['visited_version'] = current_version
@@ -2918,7 +2929,7 @@ class ViewerData:
         """Original tracks with source-specific gates; never mutate history."""
         m = self.maps[mid]
         out = []
-        default_units = self.units_per_meter()
+        default_units = self.map_units_per_meter(mid)
         for path, data, rows, live in self._discovery_sources(mid, 'sightings', run_id=run_id, snapshot=snapshot):
             try:
                 if not isinstance(data, dict) or data.get('map_id') not in self._map_names.get(mid, (mid, m.name)):
@@ -2987,7 +2998,7 @@ class ViewerData:
             return []
         names = set(self._map_names.get(mid, (mid,)))
         now_cycle = kibo_cycle_start(time.time())
-        units = self.units_per_meter()
+        units = self.map_units_per_meter(mid)
         merge_u = 15.0 * float(units or 3.2768)
         items = []
         try:
@@ -3082,7 +3093,7 @@ class ViewerData:
         """
         snapshot = self._live_discoveries(mid, snapshot=snapshot)
         hidden = self.dismissals.dismissed('sightings')
-        sig = (mid, self.units_per_meter(), frozenset(hidden),
+        sig = (mid, self.map_units_per_meter(mid), frozenset(hidden),
                self._live_sig(snapshot, 'sightings'),
                self._stat_sig(os.path.join('special_icons', 'sightings.json'), 'weak_signals.json',
                               os.path.join('special_icons', 'classifications.json'), 'summary.json'))
@@ -3130,7 +3141,7 @@ class ViewerData:
         review sidecar can authorize only its exact run/ref/fingerprint anchors.
         """
         m = self.maps[mid]
-        default_units = self.units_per_meter() or 3.2768
+        default_units = self.map_units_per_meter(mid) or 3.2768
         snapshot = self._live_discoveries(mid)
         hidden_eggs = self.dismissals.dismissed('eggs')
         vanished_p = self.root / 'special_kibo_outputs' / 'egg_vanished.json'
