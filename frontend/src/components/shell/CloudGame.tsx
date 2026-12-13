@@ -4,13 +4,15 @@ import { ArrowLeft, Cloud, Monitor } from 'lucide-react'
 import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { useEngine } from '@/stores/engine'
+import { useUi } from '@/stores/ui'
 import { cn } from '@/lib/utils'
 
 const queryKey = ['cloud-game']
 
 export function CloudGame() {
   const client = useQueryClient()
-  const [expanded, setExpanded] = useState(false)
+  const expanded = useUi((s) => s.cloudExpanded)
+  const setExpanded = useUi((s) => s.setCloudExpanded)
   const [layoutError, setLayoutError] = useState(false)
   const surface = useRef<HTMLDivElement>(null)
   const layouts = useRef(Promise.resolve())
@@ -22,6 +24,7 @@ export function CloudGame() {
     refetchIntervalInBackground: true,
     retry: false,
   })
+  const wasBusyRef = useRef(false)
   const command = useMutation({
     mutationFn: (action: 'open' | 'close') => api.cloudCommand(action),
     async onSuccess(data) {
@@ -32,6 +35,14 @@ export function CloudGame() {
   })
   const game = status.data
   const visible = expanded && !!game?.active
+
+  useEffect(() => {
+    const isBusy = Boolean(busy)
+    if (isBusy && !wasBusyRef.current && expanded) {
+      setExpanded(false)
+    }
+    wasBusyRef.current = isBusy
+  }, [busy, expanded, setExpanded])
 
   useEffect(() => {
     void client.invalidateQueries({ queryKey: ['gates'] })
@@ -71,21 +82,21 @@ export function CloudGame() {
   const error = command.error?.message || status.error?.message || (layoutError && '显示区域同步失败，请重新展开')
   return (
     <>
-      <button
-        className="mr-2 flex h-6 items-center gap-2 rounded-lg px-3 hover:bg-background disabled:opacity-50"
-        disabled={command.isPending || status.isPending}
-        aria-expanded={visible}
-        title={game?.active ? '展开或收起云游戏，保持串流连接' : '切换到内嵌云游戏'}
-        onClick={() => game?.active ? setExpanded(!expanded) : command.mutate('open')}
-      >
-        <Cloud className="size-4" />
-        {game?.active ? (
+      {game?.active && (
+        <button
+          className="mr-2 flex h-6 items-center gap-2 rounded-lg px-3 hover:bg-background disabled:opacity-50"
+          disabled={command.isPending || status.isPending}
+          aria-expanded={visible}
+          title="展开或收起云游戏，保持串流连接"
+          onClick={() => setExpanded(!expanded)}
+        >
+          <Cloud className="size-4" />
           <span role={game.state === 'login' ? 'alert' : 'status'} className={cn('flex items-center gap-2', !game.ready && 'text-warning')}>
             <span className={cn('size-1.5 rounded-full', game.ready ? 'bg-primary' : 'bg-warning')} />
             {game.message}
           </span>
-        ) : '云游戏'}
-      </button>
+        </button>
+      )}
       {error && <span role="alert" className="mr-2 text-destructive">{error}</span>}
       {visible && game && (
         <section aria-label="云游戏" className="fixed inset-x-2 bottom-2 top-8 z-[900] flex flex-col rounded-2xl border bg-background shadow-xl">
@@ -96,7 +107,9 @@ export function CloudGame() {
             <div className="flex-1">
               <h2 className="text-sm font-semibold">云·蓝色星原</h2>
               <p className="text-muted-foreground">
-                {game.ready ? `${game.width} × ${game.height} · 进入游戏世界后，返回工作台开始巡航或开启常驻扫描` : game.message}
+                {busy
+                  ? '脚本运行中，请勿点击或移动鼠标以免干扰自动操作'
+                  : (game.ready ? `${game.width} × ${game.height} · 进入游戏世界后，返回工作台开始巡航或开启常驻扫描` : game.message)}
               </p>
             </div>
             <Button

@@ -343,11 +343,17 @@ export function samePatrol(plan: ActivePatrolPlan, value?: Partial<PatrolIdentit
 
 /** 增量查询缓存可能还留着上轮或同轮上一条路线，不能把它当当前路段。 */
 export function currentPatrolObservations(view: ObservationView | null, plan: ActivePatrolPlan | null): ObservationView | null {
-  if (!plan || !view || view.run_id !== plan.run_id || view.map_id !== plan.map_id || view.state === 'unavailable') return null
+  if (!view || view.state === 'unavailable') return null
+  if (!plan) {
+    return view.state === 'running' || view.state === 'paused' || view.state === 'stale' ? view : null
+  }
+  if (view.run_id !== plan.run_id || view.map_id !== plan.map_id) return null
   const points: TrajectoryPoint[] = []
   let gap = false, native = false, estimated = false
   for (const point of view.points) {
-    if (!samePatrol(plan, point)) { gap = true; continue }
+    const sameRunAndMap = point.run_id === plan.run_id && point.map_id === plan.map_id
+    const routeMismatch = typeof point.route_id === 'string' && point.route_id !== '' && point.route_id !== plan.route_id
+    if (!sameRunAndMap || routeMismatch) { gap = true; continue }
     points.push(gap && !point.break_before ? { ...point, break_before: true } : point)
     gap = false
     native ||= point.kind === 'input_track_fix'

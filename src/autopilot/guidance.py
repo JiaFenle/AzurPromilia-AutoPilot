@@ -195,10 +195,10 @@ def stop_distance(cfg: GuidanceConfig, speed: float, *, brake: bool) -> float:
         base = speed * (cfg.latency_s + 0.5 * cfg.brake_s + 0.05)
         units = max(float(getattr(cfg, "units", 3.2768) or 3.2768), 1e-6)
         v_mps = max(0.0, float(speed)) / units
-        if v_mps <= 6.0:
+        if v_mps <= 8.0:
             return base
-        excess = v_mps - 6.0
-        high_speed_extra_m = 4.5 + 0.90 * excess + 0.14 * excess * excess
+        excess = v_mps - 8.0
+        high_speed_extra_m = 1.5 + 0.45 * excess + 0.05 * excess * excess
         return base + high_speed_extra_m * units
     return speed * (cfg.latency_s + cfg.coast_tau)
 

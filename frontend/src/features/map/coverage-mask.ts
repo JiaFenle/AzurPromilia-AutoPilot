@@ -53,6 +53,7 @@ export function paintCoverage(
   scale: number,
   ratio = 1,
   visible: Record<string, boolean> = {},
+  options?: { preserveOutput?: boolean; preserveMask?: boolean; skipBorder?: boolean },
 ) {
   const width = output.width,
     height = output.height
@@ -65,7 +66,7 @@ export function paintCoverage(
     color = tint.getContext('2d')
   if (!target || !context || !color) return
   target.setTransform(1, 0, 0, 1, 0, 0)
-  target.clearRect(0, 0, width, height)
+  if (!options?.preserveOutput) target.clearRect(0, 0, width, height)
   const clip = (ctx: CanvasRenderingContext2D) => {
     const ringPath = (ring: [number, number][]) => {
       ring.forEach(([x, y], index) => {
@@ -99,7 +100,7 @@ export function paintCoverage(
     const radius = spec.radius * scale
     if (!Number.isFinite(radius) || radius <= 0) continue
     context.setTransform(1, 0, 0, 1, 0, 0)
-    context.clearRect(0, 0, width, height)
+    if (!options?.preserveMask) context.clearRect(0, 0, width, height)
     context.save()
     context.scale(ratio, ratio)
     clip(context)
@@ -263,6 +264,7 @@ export function paintCoverage(
     color.fillRect(0, 0, width, height)
     target.globalAlpha = 0.25
     target.drawImage(tint, 0, 0)
+    if (options?.skipBorder) continue
     // 从并集遮罩求一像素外缘；不会重新描出每段或自交内部边。
     color.globalCompositeOperation = 'source-over'
     color.clearRect(0, 0, width, height)

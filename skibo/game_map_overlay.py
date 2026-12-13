@@ -139,9 +139,10 @@ class MapRegistration:
 
 
 class GameMapOverlay:
-    def __init__(self, root, url, *, enabled: bool = True):
+    def __init__(self, root, url, *, enabled: bool = True, busy_fn=None):
         self.root, self.url = root, url
         self._enabled = bool(enabled)
+        self._busy_fn = busy_fn
         self.stopped = threading.Event()
         self.current: MapView | None = None
         self._missing_since = None
@@ -202,7 +203,13 @@ class GameMapOverlay:
                 if self.stopped.wait(.24 if self.current else interval):
                     break
                 try:
-                    if not self._enabled:
+                    busy = False
+                    if self._busy_fn is not None:
+                        try:
+                            busy = bool(self._busy_fn())
+                        except Exception:
+                            busy = False
+                    if not self._enabled or busy:
                         self._missing_since = None
                         if self.current is not None:
                             self.current = None
