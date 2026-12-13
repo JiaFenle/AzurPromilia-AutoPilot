@@ -70,6 +70,10 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   const [preparing, setPreparing] = useState(false)
   const followPending = useRecordedFollowPending()
   const flightMode: PatrolFlightMode = resolvePatrolFlightMode(routeItem?.value, storedRoutes)
+  const [forceOn, setForceOn] = useState(false)
+  const [rounds, setRounds] = useState('0')
+  const canForce = purpose === 'patrol' && flightMode !== 'recorded_follow' && mode.kind !== 'demo'
+  const forcedRounds = canForce && forceOn ? Number(rounds || '1') : undefined
   const locked = active || preparing || followPending
   const quickScanDisabled = locked || readonly || configPending || !quickScan
   const conversionProblem = conversion?.converting ? '正在切换为航线巡航，请稍候' : (conversion?.error ?? '')
@@ -136,7 +140,9 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
               </div>
             </>
           )}
-          <PatrolLoopControl locked={locked || readonly} />
+          <PatrolLoopControl locked={locked || readonly} force={canForce ? {
+            enabled: forceOn, toggle: setForceOn, rounds, setRounds,
+          } : undefined} />
           <div className="min-w-0">
             <div className="flex items-center justify-between gap-3">
               <span className="flex min-w-0 items-center gap-1.5">
@@ -171,7 +177,7 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
     <Panel
       showCollapse={false}
       footer={
-        <ActionBar conversionProblem={conversionProblem} preparing={preparing} followPending={followPending}
+        <ActionBar forcedRounds={forcedRounds} conversionProblem={conversionProblem} preparing={preparing} followPending={followPending}
           flightMode={flightMode} onPreparingChange={setPreparing} settings={settings} />
       }
     >
@@ -334,7 +340,10 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
   )
 }
 
-function PatrolLoopControl({ locked }: { locked: boolean }) {
+function PatrolLoopControl({ locked, force }: {
+  locked: boolean
+  force?: { enabled: boolean; toggle: (v: boolean) => void; rounds: string; setRounds: (v: string) => void }
+}) {
   const loopItem = useConfigItem('巡航循环次数')
   const shutdownItem = useConfigItem('循环完成后自动关机')
   const write = useConfigSet()
@@ -348,7 +357,10 @@ function PatrolLoopControl({ locked }: { locked: boolean }) {
     if (current > 1) setCustomVal(String(current))
   }, [current])
 
-  const disabled = locked || configPending || !loopItem
+  const activeLoop = useEngine((s) => s.snapshot.patrol_loop)
+  const forced = !!force && (force.enabled || !!activeLoop)
+  const infinite = forced ? (activeLoop?.total ?? Number(force?.rounds || '1')) === 0 : mode === 'infinite'
+  const disabled = locked || configPending || !loopItem || forced
   const commit = (next: number) => {
     const clamped = Math.max(0, Math.min(999, Math.trunc(next)))
     if (clamped === current || disabled) return
@@ -357,8 +369,33 @@ function PatrolLoopControl({ locked }: { locked: boolean }) {
 
   return (
     <div className="min-w-0">
+      {force && (
+        <div className="mb-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium">巡航循环</span>
+            <Button size="sm" variant={forced ? 'default' : 'outline'} aria-pressed={forced}
+              disabled={locked || configPending} onClick={() => force.toggle(!forced)}>
+              强制自动循环{forced ? ' · 已开启' : ''}
+            </Button>
+          </div>
+          {forced && <>
+            <label className="flex items-center justify-between text-xs">
+              强制循环轮数（0 为无限）
+              <input type="number" aria-label="强制循环轮数" min={0} max={999} disabled={locked}
+                className="h-7 w-20 rounded-md border border-border bg-background px-2 text-right font-mono"
+                value={activeLoop?.total ?? force.rounds}
+                onChange={e => {
+                  const v = e.target.value
+                  if (/^\d{0,3}$/.test(v)) force.setRounds(v === '' ? '' : String(Number(v)))
+                }}
+                onBlur={() => force.setRounds(force.rounds || '1')} />
+            </label>
+            <p className="text-[11px] text-muted-foreground">每轮结束或报错后等 5 秒从头开始，失败也计一轮。停止或急停可取消。</p>
+          </>}
+        </div>
+      )}
       <div className="flex items-center justify-between gap-3">
-        <span className="whitespace-nowrap text-xs font-medium text-foreground">巡航循环</span>
+        <span className="whitespace-nowrap text-xs font-medium text-foreground">{force ? '常规模式' : '巡航循环'}</span>
         <Segmented
           compact
           aria-label="巡航循环模式"
@@ -376,7 +413,7 @@ function PatrolLoopControl({ locked }: { locked: boolean }) {
           }}
         />
       </div>
-      {mode === 'custom' && (
+      {!forced && mode === 'custom' && (
         <div className="mt-2.5 flex items-center justify-between gap-3">
           <span className="whitespace-nowrap text-xs font-medium text-foreground">连续执行轮数（含跨图往返）</span>
           <div className="relative flex items-center">
@@ -405,15 +442,15 @@ function PatrolLoopControl({ locked }: { locked: boolean }) {
           </div>
         </div>
       )}
-      {mode === 'infinite' ? (
+      {infinite ? (
         <p className="mt-1.5 text-[11px] text-muted-foreground">
-          跑完当前图或跨图队列后将自动往返循环，直到手动停止或触发急停热键。
+          无限循环期间不会自动关机。点击停止或使用急停热键可结束循环。
         </p>
       ) : (
         <label className="mt-2.5 flex cursor-pointer items-center justify-between gap-3">
           <span>
-            <span className="block text-xs font-medium text-foreground">完成后自动关机</span>
-            <span className="text-[11px] text-muted-foreground">跑完设定轮数后倒计时 30 秒关机（可随时停止取消）</span>
+            <span className="block text-xs font-medium text-foreground">巡航结束后自动关机</span>
+            <span className="text-[11px] text-muted-foreground">{forced ? '最后一轮结束后倒计时 30 秒，失败也计一轮。' : '正常结束或因报错提前终止时，倒计时 30 秒。'}停止或急停可取消。</span>
           </span>
           <Checkbox
             aria-label="循环完成后自动关机"
@@ -551,6 +588,7 @@ function startNoticeScope(token: string, recovery?: ReturnType<typeof patrolReco
 }
 
 function ActionBar({
+  forcedRounds,
   conversionProblem,
   preparing,
   followPending,
@@ -558,6 +596,7 @@ function ActionBar({
   onPreparingChange,
   settings,
 }: {
+  forcedRounds?: number
   conversionProblem: string
   preparing: boolean
   followPending: boolean
@@ -771,7 +810,9 @@ function ActionBar({
       }
       phase = retry ? '恢复失败' : '启动失败'
       const recoveryToken = retry?.recovery?.token
-      await cmd.mutateAsync(recoveryToken || current.perceptionFingerprint ? {
+      const force = !retry && forcedRounds !== undefined
+      await cmd.mutateAsync(force || recoveryToken || current.perceptionFingerprint ? {
+        ...(force ? { forced_rounds: forcedRounds } : {}),
         action: 'start',
         ...(current.perceptionFingerprint ? { expected_perception: current.perceptionFingerprint } : {}),
         ...(recoveryToken ? { recovery_token: recoveryToken } : {}),
@@ -801,7 +842,15 @@ function ActionBar({
       <div className="flex flex-col gap-2">
         <div className="flex gap-2">
           <div className="grid flex-1 grid-cols-2 gap-2">
-            {snapshot.paused ? (
+            {snapshot.patrol_loop && <p className="col-span-2 text-xs text-primary">
+              强制自动循环 · 第 {snapshot.patrol_loop.round} / {snapshot.patrol_loop.total || '∞'} 轮
+              {snapshot.patrol_loop.waiting && ' · 等待重新开始'}
+            </p>}
+            {snapshot.shutdown_remaining != null ? (
+              <p role="status" className="self-center text-sm font-medium text-destructive">
+                {snapshot.shutdown_remaining > 0 ? `${snapshot.shutdown_remaining} 秒后请求关机` : '正在请求关机…'}
+              </p>
+            ) : snapshot.paused ? (
               <Button size="lg" disabled={busy} onClick={() => cmd.mutate('resume')}>
                 <Play /> 继续
               </Button>
@@ -810,7 +859,7 @@ function ActionBar({
                 <Pause /> 暂停
               </Button>
             ) : (
-              <p className="text-xs text-muted-foreground">{snapshot.preparing ? '正在校验并准备任务，可随时停止…' : '任务已启用，等待引擎执行…'}</p>
+              <p className="text-xs text-muted-foreground">{snapshot.patrol_loop?.waiting ? '即将从头开始' : snapshot.preparing ? '正在校验并准备任务，可随时停止…' : '任务已启用，等待引擎执行…'}</p>
             )}
             <Button
               size="lg"
@@ -819,7 +868,7 @@ function ActionBar({
               disabled={busy}
               onClick={() => cmd.mutate('stop')}
             >
-              <Square /> 停止
+              <Square /> {snapshot.shutdown_remaining != null ? '取消关机' : '停止'}
             </Button>
           </div>
           {settings}
@@ -855,7 +904,7 @@ function ActionBar({
             </span>
           )}
           <span className="flex items-center justify-center gap-2 whitespace-nowrap">
-            <Play /> {state.mode.startLabel}
+            <Play /> {forcedRounds !== undefined ? '开始强制循环' : state.mode.startLabel}
           </span>
         </Button>
         {canRecover && <Button

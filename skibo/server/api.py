@@ -1055,7 +1055,7 @@ class Api:
             state = self.runtime.snapshot()
         except Exception:
             return '无法确认任务状态，请稍后重试配置修改'
-        if any(state.get(key) for key in ('enabled', 'running', 'paused', 'preparing')):
+        if any(state.get(key) for key in ('enabled', 'running', 'paused', 'preparing', 'patrol_loop')):
             return '任务已启用，请停止后修改配置或恢复默认'
         return None
 
@@ -2560,9 +2560,21 @@ class Api:
         service = getattr(self, '_resource_setup', None)
         return service is not None and service.status()['status'] in ('running', 'cancelling')
 
-    def command(self, action: str, *, allowed=None, expected_perception=None, recovery_token=None,
+    def command(self, action: str, *, forced_rounds=None, _loop=None, allowed=None, expected_perception=None, recovery_token=None,
                 mode=None, map_id=None, route_id=None, launch_token=None,
                 expected_patrol: tuple[str, list[str]] | None = None, egg_thief=None) -> dict:
+        if forced_rounds is not None:
+            from skibo.patrol_loop import PatrolLoop
+            if (action != 'start' or self.readonly or type(forced_rounds) is not int or not 0 <= forced_rounds <= 999
+                    or any(v is not None for v in (recovery_token, mode, map_id, route_id, launch_token, expected_patrol, egg_thief))
+                    or not hasattr(self.runtime, 'release_patrol_loop')):
+                return {'ok': False, 'error': '强制自动循环仅支持普通巡航'}
+            current = self.runtime.start_guard(allowed)
+            loop = PatrolLoop(forced_rounds, current,
+                              lambda owner: self.command('start', allowed=current, _loop=owner,
+                                                         expected_perception=expected_perception),
+                              self.runtime.release_patrol_loop)
+            return loop.start()
         if egg_thief is not None and (action != 'start' or self.readonly
                 or any(value is not None for value in (mode, map_id, route_id, launch_token, recovery_token, expected_patrol))):
             return {'ok': False, 'error': '偷蛋计划只能独立启动，且不能在只读会话执行'}
@@ -2607,6 +2619,8 @@ class Api:
                     parameters = signature(fn).parameters
                     if 'guard' in parameters:
                         deferred_start = {'guard': allowed}
+                        if _loop is not None:
+                            deferred_start['patrol_loop'] = _loop
                         if perception_snapshot is not None and 'perception_snapshot' in parameters:
                             deferred_start['perception_snapshot'] = perception_snapshot
                         if egg_thief is not None:
@@ -2658,6 +2672,14 @@ class Api:
                     start_state = self.runtime.snapshot()
                     task = self._task()
                     current = deepcopy(self._current_config(task, getattr(task, 'default_config', {}))) if task else None
+                    if _loop is not None:
+                        if not current or current.get('运行模式') != '全地图巡航' or current.get('扫描方式') not in ('航点位巡航', '航线巡航'):
+                            raise ValueError('强制自动循环仅支持普通巡航')
+                        mid, _ = self._resolve_task_map(current['地图'])
+                        for selected, ids in self._merged_route_selections(current, mid).items():
+                            routes = self._vd().route_store_state(selected)['routes']
+                            if any(r['id'] in ids and (r.get('farm_profile') is not None or r.get('route_kind') == 'farm') for r in routes):
+                                raise ValueError('刷闪航线不支持强制自动循环')
                     if expected_patrol is not None:
                         if current is None:
                             raise ValueError('任务元数据未就绪')

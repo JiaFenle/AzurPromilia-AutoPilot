@@ -124,6 +124,7 @@ class EngineRuntime:
         self._actions = deque()
         self._start_generation = 0
         self._pending_starts = set()
+        self._patrol_loop = None
         self._egg_thief_run = None
         self._recording_lease = None
         self._manual_lease = None
@@ -274,7 +275,7 @@ class EngineRuntime:
             if (not callable(cancel) or self._shutting_down or self.simulate or task is None or runner is None
                     or getattr(task, 'metadata_only', False) or self._manual_lease is not None
                     or self._recording_lease is not None or self._observation_handoffs
-                    or self._pending_starts or self._actions or self._action_thread is not None
+                    or self._patrol_loop is not None or self._pending_starts or self._actions or self._action_thread is not None
                     or task.enabled or task.paused or getattr(task, '_perception_preparing', False)
                     or getattr(runner, 'stopping', False) or getattr(runner, 'cleanup_error', None)
                     or (worker is not None and worker.is_alive())):
@@ -360,7 +361,7 @@ class EngineRuntime:
             if (not callable(cancel) or self._shutting_down or task is None or runner is None
                     or getattr(task, 'metadata_only', False) or self._recording_lease is not None
                     or self._manual_lease is not None
-                    or self._pending_starts or self._actions or self._action_thread is not None
+                    or self._patrol_loop is not None or self._pending_starts or self._actions or self._action_thread is not None
                     or task.enabled or task.paused or getattr(task, '_perception_preparing', False)
                     or getattr(runner, 'stopping', False) or getattr(runner, 'cleanup_error', None)
                     or (worker is not None and worker.is_alive())):
@@ -415,7 +416,20 @@ class EngineRuntime:
         task.validate_patrol_recovery(launch.candidate, current)
         return launch
 
-    def start(self, *, guard=None, perception_snapshot=None, recovery=None, recorded_follow=None, egg_thief=None):
+    def _commit_patrol_shutdown(self, loop):
+        from skibo.patrol_loop import request_shutdown
+
+        # Stop, panic and application exit invalidate ownership under this same lock.
+        with self._lock:
+            if self._patrol_loop is loop and not self._shutting_down:
+                request_shutdown()
+
+    def release_patrol_loop(self, loop):
+        with self._lock:
+            if self._patrol_loop is loop:
+                self._patrol_loop = None
+
+    def start(self, *, patrol_loop=None, guard=None, perception_snapshot=None, recovery=None, recorded_follow=None, egg_thief=None):
         if egg_thief is not None:
             from src.map.egg_thief_plan import SUPPORTED_MAPS
             if (recovery is not None or recorded_follow is not None or not callable(guard)
@@ -434,10 +448,10 @@ class EngineRuntime:
         with self._observation_handoff():
             if not current():
                 return False
-            return self._start_after_observation(guard=current, perception_snapshot=perception_snapshot,
+            return self._start_after_observation(patrol_loop=patrol_loop, guard=current, perception_snapshot=perception_snapshot,
                                                  recovery=recovery, recorded_follow=recorded_follow, egg_thief=egg_thief)
 
-    def _start_after_observation(self, *, guard=None, perception_snapshot=None, recovery=None, recorded_follow=None,
+    def _start_after_observation(self, *, patrol_loop=None, guard=None, perception_snapshot=None, recovery=None, recorded_follow=None,
                                  egg_thief=None):
         """先登记准备状态，再锁外验证感知选择；模型初始化留给 task.run。"""
         with self._lock:
@@ -451,6 +465,10 @@ class EngineRuntime:
                 raise RuntimeError('坐标观察尚未完成清理，不能开始巡航')
             if self.runner is None or self.task is None or self.simulate or getattr(self.task, 'metadata_only', False):
                 raise RuntimeError(self._boot_error or self._waiting_for_map or '真实任务尚未初始化完成，不能启动')
+            if self._patrol_loop is not None and self._patrol_loop is not patrol_loop:
+                raise RuntimeError('请先停止当前巡航或取消自动关机')
+            if patrol_loop is not None and (self.task.enabled or self.task.paused or not patrol_loop.current()):
+                raise RuntimeError('巡航已启动或已取消')
             if self._pending_starts or getattr(self.task, '_perception_preparing', False):
                 raise RuntimeError('任务正在准备启动，请等待完成或先停止')
             if recovery is not None and self._recovery_pending()[:1] != (recovery.candidate,):
@@ -465,9 +483,16 @@ class EngineRuntime:
             generation = self._start_generation
             token = object()
             self._pending_starts.add(token)
+            self._patrol_loop = patrol_loop
             self._egg_thief_run = egg_thief
             task, runner = self.task, self.runner
             resuming = bool(task.enabled and task.paused)
+            cfg = getattr(task, 'config', {})
+            shutdown_enabled = (not resuming and egg_thief is None and recorded_follow is None
+                                and recovery is None and cfg.get('循环完成后自动关机') is True
+                                and cfg.get('运行模式') == '全地图巡航'
+                                and cfg.get('扫描方式') in ('航点位巡航', '航线巡航'))
+            regular_total = cfg.get('巡航循环次数', 1)
 
         handed_off = False
 
@@ -483,6 +508,21 @@ class EngineRuntime:
         def finished():
             with self._lock:
                 self._pending_starts.discard(token)
+                if patrol_loop is not None:
+                    patrol_loop.worker = runner.thread if handed_off else None
+                    if handed_off and patrol_loop.number == 1 and shutdown_enabled and patrol_loop.total:
+                        patrol_loop.shutdown = self._commit_patrol_shutdown
+                    patrol_loop.ready.set()
+                elif (handed_off and shutdown_enabled and type(regular_total) is int and regular_total > 0
+                      and generation == self._start_generation and not self._shutting_down):
+                    from skibo.patrol_loop import PatrolLoop
+
+                    current = self.start_guard()
+                    batch = PatrolLoop(1, lambda: current() and not getattr(task, '_shiny_stop_all', False),
+                                       None, self.release_patrol_loop)
+                    batch.shutdown = self._commit_patrol_shutdown
+                    self._patrol_loop = batch
+                    batch.watch_batch(runner.thread)
             if egg_thief is not None and not handed_off:
                 finish_egg_run(egg_thief, 'cancelled' if egg_thief.cancel_event.is_set() else 'failed',
                                '启动已取消' if egg_thief.cancel_event.is_set() else '引擎未完成任务启动，请检查日志')
@@ -547,6 +587,7 @@ class EngineRuntime:
                         # 只在任务接管前交付，排队/被取消的请求不能污染下一次普通巡航。
                         task._recorded_follow_once = recorded_follow
                         task._egg_thief_once = egg_thief
+                        task._forced_patrol_round = patrol_loop is not None
                     started = False
                     try:
                         started = runner.start()
@@ -623,6 +664,7 @@ class EngineRuntime:
             if egg_run is not None:
                 egg_run.cancel_event.set()
             self._start_generation += 1
+            self._patrol_loop = None
             recording = self._recording_lease
             manual = self._manual_lease
         try:
@@ -708,7 +750,8 @@ class EngineRuntime:
             if egg_run is not None:
                 egg_run.cancel_event.set()
             self._start_generation += 1
-            pending = bool(self._pending_starts)
+            pending = bool(self._pending_starts or self._patrol_loop)
+            self._patrol_loop = None
             runner, task = self.runner, self.task
             recording = self._recording_lease
             manual = self._manual_lease
@@ -740,6 +783,7 @@ class EngineRuntime:
                 egg_run.cancel_event.set()
             self._shutting_down = True
             self._start_generation += 1
+            self._patrol_loop = None
             self._actions.clear()
             self._pending_starts.clear()
             worker = self._action_thread
@@ -856,6 +900,16 @@ class EngineRuntime:
             phase = '待机'
         state = {'phase': phase, 'running': running, 'paused': paused, 'enabled': enabled,
                  'recording_active': recording, 'preparing': preparing, 'info': info, 'elapsed': self.elapsed(), 'boot_error': self._boot_error or ''}
+        loop = getattr(self, '_patrol_loop', None)
+        if loop is not None:
+            if loop.launch is not None:
+                state['patrol_loop'] = loop.snapshot()
+            remaining = loop.shutdown_remaining
+            if remaining is not None:
+                state['shutdown_remaining'] = remaining
+                state['phase'] = '自动关机倒计时'
+                state['preparing'] = True
+                info['自动关机'] = f'{remaining} 秒后请求关机（停止可取消）'
         egg_run = getattr(self, '_egg_thief_run', None)
         if egg_run is not None:
             state['egg_thief'] = egg_run.snapshot()
