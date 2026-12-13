@@ -425,7 +425,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "米↔单位换算": 3.2768,
             "_速度增益(实测)": 1.00,
             "饱食度采样间隔(秒)": 0.5,
-            "速度采样间隔(秒)": 10.0,
+            "速度采样间隔(秒)": 3.0,
             "TP落地朝向覆盖": {},
             "起飞方式": "连续跳跃",
             "_起飞方式已确认": True,
@@ -5597,6 +5597,8 @@ class SpecialKiboScanTask(BaseGameTask):
 
     SPEED_REFERENCE_SCHEMA_VERSION = 2
     SPEED_REFERENCE_MAX_AGE_DAYS = 7
+    HUD_SPEED_SPRINT_SUPPRESS_S = 3.0
+    HUD_SPEED_MAX_DEVIATION_RATIO = 0.16
 
     def _note_measured_speed(
         self,
@@ -5609,7 +5611,7 @@ class SpecialKiboScanTask(BaseGameTask):
         steady_cruise=None,
         satiety_level=None,
     ):
-        """记录本轮 HUD 速度观测，并在满足独立稳态平飞门禁（≥3 个不同原生帧、排除暴跌/尖峰）时原子落盘缓存。"""
+        """记录本轮 HUD 速度观测，并在满足独立稳态平飞门禁（≥3 个不同原生帧、排除 ±16% 异常跳变与偶发蹭障降速）时原子落盘缓存。"""
         if report is None:
             report = self._first_report
         if (type(measured) not in (int, float) or not 0 < measured <= 9999
@@ -5624,6 +5626,7 @@ class SpecialKiboScanTask(BaseGameTask):
             self._hud_speed_rep_key = rep_key
             self._hud_seen_frame_keys = set()
             self._hud_eligible_samples = []
+            self._hud_rejected_streak = []
             self._hud_speed_confirmed = None
 
         diag = report.setdefault("hud_speed_diagnostics", [])
@@ -5639,7 +5642,10 @@ class SpecialKiboScanTask(BaseGameTask):
                 del diag[:-40]
 
         val = int(round(measured))
-        if airborne is False:
+        last_sprint_at = float(getattr(self, "_patrol_last_sprint_at", -1e9) or -1e9)
+        if (time.monotonic() - last_sprint_at) < self.HUD_SPEED_SPRINT_SUPPRESS_S:
+            _log_diag(False, "sprint_cooldown_3s")
+        elif airborne is False:
             _log_diag(False, "not_airborne")
         elif steady_cruise is False:
             _log_diag(False, "not_steady_cruise")
@@ -5660,14 +5666,35 @@ class SpecialKiboScanTask(BaseGameTask):
                     self._hud_seen_frame_keys.add(dedup_key)
                 anchor = self._hud_speed_confirmed
                 if anchor is None and self._hud_eligible_samples:
-                    anchor = self._hud_eligible_samples[0]
-                if anchor is not None and val < anchor * 0.55:
-                    _log_diag(False, "suspect_low")
-                elif anchor is not None and val > anchor * 1.20:
-                    _log_diag(False, "suspect_high")
+                    s_el = sorted(self._hud_eligible_samples)
+                    anchor = s_el[len(s_el) // 2]
+                max_dev = self.HUD_SPEED_MAX_DEVIATION_RATIO
+                reanchored = False
+                if anchor is not None and (val < anchor * (1.0 - max_dev) or val > anchor * (1.0 + max_dev)):
+                    # 防止首个异常帧永久锁死锚点：仅当未确认且连续 3 帧自洽（4% 内）时才允许重锚。
+                    streak = getattr(self, "_hud_rejected_streak", [])
+                    streak.append(val)
+                    if len(streak) > 4:
+                        del streak[:-4]
+                    self._hud_rejected_streak = streak
+                    if self._hud_speed_confirmed is None and len(streak) >= 3:
+                        tri = sorted(streak[-3:])
+                        mid = tri[1]
+                        if tri[2] - tri[0] <= max(18, int(round(mid * 0.04))):
+                            self._hud_eligible_samples = list(streak[-3:])
+                            self._hud_rejected_streak = []
+                            reanchored = True
+                    if not reanchored:
+                        _log_diag(False, "suspect_low_16pct" if val < anchor else "suspect_high_16pct")
+                        val = None
                 else:
-                    self._hud_eligible_samples.append(val)
-                    window = self._hud_eligible_samples[-5:]
+                    self._hud_rejected_streak = []
+                if val is not None:
+                    if not reanchored:
+                        self._hud_eligible_samples.append(val)
+                    # 取最近 7 帧合格样本里最高的一组 ≥3 帧自洽簇中位数：
+                    # 既能过滤轻微蹭障导致的 1~2 帧降速，也能跟随变速坐骑 30s 内升到最大速。
+                    window = self._hud_eligible_samples[-7:]
                     confirmed_val = None
                     confirmed_spread = None
                     if len(window) >= 3:
@@ -5675,12 +5702,26 @@ class SpecialKiboScanTask(BaseGameTask):
                         for i in range(len(sw) - 2):
                             tri = sw[i:i + 3]
                             mid = tri[1]
-                            tol = max(20, int(round(mid * 0.04)))
+                            tol = max(18, int(round(mid * 0.04)))
                             if tri[2] - tri[0] <= tol:
                                 confirmed_val = mid
                                 confirmed_spread = tri[2] - tri[0]
                     if confirmed_val is not None:
                         self._hud_speed_confirmed = confirmed_val
+                        # 同步给在跑的控制器与高度环，确保当轮即可生效
+                        for _r_attr in ('_aa_report_runner', '_patrol_active_runner'):
+                            _runner = getattr(self, _r_attr, None)
+                            if _runner is not None:
+                                try:
+                                    _runner.panel_speed = float(confirmed_val)
+                                    _tal = getattr(_runner, '_terrain_alt', None)
+                                    if _tal is not None and hasattr(_tal, 'set_speed_scale'):
+                                        _tal.set_speed_scale(
+                                            confirmed_val,
+                                            satiety_ratio=getattr(self, '_patrol_satiety_speed_ratio', 1.0),
+                                        )
+                                except Exception:
+                                    pass
                         _log_diag(True, "confirmed")
                         if (getattr(self, "_hud_speed_saved", None) != confirmed_val
                                 and not getattr(self, "_readonly", False)):
@@ -5695,7 +5736,7 @@ class SpecialKiboScanTask(BaseGameTask):
                                     "samples": len(self._hud_eligible_samples),
                                     "spread": confirmed_spread,
                                     "confirmed_at": _dt.now(_tz.utc).isoformat(),
-                                    "policy": "hud-ocr-first-v3",
+                                    "policy": "hud-ocr-first-v4",
                                 }, ensure_ascii=False)
                                 tmp = path.with_suffix(".json.tmp")
                                 tmp.write_text(payload, encoding="utf-8")
@@ -9633,7 +9674,7 @@ class SpecialKiboScanTask(BaseGameTask):
         """把速度/饱食度发布到 UI 与报告。
 
         两者采样周期不同：饱食度纯像素（0.07ms）按 0.5s，速度 OCR（19~34ms）
-        按 10s。任何异常都只记录，绝不影响巡航主链。
+        默认按 3s 且仅在空中稳态平飞、非 Shift 冲刺后 3s 窗口内触发。任何异常都只记录，绝不影响巡航主链。
         """
         from src.image.flight_hud import FlightHudMonitor, satiety_hint
         monitor = getattr(self, "_hud_monitor", None)
@@ -9641,8 +9682,14 @@ class SpecialKiboScanTask(BaseGameTask):
             monitor = self._hud_monitor = FlightHudMonitor(
                 self._ocr_boxes,
                 satiety_interval=float(self.config.get("饱食度采样间隔(秒)", 0.5) or 0.5),
-                speed_interval=float(self.config.get("速度采样间隔(秒)", 10) or 10))
-        sample = monitor.poll(frame, airborne=airborne, captured_at=captured_at)
+                speed_interval=float(self.config.get("速度采样间隔(秒)", 3.0) or 3.0))
+        last_sprint_at = float(getattr(self, "_patrol_last_sprint_at", -1e9) or -1e9)
+        allow_speed = (
+            bool(airborne)
+            and steady_cruise is not False
+            and (time.monotonic() - last_sprint_at) >= self.HUD_SPEED_SPRINT_SUPPRESS_S
+        )
+        sample = monitor.poll(frame, airborne=airborne, captured_at=captured_at, allow_speed=allow_speed)
         if sample is None:
             return None
         for err in sample.errors:

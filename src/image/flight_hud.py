@@ -36,7 +36,7 @@ SPEED_MIN, SPEED_MAX = 1, 9999
 
 #: 默认采样周期（秒）。
 SATIETY_INTERVAL = 0.5
-SPEED_INTERVAL = 10.0
+SPEED_INTERVAL = 3.0
 #: 用户明确表示 30s 以内可接受，超过则认为是配置错误。
 SPEED_INTERVAL_MAX = 30.0
 
@@ -94,10 +94,12 @@ class FlightHudMonitor:
                 now - self._last_speed >= self.speed_interval)
 
     def poll(self, frame, *, airborne: bool, now: float | None = None,
-             captured_at: float | None = None) -> HudSample | None:
+             captured_at: float | None = None, allow_speed: bool = True) -> HudSample | None:
         """按周期采样；返回本次实际更新的样本，没有更新则返回 None。"""
         now = time.monotonic() if now is None else now
         sat_due, spd_due = self.due(now=now)
+        if not allow_speed:
+            spd_due = False
         if not sat_due and not spd_due:
             return None
 

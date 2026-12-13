@@ -2831,6 +2831,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                             if herr <= 12.0:
                                 if self._sprint_tap('shift'):
                                     self._sprint_last_at = now
+                                    self.task._patrol_last_sprint_at = time.monotonic()
                                     self._sprint_count += 1
                                     self.auto_report['sprint'] = dict(
                                         enabled=True, cd_s=self._sprint_cd_s, count=self._sprint_count
