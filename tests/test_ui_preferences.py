@@ -24,6 +24,7 @@ class PreferencesTests(unittest.TestCase):
         self.assertEqual(self.store.read(), dict(last_map_id='sprout_valley', last_routes={},
                          persistent_coordinates=False, persistent_scan=False, persistent_auto_refresh=False,
                          persistent_buoy=False, persistent_yolo=False,
+                         persistent_yolo_interval=0.5,
                          persistent_buoy_interval=1.0, persistent_buoy_max_lines=2,
                          persistent_coverage='60m', special_icon_model='existing',
                          game_map_overlay_enabled=False))
@@ -71,6 +72,19 @@ class PreferencesTests(unittest.TestCase):
                 self.store.patch({'persistent_yolo': value})
         stored = json.loads(self.store.path.read_text(encoding='utf-8'))
         self.assertFalse(stored['persistent_yolo'])
+
+    def test_persistent_yolo_interval_defaults_validates_and_patches(self):
+        self.assertEqual(self.store.read()['persistent_yolo_interval'], 0.5)
+        for value in (0.2, 0.3, 0.5, 1.0, 1):
+            with self.subTest(value=value):
+                self.assertEqual(self.store.patch({'persistent_yolo_interval': value})
+                                 ['persistent_yolo_interval'], value)
+        self.assertEqual(UiPreferences(self.root).read()['persistent_yolo_interval'], 1)
+        for value in (0, 0.1, 0.25, 1.5, 2, '0.5', None, True):
+            with self.subTest(value=value), self.assertRaises(PreferencesError):
+                self.store.patch({'persistent_yolo_interval': value})
+        stored = json.loads(self.store.path.read_text(encoding='utf-8'))
+        self.assertEqual(stored['persistent_yolo_interval'], 1)
 
     def test_buoy_interval_and_max_lines_defaults_validates_and_patches(self):
         self.assertEqual(self.store.read()['persistent_buoy_interval'], 1.0)

@@ -7,7 +7,7 @@
   重试一次，正则 ``\\d{1,4}\\s*m(?!s)``。
 - 方向：框中心相对屏幕中心按椭圆归一化八方向（常量沿用 waypoint_buoy）。
 - 离屏：对同一帧复用旧锚点 ``waypoint_buoy.detect`` 的 chevron 判定，把画面外
-  目标按方向追加到同一左下角面板；旧 worker 不再画自己的第二层面板。
+  目标按方向追加到同一 HUD 上方状态面板；旧 worker 不再画自己的第二层面板。
 - 只提供 :func:`detect_yolo` / :func:`detect` 与 :class:`YoloDisplayWorker`，
   不写 pose/report，不参与控制与导航；默认关闭时线程与队列都不创建。
 """
@@ -24,6 +24,8 @@ import time
 import cv2
 import numpy as np
 
+from skibo.hud_model import HUD_MARGIN, HUD_XYZ_HEIGHT
+
 IMGSZ = 960
 CONF_THRESHOLD = 0.25
 IOU_THRESHOLD = 0.45
@@ -36,14 +38,18 @@ DISTANCE_UPSCALES = (4.0, 6.0)
 DISTANCE_CLASSES = frozenset({"buoy_kibo", "buoy_egg", "buoy_other", "task_icon"})
 DIST_RE = re.compile(r"(?<!\d)(\d{1,4})\s*m(?!s)")
 
-# 左下角面板（沿用 waypoint_buoy 的白色圆角面板布局）。
-PANEL_X = 40
-PANEL_TOP = 360
+# 左下角面板：锚定游戏内常驻 HUD 面板正上方（沿用 waypoint_buoy 的白色圆角布局）。
+# HUD 矩形来源：skibo.hud_model.HudGeometry.client_rect()，即客户区左下角
+# (HUD_MARGIN, height - hud_height - HUD_MARGIN, HUD_WIDTH, hud_height)。
+# hud_height 在 HUD_HEIGHT(140) 与显示 XYZ 行时的 HUD_XYZ_HEIGHT(162) 间切换；
+# 这里按较高的 162 预留，保证两种模式下都不压住 HUD 内容。1080p 下：
+#   HUD 顶边 = 1080 - 162 - 12 = 906
+#   面板顶边 = 906 - 8 - 34 = 864
+PANEL_X = HUD_MARGIN          # 与 HUD 面板左边对齐（客户区 x=12）
+PANEL_HUD_GAP = 8             # 面板底边与 HUD 顶边的间距
 PANEL_H = 34
 PANEL_GAP = 6
 PANEL_MIN_W, PANEL_MAX_W = 140, 320
-PANEL_EMPTY_W = 120
-PANEL_EMPTY_LABEL = "无浮标"
 
 CLASS_NAMES = {
     0: "buoy_kibo",
@@ -298,6 +304,12 @@ def _panel_width(label: str) -> int:
     return max(PANEL_MIN_W, min(PANEL_MAX_W, text_w + 20))
 
 
+def panel_top(height: int) -> int:
+    """面板第一行的顶边（帧/客户区像素）：HUD 面板顶边再上移间距与一行面板高。"""
+    hud_top = int(height) - HUD_XYZ_HEIGHT - HUD_MARGIN
+    return hud_top - PANEL_HUD_GAP - PANEL_H
+
+
 def detect(frame_bgr, *, with_distance: bool = True) -> list[dict]:
     """YOLO 检测 + 距离 OCR + 方向，返回带 ``distance``/``direction`` 的目标。
 
@@ -412,7 +424,7 @@ class YoloDisplayWorker:
     def __init__(self, enabled: bool, *, interval_s: float = 1.0,
                  with_distance: bool = True):
         self.enabled = bool(enabled)
-        self.interval_s = max(1.0, float(interval_s))
+        self.interval_s = max(0.2, float(interval_s))
         self.with_distance = bool(with_distance)
         self._queue = None
         self._thread = None
@@ -463,7 +475,7 @@ class YoloDisplayWorker:
 
     def set_interval(self, interval_s: float) -> None:
         """运行时更新推理间隔；下一轮生效。"""
-        self.interval_s = max(1.0, float(interval_s))
+        self.interval_s = max(0.2, float(interval_s))
 
     def close(self, timeout: float = 2.0) -> None:
         if not self.enabled:
@@ -538,22 +550,16 @@ class YoloDisplayWorker:
         overlay.update_layer("yolo_boxes", boxes, hwnd=self._hwnd,
                              frame_size=(int(width), int(height)))
 
-        # 左下角白色面板：一行一个 YOLO 目标，带方向与距离。
-        top = height - PANEL_TOP
+        # HUD 正上方白色面板：一行一个 YOLO 目标，带方向与距离；无结果时不画。
+        top = panel_top(height)
         panel = []
-        if not detections:
+        for index, detection in enumerate(detections):
+            label = panel_label(detection)
             panel.append(OverlayBox(
-                x=PANEL_X, y=top, w=PANEL_EMPTY_W, h=PANEL_H,
-                label=PANEL_EMPTY_LABEL, color_bgr=COLOR_YELLOW, filled=True,
+                x=PANEL_X,
+                y=top + index * (PANEL_H + PANEL_GAP),
+                w=_panel_width(label), h=PANEL_H, label=label,
+                color_bgr=COLOR_YELLOW, filled=True,
             ))
-        else:
-            for index, detection in enumerate(detections):
-                label = panel_label(detection)
-                panel.append(OverlayBox(
-                    x=PANEL_X,
-                    y=top + index * (PANEL_H + PANEL_GAP),
-                    w=_panel_width(label), h=PANEL_H, label=label,
-                    color_bgr=COLOR_YELLOW, filled=True,
-                ))
         overlay.update_layer("yolo_status", panel, hwnd=self._hwnd,
                              frame_size=(int(width), int(height)))

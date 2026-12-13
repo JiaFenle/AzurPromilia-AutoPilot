@@ -23,7 +23,8 @@ class PreferencesError(ValueError):
 def _defaults():
     return dict(last_map_id=_DEFAULT_MAP, last_routes={}, persistent_coordinates=False,
                 persistent_scan=False, persistent_auto_refresh=False, persistent_buoy=False,
-                persistent_yolo=False, persistent_buoy_interval=1.0, persistent_buoy_max_lines=2,
+                persistent_yolo=False, persistent_yolo_interval=0.5,
+                persistent_buoy_interval=1.0, persistent_buoy_max_lines=2,
                 persistent_coverage='60m', special_icon_model='existing',
                 game_map_overlay_enabled=False)
 
@@ -49,6 +50,9 @@ def _validated(value):
         raise PreferencesError('常驻浮标识别（浮标显示）偏好必须是布尔值，原文件保持不变。')
     if type(result['persistent_yolo']) is not bool:
         raise PreferencesError('常驻YOLO识别偏好必须是布尔值，原文件保持不变。')
+    if type(result['persistent_yolo_interval']) not in (int, float) or \
+            result['persistent_yolo_interval'] not in (0.2, 0.3, 0.5, 1.0):
+        raise PreferencesError('常驻YOLO识别间隔必须是 0.2、0.3、0.5 或 1 秒，原文件保持不变。')
     if type(result['persistent_buoy_interval']) not in (int, float) or \
             result['persistent_buoy_interval'] not in (0.5, 1.0, 2.0):
         raise PreferencesError('常驻浮标识别间隔必须是 0.5、1 或 2 秒，原文件保持不变。')
@@ -124,8 +128,8 @@ class UiPreferences:
             return deepcopy({**_read(self.path), **self._override})
 
     def patch(self, patch):
-        if not isinstance(patch, dict) or set(patch) - {'last_map_id', 'persistent_coordinates', 'persistent_scan', 'persistent_auto_refresh', 'persistent_buoy', 'persistent_yolo', 'persistent_buoy_interval', 'persistent_buoy_max_lines', 'persistent_coverage', 'special_icon_model', 'game_map_overlay_enabled'}:
-            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻浮标识别及其间隔/条数、常驻扫描、自动刷新、常驻覆盖范围和识别模型；最近航线由实际执行事件记录。')
+        if not isinstance(patch, dict) or set(patch) - {'last_map_id', 'persistent_coordinates', 'persistent_scan', 'persistent_auto_refresh', 'persistent_buoy', 'persistent_yolo', 'persistent_yolo_interval', 'persistent_buoy_interval', 'persistent_buoy_max_lines', 'persistent_coverage', 'special_icon_model', 'game_map_overlay_enabled'}:
+            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻浮标识别及其间隔/条数、常驻YOLO识别及其间隔、常驻扫描、自动刷新、常驻覆盖范围和识别模型；最近航线由实际执行事件记录。')
         with _LOCK:
             stored = _read(self.path)
             updated = _validated({**stored, **self._override, **patch})

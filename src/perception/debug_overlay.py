@@ -28,6 +28,14 @@ if sys.platform == "win32":
     _user32.IsIconic.restype = wintypes.BOOL
     _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     _user32.GetClientRect.restype = wintypes.BOOL
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetAncestor.restype = wintypes.HWND
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
     _user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
     _user32.ClientToScreen.restype = wintypes.BOOL
     _user32.SetWindowPos.argtypes = [
@@ -139,6 +147,7 @@ _WM_PAINT = 0x000F
 _WM_TIMER = 0x0113
 _WM_CLOSE = 0x0010
 _PM_REMOVE = 0x0001
+_GA_ROOT = 2
 _PS_SOLID = 0
 _NULL_BRUSH = 5
 _TRANSPARENT = 1
@@ -248,6 +257,72 @@ def _get_client_screen_rect(hwnd: int | None) -> tuple[int, int, int, int] | Non
         if not _user32.ClientToScreen(hwnd, ctypes.byref(pt)):
             return None
         return (int(pt.x), int(pt.y), w, h)
+
+
+def _foreground_hwnd() -> int:
+    """当前前台窗口句柄；单独抽出便于测试注入。"""
+    if sys.platform != "win32" or _user32 is None:
+        return 0
+    try:
+        return int(_user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def _window_root(hwnd: int) -> int:
+    """顶层祖先窗口（GA_ROOT）；失败时退回自身。"""
+    try:
+        root = int(_user32.GetAncestor(int(hwnd), _GA_ROOT) or 0)
+    except Exception:
+        root = 0
+    return root or int(hwnd)
+
+
+def _window_process(hwnd: int) -> int:
+    try:
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _is_game_window_foreground(target_hwnd, *, foreground_hwnd=None) -> bool:
+    """目标窗口在前台（含其子窗口/同一进程窗口）时返回 True。
+
+    允许游戏用子窗口或同进程辅助窗口占前台，避免叠加层在游戏实际可见时被误隐藏。
+    """
+    if sys.platform != "win32" or _user32 is None:
+        return False
+    target = (int(target_hwnd) if isinstance(target_hwnd, int) and target_hwnd > 0
+              else _find_game_hwnd())
+    if not target:
+        return False
+    foreground = (int(foreground_hwnd) if foreground_hwnd is not None
+                  else _foreground_hwnd())
+    if not foreground:
+        return False
+    if foreground == target:
+        return True
+    if _window_root(foreground) == _window_root(target):
+        return True
+    pid = _window_process(target)
+    return bool(pid and pid == _window_process(foreground))
+
+
+def _foreground_allows_overlay(hwnd: int, target_hwnd, *, visible: bool,
+                               is_foreground=None, hide_window=None) -> bool:
+    """前台→允许显示；非前台→立即 SW_HIDE 并返回 False。
+
+    ``is_foreground``/``hide_window`` 可注入，供单元测试验证显隐决策。
+    """
+    check = _is_game_window_foreground if is_foreground is None else is_foreground
+    if check(target_hwnd):
+        return True
+    if visible:
+        hide = _user32.ShowWindow if hide_window is None else hide_window
+        hide(hwnd, _SW_HIDE)
+    return False
 
 
 class DebugOverlayManager:
@@ -496,6 +571,13 @@ class DebugOverlayManager:
                     if visible:
                         _user32.ShowWindow(hwnd, _SW_HIDE)
                         visible = False
+                    current_boxes = []
+                    time.sleep(0.08)
+                    continue
+                # 只在游戏处于前台时显示；游戏切到后台立即隐藏，避免盖住其他程序。
+                if not _foreground_allows_overlay(hwnd, target_hwnd, visible=visible,
+                                                  hide_window=_user32.ShowWindow):
+                    visible = False
                     current_boxes = []
                     time.sleep(0.08)
                     continue

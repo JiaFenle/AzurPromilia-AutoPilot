@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Segmented } from '@/components/ui/segmented'
+import { Select } from '@/components/ui/select'
 import { Tip } from '@/components/ui/tooltip'
 import {
   useConfigItem,
@@ -21,6 +22,7 @@ import {
   useRecordedFollow,
   useRecordedFollowPending,
   useRoutes,
+  useUiPreferences,
   useUiPreferencesSet,
 } from '@/lib/queries'
 import { useEngine } from '@/stores/engine'
@@ -160,6 +162,9 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
             {hudWrite.error && <p role="alert" className="mt-1.5 text-xs text-destructive">{hudWrite.error.message}</p>}
           </div>
           <div className="min-w-0">
+            <YoloIntervalSetting locked={locked} readonly={readonly} />
+          </div>
+          <div className="min-w-0">
             <PatrolScheduleCard readonly={readonly} />
           </div>
         </div>
@@ -205,6 +210,41 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
         )}
       </div>
     </Panel>
+  )
+}
+
+/** 巡航设置气泡里的 YOLO 识别间隔；与常驻YOLO开关同属界面偏好。 */
+function YoloIntervalSetting({ locked, readonly }: { locked: boolean; readonly: boolean }) {
+  const query = useUiPreferences()
+  const write = useUiPreferencesSet()
+  const raw = Number(query.data?.preferences.persistent_yolo_interval)
+  const value = raw === 0.2 || raw === 0.3 || raw === 0.5 || raw === 1 ? String(raw) : '0.5'
+  const disabled = locked || readonly || write.isPending || query.isPending || !query.data
+  return (
+    <div className="min-w-0">
+      <div className="flex items-center justify-between gap-3">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="whitespace-nowrap text-xs font-medium text-foreground">YOLO识别间隔</span>
+          <Tip content="YOLO 多久识别一次，越短越跟手但越费 CPU" side="top">
+            <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
+          </Tip>
+        </span>
+        <Select
+          aria-label="YOLO识别间隔"
+          className="h-8 w-32 shrink-0 text-xs"
+          value={value}
+          disabled={disabled}
+          onValueChange={(val) => write.mutate({ persistent_yolo_interval: Number(val) as 0.2 | 0.3 | 0.5 | 1 })}
+          options={[
+            { value: '0.2', label: '0.2秒' },
+            { value: '0.3', label: '0.3秒' },
+            { value: '0.5', label: '0.5秒' },
+            { value: '1', label: '1秒' },
+          ]}
+        />
+      </div>
+      {write.error && <p role="alert" className="mt-1.5 text-xs text-destructive">{write.error.message}</p>}
+    </div>
   )
 }
 

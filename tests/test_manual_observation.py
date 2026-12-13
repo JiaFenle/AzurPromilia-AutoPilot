@@ -217,6 +217,19 @@ class ManualObservationTests(unittest.TestCase):
                 self.assertFalse(api.manual_observation_read()['buoy_enabled'])
                 worker.assert_not_called()
 
+    def test_yolo_interval_reaches_display_worker(self):
+        service = ManualObservationService(runtime())
+        self.addCleanup(service.close)
+        with patch('src.perception.yolo_buoy.YoloDisplayWorker') as factory:
+            worker = factory.return_value
+            service.set_yolo_interval(0.2)
+            service.set_yolo_enabled(True)
+            factory.assert_called_once_with(True, interval_s=0.2)
+            self.assertEqual(service.status()['yolo_interval'], 0.2)
+            service.set_yolo_interval(0.3)
+            worker.set_interval.assert_called_once_with(0.3)
+            self.assertEqual(service.status()['yolo_interval'], 0.3)
+
     def test_buoy_switch_no_longer_creates_display_worker(self):
         engine, source = runtime(), ImageSource()
         observer = NS(reset=Mock(), observe=Mock(return_value=Observation(position=(4., 9.))))

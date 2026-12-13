@@ -105,6 +105,51 @@ def test_publish_writes_yolo_boxes_and_left_panel(monkeypatch):
     assert captured['frame_size'] == (1920, 1080)
 
 
+def test_publish_panel_sits_above_hud_on_1080p(monkeypatch):
+    """面板锚定游戏内 HUD：HUD 顶边 = height-HUD_XYZ_HEIGHT-HUD_MARGIN，其上留间距。"""
+    from skibo.hud_model import HUD_MARGIN, HUD_XYZ_HEIGHT
+    captured = {}
+
+    class _Overlay:
+        def set_enabled(self, enabled):
+            captured['enabled'] = enabled
+
+        def update_layer(self, layer, boxes, **kwargs):
+            captured[layer] = boxes
+
+    monkeypatch.setattr('src.perception.debug_overlay.get_debug_overlay', lambda: _Overlay())
+    worker = yolo_buoy.YoloDisplayWorker(False)
+    worker._publish([
+        {'class_name': 'buoy_kibo', 'class_label': '奇波浮标', 'conf': 0.86,
+         'box': (100, 200, 140, 240), 'direction': '前', 'distance': 144},
+        {'class_name': 'hp_bar', 'class_label': '怪物血条', 'conf': 0.55,
+         'box': (500, 300, 640, 306), 'direction': '右', 'distance': None},
+    ], np.zeros((1080, 1920, 3), np.uint8))
+    expected_top = 1080 - HUD_XYZ_HEIGHT - HUD_MARGIN - yolo_buoy.PANEL_HUD_GAP - yolo_buoy.PANEL_H
+    assert expected_top == 864
+    rows = captured['yolo_status']
+    assert [box.y for box in rows] == [
+        expected_top, expected_top + yolo_buoy.PANEL_H + yolo_buoy.PANEL_GAP]
+    assert all(box.x == HUD_MARGIN == 12 for box in rows)
+
+
+def test_publish_empty_detections_clears_status_panel(monkeypatch):
+    captured = {}
+
+    class _Overlay:
+        def set_enabled(self, enabled):
+            pass
+
+        def update_layer(self, layer, boxes, **kwargs):
+            captured[layer] = list(boxes)
+
+    monkeypatch.setattr('src.perception.debug_overlay.get_debug_overlay', lambda: _Overlay())
+    worker = yolo_buoy.YoloDisplayWorker(False)
+    worker._publish([], np.zeros((1080, 1920, 3), np.uint8))
+    assert captured['yolo_status'] == []
+    assert captured['yolo_boxes'] == []
+
+
 def test_letterbox_keeps_aspect_ratio_and_maps_back():
     frame = np.zeros((720, 1280, 3), np.uint8)
     canvas, scale, pad_x, pad_y = yolo_buoy.letterbox(frame)
@@ -118,6 +163,15 @@ def test_parse_distance_rejects_milliseconds():
     assert yolo_buoy.parse_distance('26 m') == 26
     assert yolo_buoy.parse_distance('161ms') is None
     assert yolo_buoy.parse_distance('12345m') is None
+
+
+def test_worker_interval_accepts_ui_values():
+    worker = yolo_buoy.YoloDisplayWorker(False)
+    for value in (0.2, 0.3, 0.5, 1.0):
+        worker.set_interval(value)
+        assert worker.interval_s == value
+    worker.set_interval(0.1)
+    assert worker.interval_s == 0.2     # UI 最短 0.2 秒，低于下限按 0.2
 
 
 def test_disabled_worker_has_no_thread_or_queue():

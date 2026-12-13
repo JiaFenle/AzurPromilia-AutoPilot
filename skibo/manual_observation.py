@@ -35,6 +35,7 @@ class ManualObservationService:
         self._buoy_interval = 1.0
         self._buoy_max_lines = 2
         self._yolo_enabled = False
+        self._yolo_interval = 0.5
         self._yolo_display = None
         self._auto_refresh = False
         self._coverage_mode = '60m'
@@ -84,9 +85,20 @@ class ManualObservationService:
             previous.close(timeout=.75)
             self._clear_yolo_layer()
 
+    def set_yolo_interval(self, interval_s: float):
+        """常驻YOLO识别间隔：0.2/0.3/0.5/1 秒；运行中的显示线程立即生效。"""
+        value = (float(interval_s)
+                 if type(interval_s) in (int, float) and interval_s in (0.2, 0.3, 0.5, 1.0)
+                 else 0.5)
+        with self.lock:
+            self._yolo_interval = value
+            worker = self._yolo_display
+        if worker is not None:
+            worker.set_interval(value)
+
     def _new_yolo_worker(self):
         from src.perception.yolo_buoy import YoloDisplayWorker
-        return YoloDisplayWorker(True)
+        return YoloDisplayWorker(True, interval_s=self._yolo_interval)
 
     @staticmethod
     def _clear_yolo_layer():
@@ -182,6 +194,7 @@ class ManualObservationService:
                         yolo_enabled=self._yolo_enabled,
                         buoy_interval=self._buoy_interval,
                         buoy_max_lines=self._buoy_max_lines,
+                        yolo_interval=self._yolo_interval,
                         auto_refresh=self._auto_refresh,
                         scan_stats=dict(self._scan_stats),
                         scan_trail=list(self._scan_trail) if (active and self._scan_enabled) else [])
@@ -192,7 +205,8 @@ class ManualObservationService:
 
     def start(self, map_id, source_factory, observer_factory, *, key=None,
               scanner_factory=None, scan_enabled=False, buoy_enabled=False,
-              buoy_interval=1.0, buoy_max_lines=2, yolo_enabled=False):
+              buoy_interval=1.0, buoy_max_lines=2, yolo_enabled=False,
+              yolo_interval=0.5):
         with self.lock:
             if self.closed or self.suspended or self.worker is not None:
                 return False
@@ -207,6 +221,9 @@ class ManualObservationService:
             self._buoy_interval = float(buoy_interval) if buoy_interval in (0.5, 1.0, 2.0) else 1.0
             self._buoy_max_lines = int(buoy_max_lines) if buoy_max_lines in (1, 2, 3) else 2
             self._yolo_enabled = bool(yolo_enabled)
+            self._yolo_interval = (float(yolo_interval)
+                                   if type(yolo_interval) in (int, float)
+                                   and yolo_interval in (0.2, 0.3, 0.5, 1.0) else 0.5)
             if self._yolo_enabled and self._yolo_display is None:
                 self._yolo_display = self._new_yolo_worker()
             self._scan_snapshot = None
