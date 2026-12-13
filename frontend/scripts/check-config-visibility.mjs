@@ -339,6 +339,40 @@ const deferred = () => {
   await dropdown({ ...bypass, value: true }).props.onValueChange('off')
   assert.deepEqual(structuredClone(writes.pop()), { key: bypass.key, value: false })
   assert.equal(prompts, 2)
+  const affinity = { ...escRecovery, key: '游戏排除第一颗物理核心' }
+  assert.equal(visibility.isExperimentalConfig(affinity.key), false)
+  for (const unlocked of [false, true]) {
+    const groups = visibility.visibleConfigCategories([{ items: [affinity] }], undefined, unlocked)
+    assert.equal(groups.length, 1)
+    assert.equal(groups[0].title, '安全与诊断')
+    assert.equal(groups[0].subgroups[0].title, '运行保护')
+    assert.equal(groups[0].items[0].key, affinity.key)
+  }
+  accepted = false
+  await dropdown(affinity).props.onCheckedChange(true)
+  assert.equal(writes.length, before)
+  accepted = true
+  await dropdown(affinity).props.onCheckedChange(true)
+  assert.deepEqual(structuredClone(writes.pop()), { key: affinity.key, value: true })
+  await dropdown({ ...affinity, value: true }).props.onCheckedChange(false)
+  assert.deepEqual(structuredClone(writes.pop()), { key: affinity.key, value: false })
+  assert.equal(prompts, 4)
+  const priority = { key: '游戏进程优先级', type: 'drop_down', value: '保持原设置',
+    options: ['保持原设置', '低', '低于正常', '正常', '高于正常', '高'] }
+  const safety = visibility.visibleConfigCategories([{ items: [priority, affinity] }])[0]
+  assert.equal(safety.title, '安全与诊断')
+  assert.deepEqual(structuredClone(safety.items.map(i => i.key)), [affinity.key, priority.key])
+  const picker = dropdown(priority)
+  assert.equal(picker.type, 'select')
+  accepted = false
+  await picker.props.onValueChange('高')
+  assert.equal(writes.length, before)
+  accepted = true
+  for (const value of priority.options) {
+    await picker.props.onValueChange(value)
+    assert.deepEqual(structuredClone(writes.pop()), { key: priority.key, value })
+  }
+  assert.equal(prompts, 6)
   const escControl = dropdown(escRecovery)
   assert.equal(escControl.type, 'segmented')
   assert.equal(escControl.props.value, 'off')

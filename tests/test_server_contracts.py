@@ -78,6 +78,36 @@ class FirstRunSchemaContracts(unittest.TestCase):
         self.assertTrue(app.state.api._meta_ready.wait(10), app.state.api._meta_error)
         return client
 
+    def test_game_priority_setting(self):
+        client = self.open_client()
+        key = '游戏进程优先级'
+        schema = client.get('/api/config/schema').json()
+        item = next(i for cat in schema['categories'] for i in cat['items'] if i['key'] == key)
+        self.assertEqual(item['default'], '保持原设置')
+        self.assertEqual(item['type'], 'drop_down')
+        self.assertEqual(item['options'], ['保持原设置', '低', '低于正常', '正常', '高于正常', '高'])
+        api = client.app.state.api
+        self.assertFalse(api.config_set(key, '实时')['ok'])
+        self.assertTrue(api.config_set(key, '高于正常')['ok'])
+        self.assertEqual(api._task().config[key], '高于正常')
+        self.assertTrue(api.config_reset(key)['ok'])
+        self.assertEqual(api._task().config[key], '保持原设置')
+
+    def test_game_affinity_setting(self):
+        client = self.open_client()
+        key = '游戏排除第一颗物理核心'
+        schema = client.get('/api/config/schema').json()
+        affinity = next(i for cat in schema['categories'] for i in cat['items'] if i['key'] == key)
+        self.assertIs(affinity['default'], False)
+        self.assertEqual(affinity['type'], 'bool')
+        self.assertEqual(affinity['applicability']['status'], 'applicable')
+        api = client.app.state.api
+        self.assertFalse(api.config_set(key, 'false')['ok'])
+        self.assertTrue(api.config_set(key, True)['ok'])
+        self.assertIs(api._task().config[key], True)
+        self.assertTrue(api.config_reset(key)['ok'])
+        self.assertIs(api._task().config[key], False)
+
     def test_both_originals_or_pure_definitions_select_sprout_and_101_series(self):
         with_images = (False, True)
         for present in with_images:

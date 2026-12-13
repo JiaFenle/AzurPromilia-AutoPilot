@@ -66,12 +66,41 @@ function ControlValue({
           aria-label={item.label}
           className={cn('w-48', className)}
           value={String(item.value ?? '')}
-          onValueChange={save}
+          onValueChange={async (value) => {
+            if (item.key === '游戏进程优先级' && value === '高') {
+              if (hasDialog()) return
+              const accepted = await confirmAction(
+                '高优先级可能使其他程序或系统响应变慢。游戏重启后也会应用此设置。',
+                { title: '将游戏进程优先级设为高？', confirmText: '确认设置' },
+              )
+              if (!accepted) return
+            }
+            save(value)
+          }}
           options={options}
         />
       )
     }
     case 'bool':
+      if (item.key === '游戏排除第一颗物理核心') {
+        return (
+          <Switch
+            aria-label={item.label}
+            checked={item.value === true}
+            onCheckedChange={async (enabled) => {
+              if (enabled) {
+                if (hasDialog()) return
+                const accepted = await confirmAction(
+                  '开启后，APAP 将修改游戏的 CPU 亲和性，排除 CPU 0 所在物理核心的全部线程。可用线程减少可能导致掉帧或卡顿。游戏重启后会自动重新应用，关闭开关可恢复原设置。',
+                  { title: '警告：AMD CPU 用户慎用', confirmText: '确认开启' },
+                )
+                if (!accepted) return
+              }
+              save(enabled)
+            }}
+          />
+        )
+      }
       if (item.key === ESC_RECOVERY_CONFIG_KEY || item.key === ESC_BYPASS_CONFIG_KEY) {
         return (
           <Segmented
