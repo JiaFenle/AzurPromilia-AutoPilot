@@ -33,7 +33,6 @@ config = {
     "custom_tasks": True,
     "debug": False,
     "调试存帧": False,
-    "浮标识别显示": False,
     "config_folder": "configs",
     "screenshot_processor": make_bottom_left_black,
     "wait_until_before_delay": 0,

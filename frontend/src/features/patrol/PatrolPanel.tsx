@@ -41,7 +41,6 @@ import { ChildSessionBar, RuntimeEnvControls } from './ChildSessionBar'
 import { DetectorModelSwitch } from './DetectorModelSwitch'
 import { LiveStatus } from './LiveStatus'
 import { LastResult } from './LastResult'
-import { BuoySettings } from '@/features/map/BuoySettings'
 import { MissingResourcesNotice } from '@/features/setup/MissingResourcesNotice'
 import { ModeSection, type ModeConversion } from './Preflight'
 import { ROUTE_KEY, RouteList } from './RouteList'
@@ -159,9 +158,6 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
               />
             </div>
             {hudWrite.error && <p role="alert" className="mt-1.5 text-xs text-destructive">{hudWrite.error.message}</p>}
-          </div>
-          <div className="min-w-0">
-            <BuoySettings />
           </div>
           <div className="min-w-0">
             <PatrolScheduleCard readonly={readonly} />

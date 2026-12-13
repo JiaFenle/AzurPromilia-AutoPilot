@@ -6,6 +6,8 @@
 - 距离：对浮标/任务图标框正下方条带做 4x 放大 PP-OCRv5，读不到再放大到 6x
   重试一次，正则 ``\\d{1,4}\\s*m(?!s)``。
 - 方向：框中心相对屏幕中心按椭圆归一化八方向（常量沿用 waypoint_buoy）。
+- 离屏：对同一帧复用旧锚点 ``waypoint_buoy.detect`` 的 chevron 判定，把画面外
+  目标按方向追加到同一左下角面板；旧 worker 不再画自己的第二层面板。
 - 只提供 :func:`detect_yolo` / :func:`detect` 与 :class:`YoloDisplayWorker`，
   不写 pose/report，不参与控制与导航；默认关闭时线程与队列都不创建。
 """
@@ -316,8 +318,86 @@ def detect(frame_bgr, *, with_distance: bool = True) -> list[dict]:
         target["distance"] = (read_distance(frame_bgr, target["box"], engine)
                               if engine is not None and target["class_name"] in DISTANCE_CLASSES
                               else None)
+    if with_distance:
+        targets = merge_offscreen_targets(frame_bgr, targets)
     return targets
 
+
+# 旧锚点 chevron 离屏条目：与 YOLO 检测按图标中心/距离去重。
+ANCHOR_DEDUPE_PX = 30
+ANCHOR_CLASS_MAP = {"奇波": "buoy_kibo", "蛋": "buoy_egg", "旗子": "task_icon"}
+
+
+def _anchor_offscreen_targets(frame_bgr, *, anchor_detect=None):
+    """调用旧锚点 ``waypoint_buoy.detect``，只返回 chevron 判定离屏的目标。
+
+    旧模块负责「绿/白箭头 → 画面外」与椭圆八方向判定；这里只把结果换算回
+    当前帧坐标并映射成面板类别字段，绝不由旧 worker 自己画叠加层面板。
+    """
+    if anchor_detect is None:
+        from src.image.waypoint_buoy import detect as anchor_detect
+    try:
+        result = anchor_detect(frame_bgr)
+        from src.image.waypoint_buoy import BASE_H, BASE_W
+    except Exception:  # noqa: BLE001 - 旧链路失败只表示本帧没有离屏条目
+        return []
+    targets = result.get("targets") if isinstance(result, dict) else None
+    if not targets:
+        return []
+    height, width = frame_bgr.shape[:2]
+    sx, sy = width / float(BASE_W), height / float(BASE_H)
+    offscreen = []
+    for target in targets:
+        if not target.get("offscreen"):
+            continue
+        class_name = ANCHOR_CLASS_MAP.get(target.get("type") or "", "buoy_other")
+        icon = target.get("icon_center")
+        offscreen.append({
+            "class_name": class_name,
+            "class_label": CLASS_LABELS_ZH.get(class_name, class_name),
+            "conf": round(float(target.get("confidence", 0.0) or 0.0), 3),
+            "box": None,
+            "direction": target.get("direction") or "?",
+            "angle": target.get("angle"),
+            "distance": target.get("distance"),
+            "offscreen": True,
+            "source": "anchor",
+            "icon_center": ((float(icon[0]) * sx, float(icon[1]) * sy)
+                            if icon else None),
+        })
+    return offscreen
+
+
+def _same_anchor_target(target, yolo_targets) -> bool:
+    """按图标中心 <30px 或距离相同判定为 YOLO 已检出的同一条目标。"""
+    icon = target.get("icon_center")
+    distance = target.get("distance")
+    for other in yolo_targets:
+        other_distance = other.get("distance")
+        if (distance is not None and other_distance is not None
+                and int(distance) == int(other_distance)):
+            return True
+        box = other.get("box")
+        if icon and box:
+            cx = (float(box[0]) + float(box[2])) / 2.0
+            cy = (float(box[1]) + float(box[3])) / 2.0
+            if math.hypot(float(icon[0]) - cx, float(icon[1]) - cy) < ANCHOR_DEDUPE_PX:
+                return True
+    return False
+
+
+def merge_offscreen_targets(frame_bgr, yolo_targets, *, anchor_detect=None):
+    """把旧锚点 chevron 判出的离屏目标追加进 YOLO 面板目标列表。
+
+    去重后仍只有 ``yolo_status`` 一层左下角面板；旧模块只提供方向判定，
+    不写自己的叠加层。``anchor_detect`` 可注入，供测试复用脚本化识别结果。
+    """
+    merged = list(yolo_targets)
+    for target in _anchor_offscreen_targets(frame_bgr, anchor_detect=anchor_detect):
+        if _same_anchor_target(target, merged):
+            continue
+        merged.append(target)
+    return merged
 
 
 class YoloDisplayWorker:
@@ -445,7 +525,10 @@ class YoloDisplayWorker:
         height, width = frame.shape[:2]
         boxes = []
         for detection in detections:
-            x1, y1, x2, y2 = detection["box"]
+            box = detection.get("box")
+            if not box:
+                continue     # 旧锚点离屏条目只有方向/距离，没有 YOLO 框
+            x1, y1, x2, y2 = box
             name = detection.get("class_name", "")
             label = f"{detection.get('class_label') or CLASS_LABELS_ZH.get(name, name)} {detection['conf']:.2f}"
             boxes.append(OverlayBox(

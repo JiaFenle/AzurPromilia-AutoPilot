@@ -103,6 +103,7 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
   const mid = useUi(s => s.mapId)
   const manual = useManualObservation(mid)
   const hudChecked = useUi(s => s.persistentCoordinates)
+  const yoloChecked = useUi(s => s.persistentYolo)
   const scanChecked = useUi(s => s.persistentScan)
   const autoRefreshChecked = useUi(s => s.persistentAutoRefresh)
   const persistentCoverage = useUi(s => s.persistentCoverage)
@@ -222,6 +223,17 @@ export function CoordinatesPreference({ embedded = false }: { embedded?: boolean
     </footer>
   }
   return <footer className="flex min-h-8 shrink-0 items-center gap-2 border-t bg-chrome px-4 py-1 text-[11px] text-muted-foreground">
+    <Tip content="实时显示 YOLO 检测到的浮标/血条/锁定/奇波环（只显示，不参与控制）" side="top">
+      <button
+        type="button"
+        aria-pressed={yoloChecked}
+        disabled={disabled}
+        onClick={() => write.mutate({ persistent_yolo: !yoloChecked })}
+        className={toggleBtnCls(yoloChecked)}
+      >
+        常驻YOLO识别
+      </button>
+    </Tip>
     <Tip content="显示坐标并自动锁定地图跟随当前位置" side="top">
       <button
         type="button"

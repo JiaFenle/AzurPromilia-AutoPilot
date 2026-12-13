@@ -124,3 +124,110 @@ def test_disabled_worker_has_no_thread_or_queue():
     worker = yolo_buoy.YoloDisplayWorker(False)
     assert worker.submit(np.zeros((1080, 1920, 3), np.uint8)) is False
     assert worker._queue is None and worker._thread is None
+
+
+# ── 旧锚点 chevron 离屏判定并入 YOLO 面板 ──────────────────────
+
+def _offscreen_chevron_frame():
+    """构造旧锚点实测离屏场景：图标正下方 + 环带内亮薄荷绿 chevron。
+
+    返回 (frame, 旧 ``_build_targets`` 结果)；不使用 OCR，直接复用旧测试帧画法。
+    """
+    from src.image import waypoint_buoy as wb
+
+    icon_cx, icon_cy = wb.CX, wb.CY + wb.RY          # 椭圆正下方 -> 方向「后」
+    text_box = (icon_cx - 25, icon_cy + wb.ICON_OFFSET_Y - 10, 50, 20)
+    frame = np.zeros((wb.BASE_H, wb.BASE_W, 3), np.uint8)
+    # 图标本体：白底 + 紫色块 -> 旧分类器判为「奇波」
+    frame[icon_cy - 15:icon_cy + 16, icon_cx - 15:icon_cx + 16] = (255, 255, 255)
+    purple = np.full((10, 10, 3), (145, 120, 180), np.uint8)   # HSV 紫
+    frame[icon_cy - 15:icon_cy - 5, icon_cx - 15:icon_cx - 5] = cv2.cvtColor(
+        purple, cv2.COLOR_HSV2BGR)
+    # chevron 中心距图标中心约 40px，落在 24~70px 箭头环带内
+    arrow = np.full((7, 10, 3), (74, 180, 220), np.uint8)       # HSV 亮薄荷绿
+    frame[icon_cy - 3:icon_cy + 4, icon_cx + 35:icon_cx + 45] = cv2.cvtColor(
+        arrow, cv2.COLOR_HSV2BGR)
+    return frame, wb._build_targets(frame, [(161, 0.9, text_box)])
+
+
+def test_offscreen_chevron_is_merged_into_yolo_panel(monkeypatch):
+    frame, anchor_targets = _offscreen_chevron_frame()
+    assert len(anchor_targets) == 1
+    assert anchor_targets[0]["offscreen"] is True
+    assert anchor_targets[0]["direction"] == "后"
+
+    monkeypatch.setattr("src.image.waypoint_buoy.detect",
+                        lambda frame_bgr: {"found": True, "targets": anchor_targets})
+    yolo_targets = [{"class_name": "hp_bar", "class_label": "怪物血条", "conf": 0.9,
+                     "box": (100, 100, 200, 106), "direction": "前", "distance": None}]
+    merged = yolo_buoy.merge_offscreen_targets(frame, yolo_targets)
+    assert len(merged) == 2
+    assert merged[0] is yolo_targets[0]
+    row = merged[-1]
+    assert row["offscreen"] is True and row["direction"] == "后"
+    assert row["class_label"] == "奇波浮标"
+    assert yolo_buoy.panel_label(row) == "奇波浮标 后 161m"
+
+
+def test_merge_offscreen_dedupes_same_distance_or_near_icon():
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    anchor = {"type": "奇波", "direction": "左后", "distance": 88, "offscreen": True,
+              "confidence": 0.8, "icon_center": (500.0, 600.0),
+              "box": (480, 610, 40, 20)}
+    anchor_detect = lambda frame_bgr: {"targets": [anchor]}
+
+    same_distance = {"class_name": "buoy_kibo", "class_label": "奇波浮标", "conf": 0.9,
+                     "box": (100, 100, 140, 140), "direction": "前", "distance": 88}
+    assert yolo_buoy.merge_offscreen_targets(
+        frame, [same_distance], anchor_detect=anchor_detect) == [same_distance]
+
+    near_icon = {"class_name": "buoy_egg", "class_label": "蛋浮标", "conf": 0.9,
+                 "box": (490, 590, 530, 630), "direction": "前", "distance": None}
+    assert len(yolo_buoy.merge_offscreen_targets(
+        frame, [near_icon], anchor_detect=anchor_detect)) == 1
+
+    far = {"class_name": "task_icon", "class_label": "任务图标", "conf": 0.9,
+           "box": (100, 100, 140, 140), "direction": "前", "distance": None}
+    merged = yolo_buoy.merge_offscreen_targets(frame, [far], anchor_detect=anchor_detect)
+    assert len(merged) == 2 and merged[-1]["direction"] == "左后"
+
+    onscreen = dict(anchor, offscreen=False, direction="前")
+    assert yolo_buoy.merge_offscreen_targets(
+        frame, [far], anchor_detect=lambda frame_bgr: {"targets": [onscreen]}) == [far]
+
+
+def test_detect_runs_anchor_chevron_detection(monkeypatch):
+    """YOLO 的 detect() 路径必须调用旧锚点 chevron 判定并保留方向条目。"""
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    anchor = {"type": "奇波", "direction": "后", "distance": 161, "offscreen": True,
+              "confidence": 0.9, "icon_center": (949, 935), "box": (924, 965, 50, 20)}
+    monkeypatch.setattr(yolo_buoy, "detect_yolo", lambda frame_bgr: [])
+    monkeypatch.setattr("src.image.waypoint_buoy.detect",
+                        lambda frame_bgr: {"found": True, "targets": [anchor]})
+    targets = yolo_buoy.detect(frame)
+    assert [target["direction"] for target in targets] == ["后"]
+    assert targets[0]["source"] == "anchor"
+
+
+def test_publish_offscreen_row_keeps_single_status_panel(monkeypatch):
+    captured = {}
+
+    class _Overlay:
+        def set_enabled(self, enabled):
+            captured["enabled"] = enabled
+
+        def update_layer(self, layer, boxes, **kwargs):
+            captured[layer] = [box.label for box in boxes]
+
+    monkeypatch.setattr("src.perception.debug_overlay.get_debug_overlay", lambda: _Overlay())
+    worker = yolo_buoy.YoloDisplayWorker(False)
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    worker._publish([
+        {"class_name": "buoy_kibo", "class_label": "奇波浮标", "conf": 0.9,
+         "box": None, "direction": "后", "distance": 161, "offscreen": True},
+        {"class_name": "hp_bar", "class_label": "怪物血条", "conf": 0.8,
+         "box": (100, 200, 140, 206), "direction": "右", "distance": None},
+    ], frame)
+    assert captured["yolo_status"] == ["奇波浮标 后 161m", "怪物血条 右 -"]
+    assert len(captured["yolo_boxes"]) == 1
+    assert "buoy_status" not in captured   # 旧 worker 不再画第二层面板

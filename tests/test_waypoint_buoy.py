@@ -358,28 +358,40 @@ def test_disabled_worker_has_no_thread_and_never_submits():
     assert worker._thread is None
 
 
-# ── 接线守卫：farm 执行器（静态断言，不真跑农场）────────────────
+# ── 接线守卫：旧锚点浮标显示已从任务路径退役（静态断言，不真跑）────────
 
-def test_farm_route_runner_wires_buoy_display():
-    """接线守卫：farm 执行器创建/投递/关闭显示线程，overlay 认浮标开关。
+def test_task_paths_no_longer_wire_buoy_display():
+    """旧锚点浮标显示退役：任务路径不再创建/投递/关闭 BuoyDisplayWorker。
 
-    刻意不跑 run_farm_route：它依赖 task/localizer/实时帧，成本与副作用过高。
-    本测试只锁接线文本；默认关闭零开销的行为由上面的 disabled worker 用例覆盖。
+    刻意不跑 run_farm_route/AutopilotRunner：依赖 task/localizer/实时帧，成本过高。
+    本测试锁任务接线文本，保证叠加层只剩 YOLO 一层；默认关闭零开销的行为由
+    disabled worker 用例覆盖。
     """
+    from src.autopilot import runner
     from src.tasks import farm_route_runner
+    from src.tasks.onetime import special_kibo_scan_task
 
-    source = inspect.getsource(farm_route_runner)
-    assert ("BuoyDisplayWorker(bool(getattr(task, 'config', {}).get('浮标识别显示', False)))"
-            in source)
+    farm = inspect.getsource(farm_route_runner)
+    assert "BuoyDisplayWorker" not in farm
+    assert "buoy_display" not in farm
+    assert "浮标识别显示" not in farm
 
-    wrapper = source.split("def run_farm_route(", 1)[1].split("def _run_farm_route_impl(", 1)[0]
+    wrapper = farm.split("def run_farm_route(", 1)[1].split("def _run_farm_route_impl(", 1)[0]
     assert "try:" in wrapper and "finally:" in wrapper
-    assert "buoy_display.close()" in wrapper
+    assert "saver.close()" in wrapper
 
-    grab = source.split("def _grab_world():", 1)[1].split("heading_reader =", 1)[0]
+    grab = farm.split("def _grab_world():", 1)[1].split("heading_reader =", 1)[0]
     assert 'getattr(task, "config", {}).get("识别框叠加显示", False)' in grab
-    assert 'getattr(task, "config", {}).get("浮标识别显示", False)' in grab
 
-    pose = source.split("def _update_pose(frame):", 1)[1].split("def _sync_takeoff_mode", 1)[0]
-    assert "buoy_display.submit(frame)" in pose
-    assert pose.index("buoy_display.submit(frame)") < pose.index("localizer.locate(")
+    pose = farm.split("def _update_pose(frame):", 1)[1].split("def _sync_takeoff_mode", 1)[0]
+    assert "buoy_display.submit(frame)" not in pose
+
+    cruise = inspect.getsource(runner)
+    assert "BuoyDisplayWorker" not in cruise
+    assert "_buoy_display" not in cruise
+    assert "浮标识别显示" not in cruise
+    assert ("ov_enabled = bool(getattr(task, 'config', {}).get('识别框叠加显示', False))"
+            in cruise)
+
+    task_source = inspect.getsource(special_kibo_scan_task)
+    assert "浮标识别显示" not in task_source
