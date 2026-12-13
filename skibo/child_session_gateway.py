@@ -148,7 +148,7 @@ async def proxy_websocket(scope, receive, send, port, token):
     try:
         async with connect(f'ws://127.0.0.1:{port}{_target(scope, query)}', additional_headers=headers,
                            subprotocols=scope.get('subprotocols') or None, proxy=None,
-                           open_timeout=5, close_timeout=2, max_size=None) as upstream:
+                           compression=None, max_queue=4, open_timeout=5, close_timeout=2, max_size=None) as upstream:
             await client.accept(subprotocol=upstream.subprotocol)
             tasks = [asyncio.create_task(pump(upstream)) for pump in (upload, download)]
             try:
@@ -222,6 +222,7 @@ class ApapHostDispatcher:
             yield
         finally:
             self.manager.cancel_connect.set()
+            self.manager.cancel_start()
             if self.auto_connect:
                 await asyncio.gather(self.auto_connect, return_exceptions=True)
             async with self.transition:
@@ -233,7 +234,12 @@ class ApapHostDispatcher:
     async def start_local(self):
         async with self.transition:
             if self.manager.mode == 'local' and self.runtime is None:
-                runtime, app, start, close = self.local_factory()
+                self.manager.lease.acquire()
+                try:
+                    runtime, app, start, close = self.local_factory()
+                except BaseException:
+                    self.manager.lease.release()
+                    raise
                 self.runtime, self.local = runtime, app
                 self.close_local_resources = close
                 app.state.api.on_restart = self.on_restart
@@ -278,6 +284,7 @@ class ApapHostDispatcher:
             raise SessionConflict('本地引擎尚未完成停止，请稍后重试')
         await asyncio.to_thread(self.local.state.api.release_runtime_models)
         self.runtime = self.local = None
+        self.manager.lease.release()
         del runtime, runner, thread
         await asyncio.to_thread(gc.collect)
 
@@ -311,6 +318,7 @@ class ApapHostDispatcher:
 
     def shutdown(self):
         self.manager.cancel_connect.set()
+        self.manager.cancel_start()
 
     async def _switch(self, mode):
         if mode == 'child':
@@ -360,13 +368,17 @@ class ApapHostDispatcher:
         prefix = '/api/child-session'
 
         @shell.get(prefix + '/status')
-        async def status():
+        async def status(refresh: bool = False):
+            if refresh:
+                return await asyncio.to_thread(self.manager.status, self.runtime is not None, True)
             return await self._status()
 
         @shell.post(prefix + '/mode')
         async def mode(body: ModeBody):
             if body.mode not in ('child', 'local'):
                 return error(422, 'mode 必须为 local 或 child')
+            if body.mode == 'local':
+                self.manager.cancel_start()
             return await self._operate(lambda: self._switch(body.mode))
 
         @shell.post(prefix + '/config')
@@ -395,6 +407,7 @@ class ApapHostDispatcher:
 
         @shell.post(prefix + '/disconnect')
         async def disconnect(body: DisconnectBody | None = None):
+            self.manager.cancel_start()
             return await self._operate(lambda: asyncio.to_thread(
                 self.manager.disconnect, body.logoff if body else None))
 

@@ -144,7 +144,10 @@ class ChildSessionTests(unittest.TestCase):
                 request = json.loads(line)
                 self.requests.append(request)
                 cmd = request['cmd']
-                if cmd == 'connect':
+                if cmd == 'check_env':
+                    self.output.put(json.dumps({'type': 'response', 'id': request['id'], 'ok': True,
+                                                'data': {'is_ready': True}}) + '\n')
+                elif cmd == 'connect':
                     self.output.put(json.dumps({'type': 'response', 'id': request['id'], 'ok': True,
                                                 'data': {'session_id': 8, 'preview_visible': False}}) + '\n')
                 elif cmd == 'launch':
@@ -170,7 +173,7 @@ class ChildSessionTests(unittest.TestCase):
             self.assertEqual(manager.last_error, 'Desktop token not ready')
             self.assertIsNone(manager.worker_port)
             self.assertIsNone(manager.session_id)
-            self.assertEqual([r['cmd'] for r in process.requests], ['connect', 'launch', 'disconnect', 'shutdown'])
+            self.assertEqual([r['cmd'] for r in process.requests], ['check_env', 'connect', 'launch', 'disconnect', 'shutdown'])
 
     def test_child_worker_cli_and_parent_watchdog(self):
         import app_desktop
@@ -243,6 +246,8 @@ class FakeWorkerHost:
         self.launch_commands = []
 
     def request(self, cmd, **fields):
+        if cmd == 'check_env':
+            return {'is_ready': True}
         if cmd == 'connect':
             self.events.append('connect')
             return {'session_id': 7, 'preview_visible': fields['show_preview']}

@@ -307,6 +307,15 @@ const childSessionKey = ['child-session'] as const
 const childSessionMutationKey = ['child-session-action'] as const
 const childSessionRuntimeKeys = [['health'], ['gates'], ['config-schema'], ['config'], ['maps']]
 
+export function useRefreshChildEnvironment() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: api.childSessionRefresh,
+    onMutate: () => qc.cancelQueries({ queryKey: childSessionKey }),
+    onSuccess: (data) => { qc.setQueryData(childSessionKey, data) },
+  })
+}
+
 export function useChildSessionStatus() {
   return useQuery({
     queryKey: childSessionKey,

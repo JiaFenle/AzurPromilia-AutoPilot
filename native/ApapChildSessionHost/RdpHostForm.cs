@@ -18,7 +18,9 @@ internal sealed class RdpHostForm : Form
     private readonly Button _toggleReadOnlyButton;
     private readonly Button _topMostButton;
     private RdpControl? _control;
-    private ITaskbarList? _taskbar;
+    private Task _taskbarUpdate = Task.CompletedTask;
+    private int _styleGeneration;
+    private bool _hideQueued;
     private bool _preview;
     private bool _readOnly;
     private RdpCredentials.Login? _login;
@@ -27,6 +29,9 @@ internal sealed class RdpHostForm : Form
     internal bool PreviewReadOnly => _readOnly;
     internal bool RdpConnected { get; private set; }
     internal bool RdpLoginComplete { get; private set; }
+    internal bool InitialSocketFailure { get; private set; }
+    internal static bool CanRetry(int reason, bool connected, bool loggedIn) =>
+        reason == 516 && !connected && !loggedIn;
     internal string? ConnectionFailure { get; private set; }
     internal event Action<string>? Dropped;
     internal event Action? PreviewHidden;
@@ -128,10 +133,28 @@ internal sealed class RdpHostForm : Form
 
     internal RdpCredentials.Login? EnsureCredentials() => RdpCredentials.Get(_rejectedCredentials);
 
-    internal void Connect(int width, int height, bool preview, RdpCredentials.Login login, bool readOnly = false)
+    internal sealed record Profile(string Clsid, bool LateChildMode);
+    internal const string Client9 = "{8B918B82-7985-4C24-89DF-C33AD2BBFBCD}";
+    internal static Profile[] Profiles(string primary, bool hasClient9, Profile? preferred = null)
     {
-        Disconnect();
+        var options = new List<Profile> { new(primary, false) };
+        if (hasClient9) options.Add(new(Client9, true));
+        options.Add(new(primary, true));
+        return options.Distinct().OrderByDescending(x => x == preferred).ToArray();
+    }
+
+    internal static Profile[] AvailableProfiles(Profile? preferred)
+    {
+        using var key = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey($@"CLSID\{Client9}\InprocServer32");
+        return Profiles(ResolveClsid(), key != null, preferred);
+    }
+
+    internal void Connect(int width, int height, bool preview, RdpCredentials.Login login, bool readOnly,
+        Profile profile, bool retry)
+    {
+        Disconnect(keepPreview: retry);
         ConnectionFailure = null;
+        InitialSocketFailure = false;
         try { RdpCredentials.TrustLocalCertificate(); }
         catch (Exception ex) when (ex is System.Security.Cryptography.CryptographicException or InvalidOperationException
             or UnauthorizedAccessException)
@@ -139,11 +162,12 @@ internal sealed class RdpHostForm : Form
             Warning?.Invoke(ex.Message);
         }
 
+        if (!retry) SetPreview(preview, readOnly);
+        // Allow ActiveX initialization before applying the input gate after Connect.
         _hostPanel.Enabled = true;
-        SetPreview(preview, readOnly);
         if (!Visible) Show();
         ApplyPreviewStyle();
-        var control = new RdpControl(ResolveClsid()) { Dock = DockStyle.Fill };
+        var control = new RdpControl(profile.Clsid) { Dock = DockStyle.Fill };
         _control = control;
         var initialize = (ISupportInitialize)control;
         initialize.BeginInit();
@@ -152,14 +176,25 @@ internal sealed class RdpHostForm : Form
         control.CreateControl();
 
         object ocx = control.Ocx;
-        ComEventsHelper.Combine(ocx, EventInterface, 2, (Action)(() => RdpConnected = true));
-        ComEventsHelper.Combine(ocx, EventInterface, 3, (Action)(() => { RdpLoginComplete = true; SaveLogin(); }));
-        ComEventsHelper.Combine(ocx, EventInterface, 4, (Action<int>)(reason => ReportFailure($"RDP disconnected (reason {reason}).")));
-        ComEventsHelper.Combine(ocx, EventInterface, 10, (Action<int>)(code => ReportFailure($"RDP fatal error ({code}).")));
+        ComEventsHelper.Combine(ocx, EventInterface, 2, (Action)(() => { if (_control == control) { RdpConnected = true; } }));
+        ComEventsHelper.Combine(ocx, EventInterface, 3, (Action)(() => { if (_control != control) return; RdpLoginComplete = true; SaveLogin(); }));
+        ComEventsHelper.Combine(ocx, EventInterface, 4, (Action<int>)(reason =>
+        {
+            if (_control != control || ConnectionFailure != null) return;
+            InitialSocketFailure = CanRetry(reason, RdpConnected, RdpLoginComplete);
+            int? extended = null;
+            try { extended = (int)((dynamic)ocx).ExtendedDisconnectReason; }
+            catch (Exception ex) when (ex is COMException or RuntimeBinderException or InvalidOperationException) { }
+            ReportFailure($"RDP disconnected (reason {reason}). extended={extended?.ToString() ?? "unknown"}, connected={RdpConnected}, login={RdpLoginComplete}"
+                + (reason == 516 ? " 本机子会话连接失败，请检查远程桌面服务及本地监听状态。首次启用后可重启电脑再试。" : ""),
+                rejectCredential: reason != 516);
+        }));
+        ComEventsHelper.Combine(ocx, EventInterface, 10, (Action<int>)(code => { if (_control == control && ConnectionFailure == null) ReportFailure($"RDP fatal error ({code})."); }));
         _login = login;
 
         object childMode = true;
-        ((IRdpExtendedSettings)ocx).SetProperty("ConnectToChildSession", ref childMode);
+        var settings = (IRdpExtendedSettings)ocx;
+        if (!profile.LateChildMode) settings.SetProperty("ConnectToChildSession", ref childMode);
         dynamic rdp = ocx;
         rdp.Server = "localhost";
         rdp.DesktopWidth = width;
@@ -178,11 +213,14 @@ internal sealed class RdpHostForm : Form
         ConfigureAdvanced(ocx, a => a.DisplayConnectionBar = false, "DisplayConnectionBar");
         ConfigureAdvanced(ocx, a => a.PinConnectionBar = false, "PinConnectionBar");
         ConfigureAdvanced(ocx, a => a.SmartSizing = true, "SmartSizing");
+        // Skip wallpaper, full-window drag, menu animation and themes in this RDP connection.
+        ConfigureAdvanced(ocx, a => a.PerformanceFlags = 0x0F, "PerformanceFlags");
         ConfigureAdvanced(ocx, a => a.RedirectDrives = false, "RedirectDrives");
         ConfigureAdvanced(ocx, a => a.RedirectPrinters = false, "RedirectPrinters");
         ConfigureAdvanced(ocx, a => a.EnableCredSspSupport = true, "EnableCredSspSupport");
         ConfigureAdvanced(ocx, a => a.AuthenticationLevel = 2u, "AuthenticationLevel");
         EnableCredentialSaving(ocx);
+        if (profile.LateChildMode) settings.SetProperty("ConnectToChildSession", ref childMode);
         rdp.Connect();
         ApplyReadOnlyState();
     }
@@ -238,19 +276,23 @@ internal sealed class RdpHostForm : Form
         catch (Win32Exception ex) { Warning?.Invoke($"Could not save APAP credentials: {ex.Message}"); }
     }
 
-    private void ReportFailure(string message)
+    private void ReportFailure(string message, bool rejectCredential = true)
     {
         if (_control is null) return;
-        if (_login?.Source is { } source) _rejectedCredentials.Add(source);
+        if (rejectCredential && _login?.Source is { } source) _rejectedCredentials.Add(source);
         _login = null;
         RdpConnected = false;
         RdpLoginComplete = false;
         ConnectionFailure = message;
         // Defer UI changes until after returning from the ActiveX connection point.
-        BeginInvoke(() => Dropped?.Invoke(message));
+        var sourceControl = _control;
+        BeginInvoke(() =>
+        {
+            if (_control == sourceControl && ConnectionFailure == message) Dropped?.Invoke(message);
+        });
     }
 
-    internal void Disconnect()
+    internal void Disconnect(bool keepPreview = false)
     {
         if (_control is { } control)
         {
@@ -273,34 +315,45 @@ internal sealed class RdpHostForm : Form
         _login = null;
         RdpConnected = false;
         RdpLoginComplete = false;
+        if (keepPreview) return;
         TopMost = false;
         SetPreview(false, readOnly: false);
     }
 
+    internal static bool AcceptInput(bool visible, bool readOnly) => visible && !readOnly;
+
     internal void SetPreview(bool visible, bool? readOnly = null)
     {
+        bool changing = _preview != visible;
         if (_preview && !visible && WindowState == FormWindowState.Normal)
             _previewBounds = Bounds;
         _preview = visible;
         if (readOnly.HasValue) _readOnly = readOnly.Value;
+        if (!visible)
+        {
+            if (TopMost) TopMost = false;
+            Opacity = 0;
+        }
+        ApplyReadOnlyState();
         _toolbar.Visible = visible;
-        if (!visible || _readOnly) ReleaseFocus();
-        ApplyPreviewStyle();
+        if (!changing) return;
         WindowState = FormWindowState.Normal;
         Bounds = visible ? _previewBounds : new Rectangle(HiddenLocation, _previewBounds.Size);
-        Opacity = visible ? 1 : 0;
         if (visible && !Visible) Show();
         ApplyPreviewStyle();
-        ApplyReadOnlyState();
-        if (visible) Activate();
+        if (visible)
+        {
+            Opacity = 1;
+            if (!_readOnly) Activate();
+        }
     }
 
     private void ApplyReadOnlyState()
     {
-        bool lockInput = _preview && _readOnly;
-        if (lockInput) ReleaseFocus();
-        _hostPanel.Enabled = !lockInput;
-        if (_control is not null) _control.Enabled = !lockInput;
+        bool enabled = AcceptInput(_preview, _readOnly);
+        if (!enabled) ReleaseFocus();
+        _hostPanel.Enabled = enabled;
+        if (_control is not null) _control.Enabled = enabled;
         UpdateToolbarVisuals();
     }
 
@@ -321,7 +374,9 @@ internal sealed class RdpHostForm : Form
 
     private void ReleaseFocus()
     {
-        if (ActiveControl == _control) ActiveControl = null;
+        if (_control is not { IsDisposed: false } control) return;
+        if (control.Capture) control.Capture = false;
+        if (ActiveControl == control || control.ContainsFocus) ActiveControl = null;
     }
 
     private void ApplyPreviewStyle()
@@ -333,18 +388,27 @@ internal sealed class RdpHostForm : Form
         const uint FrameChangedNoActivate = 0x20 | 0x10 | 0x02 | 0x01;
         SetWindowPos(Handle, _preview ? IntPtr.Zero : new IntPtr(1), 0, 0, 0, 0,
             FrameChangedNoActivate | (_preview ? 0x04u : 0)); // HWND_BOTTOM for the hidden window.
-        try
+        // Explorer can be busy building Task View. Never wait on shell COM
+        // from the window thread, especially inside WM_SYSCOMMAND.
+        var window = Handle;
+        var show = _preview;
+        int generation = Interlocked.Increment(ref _styleGeneration);
+        _taskbarUpdate = _taskbarUpdate.ContinueWith(_ =>
         {
-            if (_taskbar is null)
+            if (generation != Volatile.Read(ref _styleGeneration)) return;
+            ITaskbarList? tabs = null;
+            try
             {
                 var type = Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11D0-958A-006097C9A090"))!;
-                _taskbar = (ITaskbarList)Activator.CreateInstance(type)!;
-                _taskbar.HrInit();
+                tabs = (ITaskbarList)Activator.CreateInstance(type)!;
+                tabs.HrInit();
+                if (generation != Volatile.Read(ref _styleGeneration)) return;
+                if (show) tabs.AddTab(window);
+                else tabs.DeleteTab(window);
             }
-            if (_preview) _taskbar.AddTab(Handle);
-            else _taskbar.DeleteTab(Handle);
-        }
-        catch (COMException) { /* Explorer may not be running. */ }
+            catch (COMException) { /* Explorer may be restarting. */ }
+            finally { if (tabs is not null) Marshal.ReleaseComObject(tabs); }
+        }, TaskScheduler.Default);
     }
 
     protected override void WndProc(ref Message message)
@@ -357,7 +421,16 @@ internal sealed class RdpHostForm : Form
         if (!_preview && message.Msg == 0x0086) message.WParam = IntPtr.Zero; // WM_NCACTIVATE
         if (message.Msg == 0x0112 && ((long)message.WParam & 0xFFF0) == 0xF020) // SC_MINIMIZE
         {
-            HidePreview();
+            if (_preview && !_hideQueued)
+            {
+                _hideQueued = true;
+                int generation = _styleGeneration;
+                BeginInvoke(() =>
+                {
+                    _hideQueued = false;
+                    if (!IsDisposed && _preview && generation == _styleGeneration) HidePreview();
+                });
+            }
             return;
         }
         base.WndProc(ref message);
@@ -381,11 +454,7 @@ internal sealed class RdpHostForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && _taskbar is not null)
-        {
-            Marshal.ReleaseComObject(_taskbar);
-            _taskbar = null;
-        }
+        Interlocked.Increment(ref _styleGeneration);
         base.Dispose(disposing);
     }
 
@@ -397,7 +466,7 @@ internal sealed class RdpHostForm : Form
             if (key?.GetValue(null) is string value && Guid.TryParse(value, out Guid clsid))
                 return clsid.ToString("B");
         }
-        return "{8B918B82-7985-4C24-89DF-C33AD2BBFBCD}";
+        return Client9;
     }
 
     private sealed class RdpControl(string clsid) : AxHost(clsid)

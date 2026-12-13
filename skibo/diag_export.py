@@ -189,7 +189,7 @@ def export_diagnostic_bundle(
                 p for p in logs_dir.iterdir()
                 if p.is_file() and p.suffix.lower() in ('.log', '.jsonl', '.txt') and p.stat().st_size > 0
             ]
-            log_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            log_files.sort(key=lambda p: (p.name == 'child-session-startup.log', p.stat().st_mtime), reverse=True)
             for lp in log_files[:MAX_LOG_FILES]:
                 try:
                     size = lp.stat().st_size
