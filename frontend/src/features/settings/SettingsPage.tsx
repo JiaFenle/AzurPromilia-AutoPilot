@@ -1,5 +1,6 @@
 import { ChildSessionPanel } from './ChildSessionPanel'
 import { AboutPage } from './AboutPage'
+import { StoragePage } from './StoragePage'
 import { SpecialKiboAlarmSettings } from './SpecialKiboAlarmSettings'
 import { ResourceSetupPanel } from '@/features/setup/ResourceSetupPanel'
 import { OptimizationModules } from './OptimizationModules'
@@ -200,11 +201,12 @@ export function SettingsPage() {
   const childSessionLocked = useEngine((state) => isTaskActive(state.snapshot) || state.snapshot.recording_active === true)
   const { settingsSection, setSettingsSection, experimentalUnlocked, showTerrain3D, setShowTerrain3D } = useUi()
   const cats = visibleConfigCategories(schema.data?.categories, schema.data?.experiments, experimentalUnlocked)
-  const sections = [{ key: 'resources', title: '运行资源' }, { key: 'child-session', title: '后台子会话' }, ...cats.map((c) => ({ key: c.key, title: c.title })), { key: 'about', title: '关于与诊断' }]
+  const sections = [{ key: 'resources', title: '运行资源' }, { key: 'storage', title: '存储管理' }, { key: 'child-session', title: '后台子会话' }, ...cats.map((c) => ({ key: c.key, title: c.title })), { key: 'about', title: '关于与诊断' }]
   const about = settingsSection === 'about'
   const resources = settingsSection === 'resources'
   const childSession = settingsSection === 'child-session'
-  const activeSection = resources || childSession || about ? settingsSection : (cats.find((c) => c.key === settingsSection) ?? cats[0])?.key
+  const storage = settingsSection === 'storage'
+  const activeSection = resources || storage || childSession || about ? settingsSection : (cats.find((c) => c.key === settingsSection) ?? cats[0])?.key
   const current = cats.find((c) => c.key === settingsSection) ?? cats[0]
   const experimental = current?.key === 'experimental'
   const commonItems = current?.items.filter((item) => experimental || !isAdvancedConfig(item.key)) ?? []
@@ -246,6 +248,8 @@ export function SettingsPage() {
         <div className="mx-auto max-w-3xl px-10 py-8">
           {resources ? (
             <ResourceSetupPanel />
+          ) : storage ? (
+            <StoragePage locked={childSessionLocked} />
           ) : childSession ? (
             <ChildSessionPanel locked={childSessionLocked} />
           ) : about ? (

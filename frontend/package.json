@@ -17,6 +17,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test:config": "node scripts/check-config-writes.mjs",
+    "test:storage": "node scripts/check-storage.mjs",
     "test:hotkey": "node scripts/check-hotkey-capture.mjs",
     "test:departure": "node scripts/check-route-departure.mjs",
     "test:patrol": "node scripts/check-patrol-state.mjs",
