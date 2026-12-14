@@ -223,13 +223,26 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
   const configPending = useConfigPending()
 
   const shinyStopOn = shinyStopItem ? shinyStopItem.value !== false : true
-  const shinyLevelRaw = String(shinyLevelItem?.value ?? 'medium').toLowerCase()
-  const shinyLevel: 'low' | 'medium' | 'high' =
-    shinyLevelRaw === 'low'
-      ? 'low'
-      : shinyLevelRaw === 'high' || shinyLevelRaw === 'ultra'
-        ? 'high'
-        : 'medium'
+  const shinyLevel: number = (() => {
+    const raw = shinyLevelItem?.value
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return Math.max(1, Math.min(6, Math.round(raw)))
+    }
+    const text = String(raw ?? '2').trim().toLowerCase()
+    if (text === 'low') return 1
+    if (text === 'medium' || text === 'strict') return 2
+    if (text === 'high' || text === 'ultra') return 3
+    const parsed = Number.parseInt(text, 10)
+    return Number.isFinite(parsed) ? Math.max(1, Math.min(6, parsed)) : 2
+  })()
+  const shinyLevelNames: Record<number, string> = {
+    1: '宽松',
+    2: '标准',
+    3: '严格',
+    4: '较严',
+    5: '极严',
+    6: '最高',
+  }
   const farmLoopOn = farmLoopItem?.value === true
   const farmCooldownMin = Number(farmCooldownItem?.value ?? 10) || 10
   const [cooldownVal, setCooldownVal] = useState(String(farmCooldownMin))
@@ -269,21 +282,32 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
           />
         </div>
         {shinyStopOn && (
-          <div className="mt-2.5 flex items-center justify-between gap-3">
-            <span className="whitespace-nowrap text-xs font-medium text-foreground">3D 浮标识别档位</span>
+          <div className="mt-2.5 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="whitespace-nowrap text-xs font-medium text-foreground">3D 浮标识别档位</span>
+                <Tip content="1 档最宽松（3 帧）→ 6 档最严格（8 帧防误报），默认 2 档" side="top">
+                  <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
+                </Tip>
+              </span>
+              <span className="whitespace-nowrap text-[11px] font-medium tabular-nums text-muted-foreground">
+                {shinyLevel} 档 · {shinyLevelNames[shinyLevel] ?? '标准'}
+              </span>
+            </div>
             <Segmented
               compact
               aria-label="3D 浮标识别档位"
-              className="w-32 shrink-0 [&_button]:whitespace-nowrap"
-              value={shinyLevel}
-              options={[
-                { value: 'low', label: '低', disabled: locked || configPending || !shinyLevelItem },
-                { value: 'medium', label: '中', disabled: locked || configPending || !shinyLevelItem },
-                { value: 'high', label: '高', disabled: locked || configPending || !shinyLevelItem },
-              ]}
+              className="w-full [&_button]:min-w-0 [&_button]:flex-1 [&_button]:px-0 [&_button]:tabular-nums"
+              value={String(shinyLevel)}
+              options={[1, 2, 3, 4, 5, 6].map((lv) => ({
+                value: String(lv),
+                label: String(lv),
+                disabled: locked || configPending || !shinyLevelItem,
+              }))}
               onValueChange={(v) => {
                 if (locked || configPending || !shinyLevelItem) return
-                const next = v === 'low' || v === 'high' ? v : 'medium'
+                const parsed = Number.parseInt(v, 10)
+                const next = Number.isFinite(parsed) ? Math.max(1, Math.min(6, parsed)) : 2
                 write.mutate({ key: '刷闪浮标识别档位', value: next })
               }}
             />
