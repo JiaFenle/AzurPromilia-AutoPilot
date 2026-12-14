@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from src.autopilot.aa_runner import AAPatrolRunner, SmoothAltitudeInterrupted
+from src.map.wasd_navigation import NavigationError
 from src.autopilot.brain import CRUISE, Command
 
 
@@ -29,7 +30,7 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
             stats={'holds': 15},
             release=Mock(),
         )
-        r.guard = SimpleNamespace(verdict=lambda: SimpleNamespace(stamp=99.95))
+        r.guard = SimpleNamespace(verdict=lambda: SimpleNamespace(stamp=99.95), fresh_positive=lambda: False)
         r._vertical_screen_guard = lambda: True
         r._vertical_path_block = Mock(return_value=path_block)
         r._straight_tick = lambda now, st: Command(hold=True, yaw_pixels=0, reason='straight')
@@ -67,6 +68,7 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
             post_guarded=True,
         )
         r.flight = SimpleNamespace(
+            release_all=Mock(),
             vertical_hold_snapshot=lambda token: receipt,
             VERTICAL_POST_SECONDS=1.5,
             _held_keys=set(),
@@ -104,7 +106,7 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
         r, st = self._make_runner(active=True, last_frame_age=0.90)
         with self.assertRaises(SmoothAltitudeInterrupted) as ctx:
             r._poll_vertical(100.0, st)
-        self.assertEqual(ctx.exception.reason, 'frame_stale')
+        self.assertEqual(ctx.exception.reason, 'hold_not_owned')
 
     def test_transient_frame_miss_still_enforces_path_block_safety(self):
         r, st = self._make_runner(active=True, last_frame_age=0.07, path_block='vertical_envelope')
@@ -227,7 +229,93 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
         r.flight.hold.assert_not_called()
         self.assertTrue(r._vertical_interrupted)
 
-    def test_rejoin_denied_no_progress_skips_skippable_waypoint_instead_of_aborting(self):
+    def test_locked_report_does_not_consume_stage_or_append(self):
+        runner = object.__new__(AAPatrolRunner)
+        runner._async_report = True
+        runner.task = SimpleNamespace()
+        runner._is_pose_verified = Mock(return_value=True)
+        runner.controller = SimpleNamespace()
+        runner._receive_io = Mock()
+        runner._aa_io_failure = None
+        runner._last_publish_at = 0.
+        runner.writer = None
+        runner.pipeline = SimpleNamespace(report_lock=Mock())
+        runner.pipeline.report_lock.acquire.return_value = False
+        runner.report = {'trajectory': []}
+        runner._stage = 'old'
+        runner._publish(10., SimpleNamespace(position=(0., 0.), position_sigma=1., camera_yaw=0.))
+        runner.pipeline.report_lock.acquire.assert_called_once_with(blocking=False)
+        self.assertEqual(runner.report, {'trajectory': []})
+        self.assertEqual(runner._stage, 'old')
+        self.assertEqual(runner._last_publish_at, 0.)
+
+    def test_rejoin_preserves_crossing_cursor_and_expected_flight(self):
+        from src.autopilot.runner import AutopilotPatrolRunner
+        from src.map.geometry import Point
+        for ground, farm, takeoffs in ((False, False, 1), (True, False, 0), (False, True, 0)):
+            runner = object.__new__(AutopilotPatrolRunner)
+            runner.task = SimpleNamespace(_patrol_resume_cursor=7, _patrol_farm_route=farm,
+                _patrol_flight_state=Mock(return_value=False), _patrol_takeoff=Mock())
+            runner.route = [dict(x=index, y=0) for index in range(24)]
+            runner.route[7]['ground_arrival'] = ground
+            runner.origin = SimpleNamespace(position=Point(22., 0.))
+            runner.origin_error = runner.units = 1.
+            runner._depart()
+            self.assertEqual(runner.cursor, 7)
+            self.assertEqual(runner.task._patrol_takeoff.call_count, takeoffs)
+
+    def test_capture_jitter_waits_for_real_frame(self):
+        runner = object.__new__(AAPatrolRunner)
+        runner.clock = _FakeClock()
+        runner.clock.sleep = Mock()
+        runner._frame_stamp = 99.98
+        runner.task = SimpleNamespace(next_frame=Mock(side_effect=['duplicate', 'late', 'fresh']),
+            _first_capture=Mock(side_effect=[NavigationError('截图时间戳重复或未递增'),
+                NavigationError('截图时间戳轻微乱序'), 100.]))
+        runner.auto_report = {'stats': {'frames': 0}}
+        runner._miss = Mock()
+        self.assertEqual(runner._capture(100.), ('fresh', 100.))
+        runner._miss.assert_not_called()
+        self.assertEqual(runner.clock.sleep.call_count, 2)
+
+    def test_failed_compensation_keeps_action_unknown(self):
+        runner = self._make_fallback_runner(verdicts=[SimpleNamespace(fresh=True, screen='world', flight='airborne')])
+        runner.flight.hold.return_value = False
+        runner._terrain_alt = Mock()
+        record = {}
+        with self.assertRaises(SmoothAltitudeInterrupted):
+            runner._fallback_vertical_to_stationary(index=4, seconds=3., held_seconds=1.5,
+                reason='navigation_interrupted', action_id='climb', record=record)
+        self.assertEqual(record['status'], 'interrupted')
+        self.assertEqual(runner.task._patrol_action_unknown, {'climb'})
+        self.assertFalse(runner.task._patrol_altitude_done)
+        runner._terrain_alt.on_stationary_vertical.assert_not_called()
+
+    def test_partial_hold_uses_actual_seconds_once(self):
+        runner, state = self._make_runner()
+        runner._vertical['seconds'] = 3.
+        receipt = runner.flight.vertical_hold_snapshot(3)
+        receipt.safety_reason = 'heartbeat_deadline'
+        receipt.release_confirmed = True
+        receipt.held_seconds = 1.5
+        runner.task = SimpleNamespace()
+        runner._scale_smooth_altitude_seconds = Mock(return_value=6.)
+        runner._poll_vertical(100., state)
+        self.assertEqual(runner._vertical_coord().duration(runner._deferred_takeoff_climb), 1.5)
+        runner._scale_smooth_altitude_seconds.assert_not_called()
+
+    def test_guard_failure_never_marks_remaining_time_done(self):
+        runner, state = self._make_runner()
+        receipt = runner.flight.vertical_hold_snapshot(3)
+        receipt.safety_reason = 'heartbeat_deadline'
+        receipt.release_confirmed = True
+        runner._vertical_screen_guard = lambda: False
+        runner.task = SimpleNamespace(_patrol_altitude_done=set())
+        with self.assertRaises(SmoothAltitudeInterrupted):
+            runner._poll_vertical(100., state)
+        self.assertFalse(runner.task._patrol_altitude_done)
+
+    def test_rejoin_denied_no_progress_preserves_waypoint(self):
         from unittest.mock import patch
         from src.autopilot.brain import Brain, BrainConfig, GuidanceConfig, Waypoint
         from src.map.input_timeline import ReplayDenied
@@ -241,12 +329,18 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
         r.brain = Brain(wps, BrainConfig(allow_skip=True, max_stalls_per_point=2), GuidanceConfig(units=1.0), start_cursor=1, now=100.0)
         r.route = [{'point_id': w.point_id, 'name': w.point_id} for w in wps]
         r.auto_report = {'route_id': 'r1', 'stats': {'actions': 0, 'skips': 0}}
-        r._rejoin_pending = (SimpleNamespace(), 'stuck', 100.0)
-        with patch('src.autopilot.aa_rejoin.perform', side_effect=ReplayDenied('输入轨回放：原航段尚未取得足够实测进展，不反复停车接回')):
-            r._request(Command(request='stopped_rejoin', reason='stuck'))
-        self.assertEqual(r.brain.cursor, 2)
-        self.assertEqual(r.auto_report['stats']['skips'], 1)
-        self.assertTrue(any(p.get('kind') == 'skipped' and p.get('point_id') == 'w1' for p in r.brain.passed))
+        for reason in ('guard_stale', 'aa_renewal_stale', 'frame_miss'):
+            r._rejoin_pending = (SimpleNamespace(token=1), reason, 100.)
+            with patch('src.autopilot.aa_rejoin.source_token', return_value=1), \
+                    patch('src.autopilot.aa_rejoin.perform', side_effect=ReplayDenied('rejoin_progress_insufficient')):
+                with self.assertRaises(NavigationError):
+                    r._request(Command(request='stopped_rejoin', reason=reason))
+        self.assertEqual(r.brain.cursor, 1)
+        self.assertFalse(r.brain._stalls)
+        self.assertFalse(r.brain.passed)
+        r.brain._pending = ('skip', 'stuck')
+        r.brain.on_skip_done(101., (0., 0.))
+        self.assertIsNone(r.brain._pending)
 
     def test_rejoin_denied_no_progress_still_raises_on_final_waypoint(self):
         from unittest.mock import patch
@@ -261,9 +355,10 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
         r.brain = Brain(wps, BrainConfig(allow_skip=True, max_stalls_per_point=2), GuidanceConfig(units=1.0), start_cursor=1, now=100.0)
         r.route = [{'point_id': w.point_id, 'name': w.point_id} for w in wps]
         r.auto_report = {'route_id': 'r1', 'stats': {'actions': 0, 'skips': 0}}
-        r._rejoin_pending = (SimpleNamespace(), 'stuck', 100.0)
-        with patch('src.autopilot.aa_rejoin.perform', side_effect=ReplayDenied('输入轨回放：原航段尚未取得足够实测进展，不反复停车接回')):
-            with self.assertRaises(ReplayDenied):
+        r._rejoin_pending = (SimpleNamespace(token=1), 'stuck', 100.)
+        with patch('src.autopilot.aa_rejoin.source_token', return_value=1), \
+                patch('src.autopilot.aa_rejoin.perform', side_effect=ReplayDenied('rejoin_budget_exhausted')):
+            with self.assertRaises(NavigationError):
                 r._request(Command(request='stopped_rejoin', reason='stuck'))
         self.assertEqual(r.brain.cursor, 1)
 

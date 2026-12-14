@@ -1664,7 +1664,12 @@ class SpecialKiboScanTask(BaseGameTask):
         elif isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
             reason = "截图时间戳无效"
         elif stamp <= previous:
-            reason = "截图时间戳重复或未递增"
+            if stamp == previous and 0 <= age <= .2:
+                reason = '截图时间戳重复或未递增'
+            elif previous - stamp <= .010 and 0 <= age <= .2:
+                reason = '截图时间戳轻微乱序'
+            else:
+                reason = '截图时间戳过旧或倒退'
         elif age < 0:
             reason = "截图时钟不一致（QPC 时间在未来）"
             if age >= -.020:
@@ -3391,7 +3396,7 @@ class SpecialKiboScanTask(BaseGameTask):
             t0 = time.perf_counter()
             fix = loc.locate(frame, stamp, prior=(tx, ty), search_radius=float(tp_max_landing_units))
             elapsed = time.perf_counter() - t0
-            if not getattr(fix, "ok", False) or fix.position is None:
+            if not getattr(fix, 'accepted', False) or fix.position is None:
                 self.log_info(f"TP 小地图直定未命中，回退大地图兜底（{elapsed*1000:.0f}ms）")
                 return None
             sigma = float(fix.sigma)
@@ -3403,7 +3408,7 @@ class SpecialKiboScanTask(BaseGameTask):
             if dist_u + sigma > tp_max_landing_units:
                 self.log_info(f"TP 小地图直定偏离过大（{dist_u/max(1e-6,self._patrol_units):.1f}m），回退大地图兜底")
                 return None
-            measurement = Measurement(pt, stamp, str(stamp), self._wasd_context, verified=True)
+            measurement = Measurement(pt, stamp, str(stamp), self._wasd_context, verified=True, source='minimap_tp_arrival')
             self._first_report["observations"].append({
                 "label": "teleport_arrival", "measurement": asdict(measurement),
                 "uncertainty_world": sigma, "snapshot_count": 1, "source": "minimap_tp_arrival",
@@ -5973,11 +5978,12 @@ class SpecialKiboScanTask(BaseGameTask):
         comes first; bigmap-only retains its configured 25s anchor strategy.
         """
         # 每条航线的升降完成记录；两种控制方式都会读，必须在分派前重置（镜头模式曾因此 AttributeError）。
-        self._patrol_altitude_done = set(getattr(self, '_patrol_retry_suppress', ()))
-        self._patrol_gather_done = set()
-        self._patrol_farm_done = set()
-        self._patrol_action_done = set()
-        self._patrol_action_unknown = set()
+        if getattr(self, '_patrol_resume_cursor', None) is None:
+            self._patrol_altitude_done = set(getattr(self, '_patrol_retry_suppress', ()))
+            self._patrol_gather_done = set()
+            self._patrol_farm_done = set()
+            self._patrol_action_done = set()
+            self._patrol_action_unknown = set()
         if execution_options is not None:
             from src.autopilot.aa_runner import follow_aa_route
             return follow_aa_route(self, controller, learning, route, origin, error,
@@ -8750,11 +8756,11 @@ class SpecialKiboScanTask(BaseGameTask):
                     waypoints=live_points, coverage_radius_units=self._effective_scan_radius_m()*self._patrol_units)
                 _rejoin_bundle = rejoin_route_override.pop(route_index, None)
                 if _rejoin_bundle is not None:
-                    route, origin, error = _rejoin_bundle
+                    resume_cursor, origin, error = _rejoin_bundle
                     last_fix = (origin, error)
                     self._patrol_last_fix = last_fix
                     self.log_info(
-                        f"航线 {self._patrol_active_route_id} 原地接回生效：跳过起点 TP，从当前实测位置继续剩余 {len(route)} 个航点",
+                        f'航线 {self._patrol_active_route_id} 原地接回，从第 {resume_cursor + 1}/{len(route)} 航点继续',
                         notify=True,
                     )
                 else:
@@ -8873,7 +8879,10 @@ class SpecialKiboScanTask(BaseGameTask):
                     is_farm_route = (getattr(planned, 'farm_profile', None) is not None
                                      if use_route_objects else (isinstance(planned, dict) and planned.get('farm_profile') is not None))
                     ground_start = len(route) > 1 and bool(route[1].get('ground_arrival'))
-                    if is_farm_route:
+                    self._patrol_farm_route = is_farm_route
+                    if _rejoin_bundle is not None:
+                        self._first_stage('原地接回：保留动作记录，按当前航段核验飞行状态')
+                    elif is_farm_route:
                         self._first_stage('刷怪/刷闪工作站直接陆行出发，不自动起飞（避免触发 Ctrl 慢走）')
                     elif macro_track is not None:
                         self._first_stage('按键宏路线接手全部按键与鼠标操作；不自动起飞')
@@ -8941,6 +8950,8 @@ class SpecialKiboScanTask(BaseGameTask):
                     else:
                         route_err = None
                         smooth_exc = None
+                        self._patrol_failed_cursor = None
+                        self._patrol_resume_cursor = resume_cursor if _rejoin_bundle is not None else None
                         try:
                             result = self._patrol_follow_route(controller, learning, route, origin, error,
                                                                start_counter=self._patrol_run_pulses)
@@ -8955,53 +8966,17 @@ class SpecialKiboScanTask(BaseGameTask):
                         except NavigationError as nav_exc:
                             route_err = str(nav_exc)
                             result = None
+                        finally:
+                            self._patrol_resume_cursor = None
                         if smooth_exc is not None:
                             action = self._classify_smooth_altitude_batch_action(
                                 smooth_exc, launch=launch, retries_used=route_retries.get(route_index, 0))
                             if action == 'pause':
                                 raise smooth_exc
-                            if hasattr(self._flight, 'reset_cancel'):
-                                self._flight.reset_cancel()
-                            sm_reason = getattr(smooth_exc, 'reason', None) or ''
-                            sm_dispatched = bool(getattr(smooth_exc, 'dispatched', True))
-                            rid = str(self._patrol_active_route_id or route_index)
-                            route_name = (planned.name if use_route_objects else planned.get('name', ''))
-                            if action == 'retry':
-                                route_retries[route_index] = route_retries.get(route_index, 0) + 1
-                                smooth_recovery_require_verified_tp = True
-                                self.log_info(
-                                    f'航线 {rid} 移动升降未派发且遇瞬时失读（{sm_reason}），重新传送并核验落地后重试（1/1）',
-                                    notify=True,
-                                )
-                                self._patrol_checkpoint(f'route {route_index} smooth retry 1: {route_err}')
-                                continue
-                            failed_row = {
-                                'route_id': rid, 'name': route_name,
-                                'status': route_err, 'reason': sm_reason,
-                                'dispatched': sm_dispatched, 'release_confirmed': smooth_exc.release_confirmed,
-                                'pulses': self._patrol_run_pulses,
-                                'waypoints': len(route), 'passed': list(report.get('run_passed') or []),
-                            }
-                            report.setdefault('routes_failed', []).append(failed_row)
-                            report.setdefault('skipped_routes', []).append(
-                                {'route_id': rid, 'name': route_name, 'reason': route_err})
-                            if route_index + 1 < len(multi_routes):
-                                smooth_recovery_require_verified_tp = True
-                                self.log_info(
-                                    f'航线 {rid} 平滑升降安全中止（{sm_reason or route_err}），跳过本条继续下一条航线',
-                                    notify=True,
-                                )
-                                self._patrol_checkpoint(f'route {route_index} smooth skipped: {route_err}')
-                                route_index += 1
-                                continue
-                            self.log_info(
-                                f'末条航线 {rid} 平滑升降安全中止（{sm_reason or route_err}），已记录未完成',
-                                notify=True,
-                            )
-                            self._patrol_checkpoint(f'route {route_index} final smooth skipped: {route_err}')
-                            route_index += 1
-                            continue
+                            smooth_recovery_require_verified_tp = True
                         if route_err is not None:
+                            if self._route_attempt_has_dispatched_or_unknown_actions(report, altitude_offset, independent_offset):
+                                raise NavigationError(f'{route_err}；升降或独立动作未确认，禁止自动重传')
                             auto_rep = report.get('autopilot') if isinstance(report.get('autopilot'), dict) else {}
                             runner_dirty = (
                                 auto_rep.get('pipeline_stopped') is False
@@ -9015,9 +8990,12 @@ class SpecialKiboScanTask(BaseGameTask):
                                      or runner_dirty
                                      or getattr(self, '_patrol_interrupted', False)
                                      or not game_input_allowed(self)
-                                     or any(k in route_err for k in ('焦点/输入门控拒绝', '预算用尽', '任务已停止', '分辨率')))
+                                     or any(k in route_err for k in ('焦点/输入门控拒绝', '预算用尽', '任务已停止', '分辨率', '松键未确认')))
+                            if fatal:
+                                raise NavigationError(route_err)
                             if not fatal:
-                                self._flight.release_all()
+                                if self._flight.release_all() is False or getattr(self._flight, '_held_keys', None):
+                                    raise NavigationError('松键未确认，禁止自动重传')
                                 if hasattr(self._flight, 'reset_cancel'):
                                     self._flight.reset_cancel()
                                 # 若看门狗或异常已终止旧 FlightController，确认全松键后原地重建新控制器以允许航线自恢复
@@ -9047,43 +9025,25 @@ class SpecialKiboScanTask(BaseGameTask):
                                 rid = str(self._patrol_active_route_id or route_index)
                                 route_name = (planned.name if use_route_objects else planned.get("name", ""))
                                 steps = policy_steps(policy)
+                                if smooth_exc is not None and smooth_exc.dispatched:
+                                    steps = tuple(step for step in steps if step not in ('retry', 'rejoin'))
                                 per_route_config_err = any(
                                     k in route_err for k in ('首点没有入段', '航线为空', '缺少本航线的小地图走廊'))
-                                # 步骤 1：失败原地接回（无需回起点 TP，按当前实测坐标找最近未走航点续飞；若为空中航线且已落地则顺手补起飞）
+                                failed_cursor = getattr(self, '_patrol_failed_cursor', None)
                                 if ('rejoin' in steps and not per_route_config_err
                                         and timeline is None and derived_route is None and macro_track is None
+                                        and type(failed_cursor) is int and 0 <= failed_cursor < len(route)
                                         and route_rejoins.get(route_index, 0) < 1 and len(route) >= 2):
                                     try:
-                                        cur_fix_r = getattr(self, '_patrol_last_fix', None)
-                                        re_origin, re_err = None, 25.0
-                                        if cur_fix_r and cur_fix_r[0] is not None and getattr(cur_fix_r[0], 'position', None) is not None:
-                                            re_origin, re_err = cur_fix_r[0], float(cur_fix_r[1] or 25.0)
-                                        else:
-                                            obs_r = self._patrol_observe_with_retry("rejoin_reanchor", attempts=2, leave_map_open=False)
-                                            if obs_r is not None:
-                                                re_origin, re_err = obs_r[0], float(obs_r[1] or 25.0)
-                                        if re_origin is not None and getattr(re_origin, 'position', None) is not None:
-                                            px_r, py_r = float(re_origin.position.x), float(re_origin.position.y)
-                                            dists_r = [math.hypot(float(wp['x']) - px_r, float(wp['y']) - py_r) for wp in route]
-                                            near_idx = int(min(range(len(dists_r)), key=lambda idx: dists_r[idx]))
-                                            # 若起点航点包含起飞动作且当前因起飞失败/未在飞行状态触发原地接回，绝不跳过起点（否则会丢掉起飞动作直接撞升降校验）
-                                            _start_has_takeoff = (
-                                                near_idx == 0
-                                                and any(
-                                                    isinstance(a, dict) and str(a.get('kind', '')).lower() == 'takeoff'
-                                                    for a in (route[0].get('actions') or [])
-                                                )
-                                            )
-                                            _err_takeoff = any(k in str(route_err) for k in ('起飞', '飞行标识', '飞行状态'))
-                                            # 若离当前最近航点已经在到达半径内且后面还有点，直接接下一个航点（起飞失败留在起点重试起飞）
-                                            if (not (_start_has_takeoff and _err_takeoff)
-                                                    and near_idx + 1 < len(route)
-                                                    and dists_r[near_idx] <= 25.0 * self._patrol_units):
-                                                near_idx += 1
-                                            remaining_route = [dict(wp) for wp in route[near_idx:]]
-                                            if remaining_route:
+                                        obs_r = self._patrol_observe_with_retry('rejoin_reanchor', attempts=2, leave_map_open=False)
+                                        if obs_r is not None:
+                                            re_origin, re_err = obs_r
+                                            near_idx = failed_cursor
+                                            if (re_origin.context == self._wasd_context and re_origin.verified
+                                                    and 0 <= time.perf_counter() - re_origin.captured_at <= 2.
+                                                    and math.isfinite(re_err) and re_err >= 0):
                                                 route_rejoins[route_index] = route_rejoins.get(route_index, 0) + 1
-                                                rejoin_route_override[route_index] = (remaining_route, re_origin, re_err)
+                                                rejoin_route_override[route_index] = (near_idx, re_origin, re_err)
                                                 self.log_info(
                                                     f"航线 {rid} 异常（{route_err}），按策略原地接回：从第 {near_idx + 1}/{len(route)} 航点继续（1/1）",
                                                     notify=True,
@@ -9091,6 +9051,9 @@ class SpecialKiboScanTask(BaseGameTask):
                                                 self._patrol_checkpoint(f"route {route_index} rejoin at wp {near_idx + 1}: {route_err}")
                                                 continue
                                     except Exception as rj_exc:
+                                        if (getattr(self, '_patrol_interrupted', False) or not game_input_allowed(self)
+                                                or any(key in str(rj_exc) for key in ('任务已停止', '焦点/输入门控拒绝', '松键未确认'))):
+                                            raise
                                         self.log_info(f"航线 {rid} 原地接回定位失败（{rj_exc}），转入下一步恢复策略")
                                 # 步骤 2：起点重跑（重新 TP 回起点重飞一次）
                                 if ('retry' in steps and not per_route_config_err
@@ -10369,7 +10332,8 @@ class SpecialKiboScanTask(BaseGameTask):
                 release_confirmed=True,
             )
         if not tp_occurred:
-            log = log_without_loading or logger.info
+            import logging
+            log = log_without_loading or logging.getLogger(__name__).info
             log('平滑升降中断后的恢复传送未抓到纯黑加载帧，但实测视觉落点已核验，继续执行下一条航线')
 
     def _route_attempt_has_dispatched_or_unknown_actions(self, report, altitude_offset, independent_offset):
@@ -10436,10 +10400,10 @@ class SpecialKiboScanTask(BaseGameTask):
         return False
 
     def _classify_smooth_altitude_batch_action(self, smooth_exc, *, launch=None, retries_used=0):
-        self._flight.release_all()
+        released = self._flight.release_all()
         self._special_motion = None
         self._special_flush()
-        keys_clear = not getattr(self._flight, '_held_keys', None)
+        keys_clear = released is not False and not getattr(self._flight, '_held_keys', None)
         wasd_closed = True
         close_wasd = getattr(self, '_patrol_close_wasd_b', None)
         if callable(close_wasd):
@@ -10479,18 +10443,11 @@ class SpecialKiboScanTask(BaseGameTask):
                 world_ok = bool(self._confirm_positive_world_screen())
             except Exception:
                 world_ok = False
-        sm_reason = getattr(smooth_exc, 'reason', None) or ''
-        sm_dispatched = bool(getattr(smooth_exc, 'dispatched', True))
-        if not world_ok:
+        if (not world_ok or not smooth_exc.release_confirmed
+                or (smooth_exc.dispatched and smooth_exc.reason != 'vertical_stuck')
+                or getattr(self, '_patrol_action_unknown', None)):
             return 'pause'
-        transient_not_dispatched = (
-            not sm_dispatched
-            and sm_reason in ('frame_stale', 'evidence_deadline',
-                              'current_arrow_missing', 'native_fix_missing')
-        )
-        if transient_not_dispatched and retries_used < 1:
-            return 'retry'
-        return 'skip'
+        return 'policy'
 
 
 __all__ = [

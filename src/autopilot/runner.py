@@ -861,34 +861,13 @@ class AutopilotPatrolRunner:
                 try:
                     return self._loop()
                 except SmoothAltitudeInterrupted as sm_exc:
-                    if not self.allow_in_place_recovery or getattr(task, '_patrol_action_unknown', None):
+                    if (sm_exc.dispatched or not sm_exc.release_confirmed
+                            or sm_exc.reason not in ('frame_stale', 'evidence_deadline', 'current_arrow_missing', 'native_fix_missing')
+                            or not self._can_in_place_recover(sm_exc, in_place_recoveries, max_in_place_recoveries)):
                         raise
-                    if (not getattr(task, "enabled", True)
-                            or getattr(task.executor, "paused", False)
-                            or getattr(task.executor, "exit_event", None).is_set()):
-                        raise
-                    reason = getattr(sm_exc, "reason", None) or "smooth_interrupted"
-                    task.log_info(
-                        f"{self.scheme_label} 平滑升降触发异常（{reason}），已自动软降级并继续飞当前航线，不跳 TP",
-                        notify=False,
-                    )
-                    if hasattr(self, "_vertical"):
-                        self._vertical = None
-                    if hasattr(self, "_vertical_queue") and self._vertical_queue:
-                        self._vertical_queue.clear()
-                    if hasattr(self, "_vertical_interrupted"):
-                        self._vertical_interrupted = False
-                    try:
-                        self.flight.release_all()
-                        if hasattr(self.flight, "reset_cancel"):
-                            self.flight.reset_cancel()
-                    except Exception:
-                        pass
-                    now_sm = self.clock.perf_counter()
-                    if self.est is not None:
-                        self.est.on_hold(False, now_sm)
-                    if self.brain is not None:
-                        self.brain.resume(now_sm, "smooth_altitude_soft_continue")
+                    in_place_recoveries += 1
+                    self._vertical_interrupted = False
+                    self._in_place_recover(sm_exc, in_place_recoveries, max_in_place_recoveries)
                     continue
                 except (ActuatorError, NavigationError) as exc:
                     if not self._can_in_place_recover(exc, in_place_recoveries, max_in_place_recoveries):
@@ -901,6 +880,8 @@ class AutopilotPatrolRunner:
             self._freeze(status)
             raise NavigationError(f"{self.scheme_label} 键鼠执行失败：{exc}") from exc
         except Exception as exc:
+            if getattr(self, 'brain', None) is not None:
+                self.task._patrol_failed_cursor = self.brain.cursor
             status = f"{type(exc).__name__}: {exc}"
             self.auto_report["status"] = status
             self._freeze(status)
@@ -952,7 +933,7 @@ class AutopilotPatrolRunner:
                 or getattr(task.executor, "exit_event", None).is_set()):
             return False
         msg = str(exc)
-        non_recoverable = ("预算", "总时长", "任务已禁用", "任务已暂停", "执行器正在退出", "分辨率", "未知目标冒险地图")
+        non_recoverable = ('焦点/输入门控拒绝', '任务已停止', '松键未确认', '预算', '总时长', '任务已禁用', '任务已暂停', '执行器正在退出', '分辨率', '未知目标冒险地图')
         if any(k in msg for k in non_recoverable):
             return False
         return True
@@ -969,10 +950,10 @@ class AutopilotPatrolRunner:
         for fn in (getattr(self.flight, "release_all", None),
                    getattr(getattr(self, "act", None), "release", None)):
             if callable(fn):
-                try:
-                    fn()
-                except Exception:
-                    pass
+                if fn() is False:
+                    raise NavigationError('松键未确认，禁止原地恢复')
+        if getattr(self.flight, '_held_keys', None):
+            raise NavigationError('松键未确认，禁止原地恢复')
         for attr, val in (("_vertical", None), ("_vertical_interrupted", False),
                           ("_rejoin_pending", None), ("_rejoin_ready", None),
                           ("_blind", None), ("_shape_recover", None)):
@@ -999,12 +980,9 @@ class AutopilotPatrolRunner:
             frame = task.next_frame()
         if getattr(self, "brain", None) is not None:
             self.cursor = max(self.cursor, getattr(self.brain, "cursor", self.cursor))
-        if (frame is not None and self._default_flight_status(frame) == "grounded"
-                and not self.route[self.cursor].get("ground_arrival")):
-            task.log_info(f"{self.scheme_label} 原地自恢复检测到已落地，重新起飞并拉升安全高度")
+        if (frame is not None and self.cursor < len(self.route)
+                and self._flight_status(frame) == 'ground' and self._expects_air(self.cursor)):
             task._patrol_takeoff()
-            self.flight.hold(self.flight.ascend_key, 1.0)
-            self.clock.sleep(0.3)
 
         # 3. 强制大地图锚定当前精确坐标（无视草地低纹理与小地图图标遮挡）
         if self._reanchors >= self.MAX_REANCHORS:
@@ -1123,10 +1101,23 @@ class AutopilotPatrolRunner:
             dict(attempt=attempt, cursor=self.cursor, reason=str(exc)[:240], at=now))
         task.log_info(f"{self.scheme_label} 原地自恢复完成，从航点 {self.cursor}/{len(self.route)} 继续巡航")
 
+    def _expects_air(self, cursor):
+        entry = self.route[cursor]
+        return (not entry.get('ground_arrival') and not entry.get('farm_seconds')
+                and not getattr(self.task, '_patrol_farm_route', False)
+                and self.route[0].get('_actions_version') != 1
+                and (cursor > 0 or bool(entry.get('altitude_seconds'))))
+
     def _depart(self):
         task, U = self.task, self.units
         measurement, error = self.origin, self.origin_error
         departure = measurement.position.as_tuple()
+        resume = getattr(task, '_patrol_resume_cursor', None)
+        if resume is not None:
+            self.cursor = resume
+            if self._expects_air(resume) and not task._patrol_flight_state('rejoin_before'):
+                task._patrol_takeoff()
+            return departure, max(float(error), 2.0 * U), departure
         if self.prepared_departure:
             from src.map.wasd_navigation import Measurement
             self._check_execution_active()
@@ -1643,15 +1634,22 @@ class AutopilotPatrolRunner:
         return None
 
     def _capture(self, now):
-        try:
-            frame = self.task.next_frame()
-            stamp = self.task._first_capture(frame, self._frame_stamp)
-        except NavigationError as exc:
-            text = str(exc)
-            if "焦点/输入门控拒绝" in text or "预算用尽" in text:
-                raise
-            self._miss(now, text.split(";")[0])
-            return None, None
+        deadline = self.clock.perf_counter() + .045
+        for attempt in range(3):
+            try:
+                frame = self.task.next_frame()
+                stamp = self.task._first_capture(frame, self._frame_stamp)
+                break
+            except NavigationError as exc:
+                text = str(exc)
+                if any(key in text for key in ('焦点/输入门控拒绝', '预算用尽', '分辨率', '任务已停止')):
+                    raise
+                if (attempt < 2 and text.startswith(('截图时间戳重复或未递增', '截图时间戳轻微乱序'))
+                        and self.clock.perf_counter() + .006 < deadline):
+                    self.clock.sleep(.006)
+                    continue
+                self._miss(self.clock.perf_counter(), text.split(';')[0])
+                return None, None
         self._frame_stamp = stamp
         # 只读显示元数据：不额外截图/配准，不向控制状态写回任何投影坐标。
         getter = getattr(self.task, 'metadata_for_frame', None)
@@ -2855,8 +2853,17 @@ class AutopilotPatrolRunner:
                 started = self.clock.perf_counter()
                 world_guard = getattr(self.task, "_patrol_world_guard", None)
                 self.task.log_info(f"航点 {index + 1:02d} 跳过前原地补做未完成的上升 {pending_ascend:.2f}s，避免丢失高度", notify=True)
-                self.flight.hold(self.flight.ascend_key, pending_ascend, screen_guard=world_guard)
-                self.flight.release_all()
+                unknown = getattr(self.task, '_patrol_action_unknown', set())
+                if unknown.intersection(pending_aids):
+                    raise SmoothAltitudeInterrupted('跳点前升降执行量未知，禁止重放')
+                unknown.update(pending_aids)
+                try:
+                    completed = self.flight.hold(self.flight.ascend_key, pending_ascend, screen_guard=world_guard)
+                finally:
+                    released = self.flight.release_all()
+                if not completed or released is False or getattr(self.flight, '_held_keys', None):
+                    raise SmoothAltitudeInterrupted('跳点前上升未确认', reason='stationary_unconfirmed')
+                unknown.difference_update(pending_aids)
                 now_alt = self.clock.perf_counter()
                 self.est.hold_in_place(started, now_alt)
                 if alt_done is not None:
@@ -2866,7 +2873,7 @@ class AutopilotPatrolRunner:
                         act_done.add(aid)
                 self._resume()
             except Exception as exc:
-                self.task.log_info(f"航点 {index + 1:02d} 跳过前补做上升未完成：{exc}")
+                raise SmoothAltitudeInterrupted(f'跳点前补做上升未完成：{exc}', reason='stationary_unconfirmed') from exc
         now = self.clock.perf_counter()
         self._event(dict(event="waypoint_skipped", at=now, cursor=index, reason=reason))
         self.brain.on_skip_done(now, self.est.state(now).position)
