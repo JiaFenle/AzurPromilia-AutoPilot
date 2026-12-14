@@ -258,6 +258,39 @@ class FacadeContracts(unittest.TestCase):
         self.assertEqual(self.factory.call_count,1)
         self.gdi_mock.assert_not_called()
 
+    def test_wgc_close_detaches_handlers_to_break_reference_cycle(self):
+        import gc, weakref
+
+        class FakeControl:
+            def __init__(self):
+                self.stopped = False
+            def stop(self):
+                self.stopped = True
+
+        class FakeCapture:
+            def __init__(self, **_kw):
+                self.frame_handler = None
+                self.closed_handler = None
+                self.control = FakeControl()
+            def start_free_threaded(self):
+                return self.control
+
+        created = []
+        def factory(**kw):
+            obj = FakeCapture(**kw)
+            created.append(obj)
+            return obj
+
+        session = WgcCapture(geometry(), factory=factory, geometry_reader=lambda _h: geometry())
+        ref = weakref.ref(session)
+        self.assertTrue(session.close(timeout=1.0))
+        late_ctrl = FakeControl()
+        created[0].frame_handler(None, late_ctrl)
+        self.assertTrue(late_ctrl.stopped)
+        del session
+        gc.collect()
+        self.assertIsNone(ref())
+
     def test_no_frame_is_not_a_reason_to_fallback_or_return_last(self):
         self.capture.capture_frame()
         self.sessions[0].read.return_value=(None,100)
