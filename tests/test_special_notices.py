@@ -47,6 +47,17 @@ class SpecialNoticeTests(unittest.TestCase):
         self.assertFalse(self.gate.accept(incoming, NOW + 2, 2))
         self.assertTrue(self.gate.accept(dict(incoming, frame_id=3, position=[21, 20]), NOW + 3, 2))
 
+    def test_joint_catalog_point_matches_nearby_anchor_not_ambiguous_candidate(self):
+        for status, notify in [('associated', False), ('ambiguous', True)]:
+            with self.subTest(status=status):
+                gate = SpecialNoticeGate()
+                first = dict(run_id='run', map_id='felis', frame_id=10,
+                             fixed_site_binding=dict(status=status, catalog_position=[12., 20.]))
+                second = dict(run_id='run', map_id='felis', frame_id=11,
+                              coordinate_anchor=dict(position=[10., 20.]))
+                self.assertTrue(gate.accept(first, NOW, 2))
+                self.assertEqual(gate.accept(second, NOW + 1, 2), notify)
+
     def test_flush_logs_and_keeps_both_records(self):
         with TemporaryDirectory() as folder:
             rows = [dict(self.record, id=f'icon_{index}', frame_id=index) for index in (1, 2)]

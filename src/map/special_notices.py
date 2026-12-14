@@ -35,7 +35,7 @@ class SpecialNoticeGate:
         point = _point(record.get('position'))
         if binding.get('status') in ('catalog_associated', 'associated'):
             site = site or binding.get('site_id')
-            point = point or _point(binding.get('position'))
+            point = point or _point(binding.get('catalog_position')) or _point(binding.get('position'))
         snap = (record.get('bearing_fix') or {}).get('snap') or {}
         if snap.get('status') == 'unique':
             point = point or _point((snap.get('best') or {}).get('position'))
