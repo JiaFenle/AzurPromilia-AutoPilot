@@ -4,19 +4,19 @@ import { useSpecialIconModel, useUiPreferencesSet } from '@/lib/queries'
 import type { SpecialIconModelId } from '@/lib/types'
 
 const MODEL_OPTIONS: { value: SpecialIconModelId; label: string }[] = [
-  { value: 'existing', label: '默认（老版本）' },
-  { value: 'experimental_int8', label: '新-int8 · v4（性能优先）' },
-  { value: 'experimental', label: '新-fp32 · v4（质量优先）' },
+  { value: 'experimental_int8', label: '新-int8 · v4（默认推荐）' },
+  { value: 'experimental', label: '新-fp32 · v4（高精度）' },
+  { value: 'existing', label: '老版本 CNN' },
 ]
 
-/** 识别模型切换：实验模型 IR 缺失或加载失败时明确显示回退现有模型。 */
+/** 识别模型切换：巡航与刷闪通用的基础识别模型；实验模型 IR 缺失或加载失败时明确显示回退现有模型。 */
 export function DetectorModelSwitch({ locked }: { locked: boolean }) {
   const query = useSpecialIconModel()
   const write = useUiPreferencesSet()
   const qc = useQueryClient()
   const status = query.data
-  const selected: SpecialIconModelId = status?.selected ?? 'existing'
-  const effective: SpecialIconModelId = status?.effective ?? 'existing'
+  const selected: SpecialIconModelId = status?.selected ?? 'experimental_int8'
+  const effective: SpecialIconModelId = status?.effective ?? 'experimental_int8'
   const disabled = locked || query.isPending || write.isPending
   const fallback = status !== undefined && selected !== 'existing' && effective === 'existing'
 
@@ -28,11 +28,11 @@ export function DetectorModelSwitch({ locked }: { locked: boolean }) {
   }
 
   return (
-    <section aria-label="小地图识别模型" className="rounded-xl border border-border/60 bg-muted/25 px-3 py-2.5">
+    <section aria-label="基础识别模型" className="rounded-xl border border-border/60 bg-muted/25 px-3 py-2.5">
       <div className="flex items-center justify-between gap-3">
-        <span className="flex-1 whitespace-nowrap text-xs font-medium text-foreground">小地图识别模型</span>
+        <span className="flex-1 whitespace-nowrap text-xs font-medium text-foreground">基础识别模型</span>
         <Select
-          aria-label="小地图识别模型"
+          aria-label="基础识别模型"
           className="h-8 w-52 shrink-0 text-xs"
           value={selected}
           onValueChange={change}
@@ -40,12 +40,15 @@ export function DetectorModelSwitch({ locked }: { locked: boolean }) {
           options={MODEL_OPTIONS}
         />
       </div>
+      <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+        上述 3 个档位为巡航与刷闪通用的基础模型；v91 起默认改用新-int8（保留原有已选配置，可按需切换）。下方 YOLO 增强为独立开关。
+      </p>
       {fallback && (
         <p role="status" className="mt-1.5 rounded-lg border border-warning/25 bg-warning/[0.06] px-2.5 py-1.5 text-[11px] text-warning">
           实验模型未就绪，当前回退现有模型
         </p>
       )}
-      {locked && <p className="mt-1.5 text-[11px] text-muted-foreground">巡航运行中不可切换</p>}
+      {locked && <p className="mt-1.5 text-[11px] text-muted-foreground">运行中不可切换</p>}
       {query.error && <p role="alert" className="mt-1.5 text-[11px] text-warning">识别模型状态读取失败，请刷新页面重试。</p>}
       {write.error && <p role="alert" className="mt-1.5 text-[11px] text-destructive">切换失败：{write.error.message}</p>}
     </section>

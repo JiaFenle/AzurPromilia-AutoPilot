@@ -1,0 +1,31 @@
+description: Ultralytics YOLO11s model trained on D:\AzurPromilia-AutoPilot\APAP_cnn_datasets_261210\yolo_buoy\data.yaml
+author: Ultralytics
+date: "2026-12-13T12:44:50.514507+08:00"
+version: "8.4.236"
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: detect
+head: Detect
+batch: 1
+imgsz:
+- 960
+- 960
+names:
+  0: buoy_kibo
+  1: buoy_egg
+  2: task_icon
+  3: hp_bar
+  4: lockon
+  5: kibo_ring
+  6: buoy_other
+args:
+  data: null
+  batch: 1
+  fraction: 1.0
+  quantize: null
+  nms: null
+  embed: null
+  dynamic: false
+channels: 3
+end2end: false

@@ -23,7 +23,11 @@ class PreferencesError(ValueError):
 def _defaults():
     return dict(last_map_id=_DEFAULT_MAP, last_routes={}, persistent_coordinates=False,
                 persistent_scan=False, persistent_auto_refresh=False, persistent_coverage='60m',
-                special_icon_model='existing',
+                special_icon_model='experimental_int8',
+                patrol_yolo_special_buoy=False,
+                farm_yolo_special_buoy=True,
+                seen_int8_default_notice=False,
+                seen_farm_yolo_notice=False,
                 game_map_overlay_enabled=False,
                 player_cursor='default',
                 background_auto_mute=False)
@@ -54,6 +58,14 @@ def _validated(value):
         raise PreferencesError('后台自动静音偏好必须是布尔值，原文件保持不变。')
     if result['special_icon_model'] not in ('existing', 'experimental', 'experimental_int8'):
         raise PreferencesError('识别模型偏好无效，原文件保持不变。')
+    for _bool_key, _bool_label in (
+        ('patrol_yolo_special_buoy', '巡航特殊奇波增强'),
+        ('farm_yolo_special_buoy', '刷闪特殊奇波增强'),
+        ('seen_int8_default_notice', '默认模型提示已读状态'),
+        ('seen_farm_yolo_notice', '刷闪增强提示已读状态'),
+    ):
+        if type(result[_bool_key]) is not bool:
+            raise PreferencesError(f'{_bool_label}偏好必须是布尔值，原文件保持不变。')
     from skibo.kibo_cursors import is_valid_cursor_id
     if not is_valid_cursor_id(result.get('player_cursor')):
         raise PreferencesError('地图箭头样式偏好无效，原文件保持不变。')
@@ -120,8 +132,14 @@ class UiPreferences:
             return deepcopy({**_read(self.path), **self._override})
 
     def patch(self, patch):
-        if not isinstance(patch, dict) or set(patch) - {'last_map_id', 'persistent_coordinates', 'persistent_scan', 'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model', 'game_map_overlay_enabled', 'player_cursor', 'background_auto_mute'}:
-            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、游戏内地图叠加、光标与后台自动静音；最近航线由实际执行事件记录。')
+        if not isinstance(patch, dict) or set(patch) - {
+            'last_map_id', 'persistent_coordinates', 'persistent_scan',
+            'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model',
+            'patrol_yolo_special_buoy', 'farm_yolo_special_buoy',
+            'seen_int8_default_notice', 'seen_farm_yolo_notice',
+            'game_map_overlay_enabled', 'player_cursor', 'background_auto_mute',
+        }:
+            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、特殊奇波增强、提示状态、游戏内地图叠加、光标与后台自动静音；最近航线由实际执行事件记录。')
         with _LOCK:
             stored = _read(self.path)
             updated = _validated({**stored, **self._override, **patch})

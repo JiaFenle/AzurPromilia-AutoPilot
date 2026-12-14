@@ -1692,18 +1692,23 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         return False
 
     def _check_shiny_stop(frame) -> bool:
+        """非阻塞遇闪复检（战斗期与巡逻/转场期统一复用异步后台槽位，避免主线程卡顿）。"""
         if shiny_triggered_flag:
             return True
         if purpose != "shiny" or not stop_on_shiny:
             return False
-        matched, _score, detail = _probe_shiny(frame, buoy_level=buoy_level)
-        return _consume_shiny_probe(matched, detail, frame)
+        sh_hit, _, _ = async_perc.poll()
+        if sh_hit:
+            return True
+        if frame is not None:
+            async_perc.submit(frame, want_shiny=True, want_combat=False)
+        return False
 
     class _FarmAsyncPerception:
-        """巡逻/赶路期单槽覆盖式后台识别线程（复用巡航 LatestWorker 架构）：
-        - 仅在巡逻/赶路期异步执行 3D 浮标检测与未进战常规索敌，主线程零阻塞；
-        - 进战、切点、脱困或停止时通过 invalidate() 递增 generation 立刻作废旧帧索敌结果（遇闪确认不作废）；
-        - 战斗期与中键即时复检保持主线程同步执行，确保毫秒级战斗响应。
+        """单槽覆盖式后台识别线程（复用巡航 LatestWorker 架构）：
+        - 巡逻/赶路期与战斗期均异步执行 3D 特殊奇波浮标检测（以及可选 YOLO 增强兜底），主线程零阻塞；
+        - 携带采帧时间戳，超过 0.55s 的陈旧遇闪结果自动丢弃，避免切阶段或退战后的残留误触发；
+        - 进战、切点、脱困或停止时通过 invalidate() 递增 generation 立刻作废旧帧索敌结果。
         """
 
         def __init__(self) -> None:
@@ -1711,6 +1716,19 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             self._worker = LatestWorker("farm-perception")
             self._generation = 0
             self.last_bg_ms = 0.0
+            self._yolo = None
+            if purpose == "shiny" and stop_on_shiny:
+                try:
+                    from src.image.actual_special_kibo import is_farm_yolo_special_buoy_enabled
+                    if is_farm_yolo_special_buoy_enabled():
+                        from src.perception.yolo_special_buoy import YoloSpecialBuoyAsyncEnhancer
+                        self._yolo = YoloSpecialBuoyAsyncEnhancer(
+                            base_interval_s=0.80,
+                            burst_interval_s=0.35,
+                            purple_burst_threshold=40,
+                        )
+                except Exception:
+                    self._yolo = None
 
         def invalidate(self) -> None:
             self._generation += 1
@@ -1718,6 +1736,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 self._worker.take()
             except Exception:
                 pass
+            if self._yolo is not None:
+                self._yolo.invalidate()
 
         def submit(
             self,
@@ -1730,10 +1750,25 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         ) -> bool:
             if frame is None or (not want_shiny and not want_combat):
                 return False
+            ts = time.perf_counter()
+            # 独立 YOLO 刷闪特殊奇波增强：按动态双频节流异步投递（不抢占主检测槽位）
+            if want_shiny and self._yolo is not None:
+                try:
+                    from src.image.minimap_special_icon import get_last_world_marker_diag
+                    diag = get_last_world_marker_diag()
+                    self._yolo.submit_if_due(
+                        frame,
+                        purple_cand_count=int(diag.get("purple_count", 0) or 0),
+                        borderline_or_hit=bool(diag.get("borderline", False)),
+                        min_confidence=float(buoy_level_cfg["min_conf"]),
+                        min_margin=float(buoy_level_cfg["min_margin"]),
+                        capture_ts=ts,
+                    )
+                except Exception:
+                    pass
             if not self._worker.idle:
                 return False
             gen = self._generation
-            ts = time.perf_counter()
 
             def _job():
                 t0 = time.perf_counter()
@@ -1769,6 +1804,18 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
 
         def poll(self, *, max_age_s: float = 0.65) -> tuple[bool, bool, dict[str, Any] | None]:
             """非阻塞取回最新后台结果：返回 (shiny_stop, has_combat_update, combat_det)。"""
+            shiny_stop = False
+            # 先检查独立 YOLO 增强器的最新复核命中（如主模型被紫色杂色挤占，由 YOLO 补位）
+            if self._yolo is not None:
+                y_polled = self._yolo.poll(max_age_s=0.85)
+                if y_polled is not None:
+                    y_hits, y_ts, y_frame = y_polled
+                    if y_hits:
+                        best_xy, best_sc = max(y_hits, key=lambda item: float(item[1]))
+                        y_detail = f"yolo+v4_buoy({best_xy[0]:.0f},{best_xy[1]:.0f},conf={float(best_sc):.3f})"
+                        shiny_stop = _consume_shiny_probe(True, y_detail, y_frame, now_s=y_ts)
+                        if shiny_stop:
+                            return True, False, None
             try:
                 res = self._worker.take()
             except Exception:
@@ -1776,11 +1823,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             if not isinstance(res, dict):
                 return False, False, None
             self.last_bg_ms = float(res.get("elapsed_ms", 0.0) or 0.0)
-            shiny_stop = False
             sh = res.get("shiny")
             if sh is not None:
                 m, det_s, f_ref, ts_s = sh
-                shiny_stop = _consume_shiny_probe(m, det_s, f_ref, now_s=ts_s)
+                if (time.perf_counter() - float(ts_s)) <= 0.55:
+                    shiny_stop = _consume_shiny_probe(m, det_s, f_ref, now_s=ts_s)
             if shiny_stop:
                 return True, False, None
             if res.get("has_combat") and int(res.get("gen", -1)) == self._generation:
@@ -1789,6 +1836,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             return False, False, None
 
         def stop(self, timeout: float = 2.0) -> None:
+            if self._yolo is not None:
+                self._yolo.stop(timeout=min(1.5, timeout))
             try:
                 self._worker.stop(timeout=timeout)
             except Exception:

@@ -21,6 +21,7 @@ import {
   useRecordedFollow,
   useRecordedFollowPending,
   useRoutes,
+  useUiPreferences,
   useUiPreferencesSet,
 } from '@/lib/queries'
 import { useEngine } from '@/stores/engine'
@@ -55,6 +56,23 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   const mode = runtimePresentation(health.data?.simulate)
   const snapshot = useEngine((s) => s.snapshot)
   const { mapId } = useUi()
+  const uiPrefsQuery = useUiPreferences()
+  const uiPrefs = uiPrefsQuery.data?.preferences
+  const uiPrefsWrite = useUiPreferencesSet()
+  const patrolYoloOn = uiPrefs?.patrol_yolo_special_buoy === true
+  const showGearNoticeDot = uiPrefs !== undefined && (
+    purpose === 'farm'
+      ? uiPrefs.seen_farm_yolo_notice === false
+      : uiPrefs.seen_int8_default_notice === false
+  )
+  const handleSettingsPopoverOpenChange = (open: boolean) => {
+    if (!open || !showGearNoticeDot || uiPrefsWrite.isPending) return
+    if (purpose === 'farm') {
+      uiPrefsWrite.mutate({ seen_farm_yolo_notice: true })
+    } else {
+      uiPrefsWrite.mutate({ seen_int8_default_notice: true })
+    }
+  }
   const hud = useConfigItem('游戏内巡航HUD')
   const quickScan = useConfigItem('快速扫描刷新')
   const lastQuickScanRef = useRef<boolean | null>(null)
@@ -101,10 +119,17 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   }, [active])
 
   const settings = (
-    <Popover>
+    <Popover onOpenChange={handleSettingsPopoverOpenChange}>
       <PopoverTrigger asChild>
-        <Button size="lg" variant="outline" aria-label={purpose === 'farm' ? '刷闪设置' : '巡航设置'} className="size-11 shrink-0 px-0">
+        <Button size="lg" variant="outline" aria-label={purpose === 'farm' ? '刷闪设置' : '巡航设置'} className="relative size-11 shrink-0 px-0">
           <Settings />
+          {showGearNoticeDot && (
+              <span
+                aria-hidden
+                title={purpose === 'farm' ? '刷闪特殊奇波增强（YOLO）默认开启，有一定开销，点开可按需调整' : '默认识别模型已更新为新-int8，点开可查看或按需切换'}
+                className="pointer-events-none absolute -right-0.5 -top-0.5 size-2.5 rounded-full bg-rose-500 ring-2 ring-background"
+              />
+          )}
         </Button>
       </PopoverTrigger>
       <PopoverContent side="top" align="end" className="max-h-[70vh] w-[min(92vw,380px)] overflow-y-auto p-3.5">
@@ -115,6 +140,30 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
             <>
               <div className="min-w-0 space-y-2.5">
                 <DetectorModelSwitch locked={locked} />
+                <section aria-label="巡航特殊奇波增强" className="rounded-xl border border-border/60 bg-muted/25 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="whitespace-nowrap text-xs font-medium text-foreground">巡航特殊奇波增强</span>
+                      <Tip content="独立 YOLO 后台异步兜底（仅增强巡航 3D 特殊奇波浮标），不影响上方 3 档通用基础模型" side="top">
+                        <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
+                      </Tip>
+                    </span>
+                    <Segmented
+                      compact
+                      aria-label="巡航特殊奇波增强"
+                      className="w-28 shrink-0 [&_button]:whitespace-nowrap"
+                      value={patrolYoloOn ? 'on' : 'off'}
+                      options={[
+                        { value: 'off', label: '关', disabled: locked || readonly || uiPrefsWrite.isPending },
+                        { value: 'on', label: '开', disabled: locked || readonly || uiPrefsWrite.isPending },
+                      ]}
+                      onValueChange={(next) => uiPrefsWrite.mutate({ patrol_yolo_special_buoy: next === 'on' })}
+                    />
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                    独立 YOLO 后台异步兜底（仅增强巡航 3D 特殊奇波浮标），默认关闭；开启会增加一定 CPU 开销，紫光杂色重或高配电脑可按需开启。
+                  </p>
+                </section>
                 {schema.data?.ready && (
                   <ModeSection locked={locked} conversion={conversion} onConversionChange={setConversion} />
                 )}
@@ -221,6 +270,9 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
   const farmCooldownItem = useConfigItem('刷怪刷新冷却(分钟)')
   const write = useConfigSet()
   const configPending = useConfigPending()
+  const farmUiPrefs = useUiPreferences().data?.preferences
+  const farmUiPrefsWrite = useUiPreferencesSet()
+  const farmYoloOn = farmUiPrefs?.farm_yolo_special_buoy !== false
 
   const shinyStopOn = shinyStopItem ? shinyStopItem.value !== false : true
   const shinyLevel: number = (() => {
@@ -311,6 +363,30 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
                 write.mutate({ key: '刷闪浮标识别档位', value: next })
               }}
             />
+<div className="mt-2.5 rounded-xl border border-border/60 bg-muted/25 px-3 py-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="whitespace-nowrap text-xs font-medium text-foreground">刷闪特殊奇波增强</span>
+                  <Tip content="独立 YOLO 后台异步兜底（仅增强刷闪 3D 特殊奇波浮标），与巡航页基础识别模型独立" side="top">
+                    <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
+                  </Tip>
+                </span>
+                <Segmented
+                  compact
+                  aria-label="刷闪特殊奇波增强"
+                  className="w-28 shrink-0 [&_button]:whitespace-nowrap"
+                  value={farmYoloOn ? 'on' : 'off'}
+                  options={[
+                    { value: 'off', label: '关', disabled: locked || farmUiPrefsWrite.isPending },
+                    { value: 'on', label: '开', disabled: locked || farmUiPrefsWrite.isPending },
+                  ]}
+                  onValueChange={(next) => farmUiPrefsWrite.mutate({ farm_yolo_special_buoy: next === 'on' })}
+                />
+              </div>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                独立 YOLO 后台异步兜底（仅增强刷闪 3D 特殊奇波浮标），默认开启；会带来一定 CPU 开销，可按需开关。基础识别模型（老 CNN / 新-int8 / 新-fp32）请在巡航页齿轮切换（巡航与刷闪通用）。
+              </p>
+            </div>
           </div>
         )}
       </div>

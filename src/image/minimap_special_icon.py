@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from dataclasses import dataclass
 
 import cv2
@@ -524,6 +525,14 @@ def _get_special_world_template(scale: float):
     return _SPECIAL_WORLD_TEMPLATES[key]
 
 
+_LAST_WORLD_MARKER_DIAG: dict[str, object] = {"purple_count": 0, "borderline": False, "ts": 0.0}
+
+
+def get_last_world_marker_diag() -> dict[str, object]:
+    """返回最近一次 3D 特殊奇波浮标初筛诊断（紫色连通域数 + 是否出现临界命中），供 YOLO 增强节流使用。"""
+    return dict(_LAST_WORLD_MARKER_DIAG)
+
+
 def _in_world_buoy_ellipse(cx: float, cy: float, width: int, height: int) -> bool:
     """3D 浮标有效椭圆视野（1080p 基准：上下裁 160px，左右裁 310px，内接椭圆 1300×760）。"""
     a = max(1.0, width * (650.0 / 1920.0))
@@ -567,10 +576,15 @@ def detect_world_marker(
         fh, fw = roi_full.shape[:2]
         roi = cv2.resize(roi_full, (fw // 2, fh // 2), interpolation=cv2.INTER_AREA)
         rh, rw = roi.shape[:2]
-        # 阶段一：半分辨率紫/洋红连通域快速初筛（放宽低饱和/远距雾化容忍，交阶段二 3D 浮标 CNN + 掩码模板把关）
+        # 阶段一：半分辨率紫/洋红连通域初筛 + 偏宽松 Sobel 横纵边缘轮廓强度与紧致度软排序
+        # （只做排序加分、不做硬过滤，避免游戏抗锯齿/压缩造成边缘轻微变化而误杀真实浮标）
         hsv_half = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
         purple_h = ((hsv_half[:, :, 0] >= 110) & (hsv_half[:, :, 0] <= 165) &
                     (hsv_half[:, :, 1] >= 30) & (hsv_half[:, :, 2] >= 75))
+        gray_half = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        gx_s = cv2.Sobel(gray_half, cv2.CV_16S, 1, 0, ksize=3)
+        gy_s = cv2.Sobel(gray_half, cv2.CV_16S, 0, 1, ksize=3)
+        edge_mag = cv2.addWeighted(cv2.convertScaleAbs(gx_s), 0.5, cv2.convertScaleAbs(gy_s), 0.5, 0)
         n_c, _, stats_c, cents_c = cv2.connectedComponentsWithStats(purple_h.astype(np.uint8), connectivity=8)
         cands = []
         for idx in range(1, n_c):
@@ -583,7 +597,19 @@ def detect_world_marker(
             cx_f, cy_f = gx_h * 2.0 + rx0, gy_h * 2.0 + ry0
             if _in_ui_excl(cx_f, cy_f):
                 continue
-            cands.append((abs(area_c - 65), gx_h, gy_h))
+            ex0, ey0 = max(0, int(gx_h) - 12), max(0, int(gy_h) - 12)
+            ex1, ey1 = min(rw, int(gx_h) + 12), min(rh, int(gy_h) + 12)
+            patch_e = edge_mag[ey0:ey1, ex0:ex1]
+            edge_mean = float(patch_e.mean()) if patch_e.size else 0.0
+            edge_p90 = float(np.percentile(patch_e, 90)) if patch_e.size else 0.0
+            fill = area_c / max(1.0, float(bw_c * bh_c))
+            aspect = max(bw_c, bh_c) / max(1.0, float(min(bw_c, bh_c)))
+            # 软排序分（越低越优先）：面积接近 65 + 宽松紧致度惩罚 - 宽松轮廓清晰度加分
+            area_pen = abs(area_c - 65) / 65.0
+            shape_pen = max(0.0, aspect - 1.65) * 0.40 + max(0.0, 0.32 - fill) * 1.10
+            edge_bonus = min(edge_mean / 55.0, 1.0) * 0.40 + min(edge_p90 / 120.0, 1.0) * 0.30
+            rank_score = area_pen + shape_pen - edge_bonus
+            cands.append((rank_score, gx_h, gy_h))
         cands.sort(key=lambda t: t[0])
         uniq_cands = []
         for _d, gx_h, gy_h in cands:
@@ -591,23 +617,32 @@ def detect_world_marker(
                 uniq_cands.append((gx_h, gy_h))
             if len(uniq_cands) >= 28:
                 break
-        # 阶段二：按用户所选模型（默认 3D 浮标 CNN，或新-int8 / 新-fp32 Top-8 双尺度）主导判定；
+        # 阶段二：按用户所选模型（新-int8 Top-14 / 新-fp32 Top-12 按 (96, 80) 双尺度，或老 CNN）主导判定；
         # 仅当模型均不可用时回退旧模板匹配。
         cnn_centers = [(gx_h * 2.0 + rx0, gy_h * 2.0 + ry0) for gx_h, gy_h in uniq_cands]
-        model_preds, model_available, _ = _predict_world_buoy_active(frame, cnn_centers, sy, max_v2_candidates=8)
+        model_preds, model_available, _ = _predict_world_buoy_active(frame, cnn_centers, sy, max_v2_candidates=None)
         cnn_available = model_available
+        borderline_seen = False
         if model_available:
             for cand_i, cpred in enumerate(model_preds):
                 if cand_i >= len(cnn_centers) or cpred is None:
                     continue
                 hit_xy = cnn_centers[cand_i]
-                if (cpred["label"] == "special_kibo"
-                        and float(cpred.get("objectness", 1.0)) >= 0.50
-                        and float(cpred["confidence"]) >= min_confidence
-                        and float(cpred["margin"]) >= min_margin
-                        and not _in_ui_excl(hit_xy[0], hit_xy[1])):
-                    raw_hits.append((hit_xy, round(float(cpred["confidence"]), 4)))
-        else:
+                if cpred["label"] == "special_kibo":
+                    conf_v = float(cpred["confidence"])
+                    margin_v = float(cpred["margin"])
+                    obj_v = float(cpred.get("objectness", 1.0))
+                    if conf_v >= 0.70 and obj_v >= 0.45:
+                        borderline_seen = True
+                    if (obj_v >= 0.50
+                            and conf_v >= min_confidence
+                            and margin_v >= min_margin
+                            and not _in_ui_excl(hit_xy[0], hit_xy[1])):
+                        raw_hits.append((hit_xy, round(conf_v, 4)))
+        _LAST_WORLD_MARKER_DIAG["purple_count"] = len(cands)
+        _LAST_WORLD_MARKER_DIAG["borderline"] = bool(borderline_seen or raw_hits)
+        _LAST_WORLD_MARKER_DIAG["ts"] = time.perf_counter()
+        if not model_available:
             patch_r = max(32, int(round(40 * sy)))
             tpls = [t for t in (_get_special_world_template(sy * s) for s in (1.00, 0.92, 1.08, 0.84)) if t is not None]
             for cand_i, (gx_h, gy_h) in enumerate(uniq_cands):
@@ -1037,14 +1072,14 @@ def _predict_world_buoy_batch(frame, centers, scale: float):
         return []
 
 
-def _predict_world_buoy_active(frame, centers, scale: float, *, max_v2_candidates: int = 8):
+def _predict_world_buoy_active(frame, centers, scale: float, *, max_v2_candidates: int | None = None):
     """按用户设置中的图标模型档位（existing / experimental / experimental_int8）对 3D 浮标候选批量四分类。
 
-    - 选 experimental / experimental_int8 且共享 v2 模型可用时：取 Top-N 候选按 (128, 96) 双尺度批量推理；
+    - 选 experimental / experimental_int8 且共享 v2 模型可用时：取 Top-N（int8 默认 14 / fp32 默认 12）按 (96, 80) 双尺度批量推理；
     - 选 existing 或 v2 不可用时：回退到原 3D 浮标专用 CNN（world_buoy_cnn.npz）。
     返回 (preds_list, model_available, effective_variant)。
     """
-    variant = "existing"
+    variant = "experimental_int8"
     try:
         from src.image.actual_special_kibo import (
             get_active_icon_model_variant,
@@ -1056,8 +1091,13 @@ def _predict_world_buoy_active(frame, centers, scale: float, *, max_v2_candidate
             if v2 is not None:
                 if not centers:
                     return [], True, variant
-                capped = list(centers[:max(1, int(max_v2_candidates))])
-                return v2.classify_centers(frame, capped, scales=(128, 96)), True, variant
+                cap = (
+                    (14 if variant == "experimental_int8" else 12)
+                    if max_v2_candidates is None
+                    else max(1, int(max_v2_candidates))
+                )
+                capped = list(centers[:cap])
+                return v2.classify_centers(frame, capped, scales=(96, 80)), True, variant
     except Exception:
         pass
     clf = _get_world_buoy_cnn()

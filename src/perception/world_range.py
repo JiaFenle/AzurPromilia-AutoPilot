@@ -7,6 +7,23 @@ import time
 
 
 _DISTANCE = re.compile(r'^([1-9]\d{0,2})\s*[mM]$')
+_PATROL_YOLO_LOCK = threading.Lock()
+_PATROL_YOLO_ENHANCER = None
+
+
+def _get_patrol_yolo_enhancer():
+    global _PATROL_YOLO_ENHANCER
+    if _PATROL_YOLO_ENHANCER is not None:
+        return _PATROL_YOLO_ENHANCER
+    with _PATROL_YOLO_LOCK:
+        if _PATROL_YOLO_ENHANCER is None:
+            from src.perception.yolo_special_buoy import YoloSpecialBuoyAsyncEnhancer
+            _PATROL_YOLO_ENHANCER = YoloSpecialBuoyAsyncEnhancer(
+                base_interval_s=0.80,
+                burst_interval_s=0.35,
+                purple_burst_threshold=40,
+            )
+    return _PATROL_YOLO_ENHANCER
 
 
 @dataclass(frozen=True)
@@ -51,6 +68,29 @@ def read_world_ranges(frame, ocr, *, max_candidates=4, budget_seconds=.8, clock=
         scale = height / 1080.
         raw_egg = [('egg', tuple(hit[0])) for hit in detect_egg_world(frame, world_visible=True)]
         raw_sp = [('special', tuple(hit[0])) for hit in detect_world_marker(frame, world_visible=True)]
+        # 巡航特殊奇波增强（独立 YOLO 后台异步兜底，默认关闭；仅增强特殊奇波 3D 浮标）
+        try:
+            from src.image.actual_special_kibo import is_patrol_yolo_special_buoy_enabled
+            if is_patrol_yolo_special_buoy_enabled():
+                from src.image.minimap_special_icon import get_last_world_marker_diag
+                enhancer = _get_patrol_yolo_enhancer()
+                y_polled = enhancer.poll(max_age_s=0.85)
+                if y_polled is not None:
+                    y_hits, _y_ts, _y_frame = y_polled
+                    for y_xy, _y_sc in y_hits:
+                        if all(math.hypot(y_xy[0] - c[0], y_xy[1] - c[1]) > 24.0 * scale for _, c in raw_sp):
+                            raw_sp.append(('special', (float(y_xy[0]), float(y_xy[1]))))
+                if not raw_sp:
+                    diag = get_last_world_marker_diag()
+                    enhancer.submit_if_due(
+                        frame,
+                        purple_cand_count=int(diag.get("purple_count", 0) or 0),
+                        borderline_or_hit=bool(diag.get("borderline", False)),
+                        min_confidence=0.80,
+                        min_margin=0.40,
+                    )
+        except Exception:
+            pass
         # 3D 浮标双模板互斥：防止奇波蛋浮标与特殊奇波浮标互相误认。
         icons = [(kind, c) for kind, c in (raw_egg + raw_sp) if world_buoy_matches_kind(frame, c, kind)]
         if icon_counts is not None:

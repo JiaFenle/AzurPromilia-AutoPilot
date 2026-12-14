@@ -58,7 +58,7 @@ def model_status(root, selected, *, program_root=None):
         if program not in roots:
             roots.append(program)
     if selected not in IDS:
-        selected = EXISTING
+        selected = EXPERIMENTAL_INT8
     existing_ready = any((base / EXISTING_WEIGHTS).is_file() for base in roots)
     ready = {model_id: _ready(roots, model_id, existing_ready) for model_id in IDS}
     reasons = {

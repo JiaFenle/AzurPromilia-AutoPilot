@@ -42,14 +42,14 @@ def _variant_root(template_path):
 
 
 def _stored_preference(root):
-    """读取 ui_preferences.special_icon_model；任何异常都按现有模型处理。"""
+    """读取 ui_preferences.special_icon_model；缺失时默认 experimental_int8，不覆盖老用户已存选项。"""
     try:
         payload = json.loads((Path(root) / "config" / "ui_preferences.json")
                              .read_text(encoding="utf-8"))
         value = payload.get("special_icon_model") if isinstance(payload, dict) else None
     except (OSError, ValueError, UnicodeError, RecursionError):
-        return "existing"
-    return value if value in ("existing", "experimental", "experimental_int8") else "existing"
+        return "experimental_int8"
+    return value if value in ("existing", "experimental", "experimental_int8") else "experimental_int8"
 
 
 def _program_root():
@@ -60,11 +60,7 @@ def _program_root():
         return None
 
 
-def get_active_icon_model_variant() -> str:
-    """返回当前生效的图标识别模型档位（existing / experimental / experimental_int8）。"""
-    env = os.environ.get("APAP_SPECIAL_ICON_DETECTOR", "").strip().lower()
-    if env in ("existing", "experimental", "experimental_int8"):
-        return env
+def _preference_roots():
     roots = []
     try:
         from skibo.desktop import data_root
@@ -79,13 +75,45 @@ def get_active_icon_model_variant() -> str:
     fallback_root = ASSET_DIR.parents[1]
     if fallback_root not in roots:
         roots.append(fallback_root)
-    for root in roots:
+    return roots
+
+
+def _read_ui_bool_pref(key: str, default: bool) -> bool:
+    for root in _preference_roots():
+        pref_path = root / "config" / "ui_preferences.json"
+        if pref_path.is_file():
+            try:
+                payload = json.loads(pref_path.read_text(encoding="utf-8"))
+                if isinstance(payload, dict) and isinstance(payload.get(key), bool):
+                    return bool(payload[key])
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                pass
+            return bool(default)
+    return bool(default)
+
+
+def is_patrol_yolo_special_buoy_enabled() -> bool:
+    """巡航特殊奇波增强（独立 YOLO 后台异步兜底），默认关闭。"""
+    return _read_ui_bool_pref("patrol_yolo_special_buoy", False)
+
+
+def is_farm_yolo_special_buoy_enabled() -> bool:
+    """刷闪特殊奇波增强（独立 YOLO 后台异步兜底），默认开启。"""
+    return _read_ui_bool_pref("farm_yolo_special_buoy", True)
+
+
+def get_active_icon_model_variant() -> str:
+    """返回当前生效的图标识别模型档位（existing / experimental / experimental_int8）。"""
+    env = os.environ.get("APAP_SPECIAL_ICON_DETECTOR", "").strip().lower()
+    if env in ("existing", "experimental", "experimental_int8"):
+        return env
+    for root in _preference_roots():
         pref_path = root / "config" / "ui_preferences.json"
         if pref_path.is_file():
             val = _stored_preference(root)
             if val in ("existing", "experimental", "experimental_int8"):
                 return val
-    return "existing"
+    return "experimental_int8"
 
 
 def get_shared_icon_v2_detector(variant: str | None = None):

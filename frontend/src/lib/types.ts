@@ -562,6 +562,10 @@ export interface UiPreferences {
   persistent_auto_refresh?: boolean
   persistent_coverage?: 'off' | '60m' | '90m'
   special_icon_model: 'existing' | 'experimental' | 'experimental_int8'
+  patrol_yolo_special_buoy?: boolean
+  farm_yolo_special_buoy?: boolean
+  seen_int8_default_notice?: boolean
+  seen_farm_yolo_notice?: boolean
   game_map_overlay_enabled?: boolean
   player_cursor?: string
   background_auto_mute?: boolean
