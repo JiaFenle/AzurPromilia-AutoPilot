@@ -2199,9 +2199,9 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             ref_obj = stars_s[0] if stars_s else hps_s[0]
             scx = float(ref_obj.cx)
             scy = float(ref_obj.cy)
-            ea = max(1.0, fw_s * (650.0 / 1920.0))
-            eb = max(1.0, fh_s * (380.0 / 1080.0))
-            rn_s = math.hypot((scx - fw_s * 0.5) / ea, (scy - fh_s * 0.5) / eb)
+            ea = max(1.0, fw_s * (660.0 / 1920.0))
+            eb = max(1.0, fh_s * (395.0 / 1080.0))
+            rn_s = math.hypot((scx - fw_s * 0.5) / ea, (scy - fh_s * (555.0 / 1080.0)) / eb)
             ox_s = scx - fw_s * 0.5
             if rn_s > 0.45 or abs(ox_s) > fw_s * 0.13:
                 _stop_walking()
@@ -3405,9 +3405,9 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             fh_s, fw_s = frame_s.shape[:2]
             bx, by, bw, bh = det_s["bbox"]
             scx, scy = float(bx) + float(bw) * 0.5, float(by) + float(bh) * 0.5
-            ea = max(1.0, 650.0 * (fw_s / 1920.0))
-            eb = max(1.0, 380.0 * (fh_s / 1080.0))
-            rn = math.hypot((scx - fw_s * 0.5) / ea, (scy - fh_s * 0.5) / eb)
+            ea = max(1.0, 660.0 * (fw_s / 1920.0))
+            eb = max(1.0, 395.0 * (fh_s / 1080.0))
+            rn = math.hypot((scx - fw_s * 0.5) / ea, (scy - 555.0 * (fh_s / 1080.0)) / eb)
             return rn, scx, scy
 
         def _relock_sector_180(*, force_unlock_first: bool = False) -> dict[str, Any] | None:

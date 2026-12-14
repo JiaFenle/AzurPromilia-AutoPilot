@@ -534,11 +534,11 @@ def get_last_world_marker_diag() -> dict[str, object]:
 
 
 def _in_world_buoy_ellipse(cx: float, cy: float, width: int, height: int) -> bool:
-    """3D 浮标有效椭圆视野（1080p 基准：上下裁 160px，左右裁 310px，内接椭圆 1300×760）。"""
-    a = max(1.0, width * (650.0 / 1920.0))
-    b = max(1.0, height * (380.0 / 1080.0))
+    """3D 浮标有效椭圆视野（1080p 基准：顶裁 160px、底裁 130px、左右裁 300px，完整内接椭圆 1320×790，中心 (960, 555)）。"""
+    a = max(1.0, width * (660.0 / 1920.0))
+    b = max(1.0, height * (395.0 / 1080.0))
     dx = (cx - width * 0.5) / a
-    dy = (cy - height * 0.5) / b
+    dy = (cy - height * (555.0 / 1080.0)) / b
     return (dx * dx + dy * dy) <= 1.0
 
 
@@ -562,8 +562,8 @@ def detect_world_marker(
         return []
     sy, sx = height / 1080.0, width / 1920.0
     # 3D 浮标大裁剪（1080p 基准：上下裁 160px，左右裁 310px，仅扫中央 1300×760 内接椭圆）
-    rx0, ry0 = max(0, int(round(310 * sx))), max(0, int(round(160 * sy)))
-    rx1, ry1 = min(width, int(round(1610 * sx))), min(height, int(round(920 * sy)))
+    rx0, ry0 = max(0, int(round(300 * sx))), max(0, int(round(160 * sy)))
+    rx1, ry1 = min(width, int(round(1620 * sx))), min(height, int(round(950 * sy)))
 
     def _in_ui_excl(cx: float, cy: float) -> bool:
         return not _in_world_buoy_ellipse(cx, cy, width, height)
@@ -918,8 +918,8 @@ def detect_egg_world(frame, *, world_visible=True):
     out = []
     etpls = []
     # 1. 两阶段极速蛋浮标模板匹配（大裁剪 1080p 上 160px / 下 140px 保留底部距离文字 / 左右 310px；浮标中心仍按原中央内接椭圆过滤）
-    rx0, ry0 = max(0, int(round(310 * sx))), max(0, int(round(160 * sy)))
-    rx1, ry1 = min(width, int(round(1610 * sx))), min(height, int(round(940 * sy)))
+    rx0, ry0 = max(0, int(round(300 * sx))), max(0, int(round(160 * sy)))
+    rx1, ry1 = min(width, int(round(1620 * sx))), min(height, int(round(950 * sy)))
     if rx1 - rx0 >= 40 and ry1 - ry0 >= 40:
         roi_full = frame[ry0:ry1, rx0:rx1, :3]
         fh, fw = roi_full.shape[:2]
@@ -951,7 +951,7 @@ def detect_egg_world(frame, *, world_visible=True):
                 break
         ecnn_centers = [(gx_h * 2.0 + rx0, gy_h * 2.0 + ry0) for gx_h, gy_h in uniq_ec]
         ecnn_preds, ecnn_available, active_variant = _predict_world_buoy_active(
-            frame, ecnn_centers, sy, max_v2_candidates=8,
+            frame, ecnn_centers, sy, max_v2_candidates=14,
         )
         egg_min_margin = 0.35 if active_variant in ("experimental", "experimental_int8") else 0.40
         tpl_hits = []

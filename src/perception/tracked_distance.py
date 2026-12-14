@@ -275,12 +275,12 @@ def _in_pin_ellipse(cx: float, cy: float, width: int, height: int) -> bool:
     """与 3D 浮标共用的 1300×760 中心椭圆（底部略放宽 4% 容忍脚底贴边小旗）。"""
     sx = width / 1920.0
     sy = height / 1080.0
-    rx = 650.0 * sx
-    ry = 380.0 * sy
+    rx = 660.0 * sx
+    ry = 395.0 * sy
     if rx <= 1.0 or ry <= 1.0:
         return True
     nx = (cx - width * 0.5) / rx
-    ny = (cy - height * 0.5) / ry
+    ny = (cy - 555.0 * sy) / ry
     return (nx * nx + ny * ny) <= 1.04
 
 
@@ -315,10 +315,10 @@ def detect_custom_pin_flags(
     th, tw = tpl_gray.shape[:2]
 
     # 裁剪到 1300×760 椭圆外接矩形（1080p: x∈[310,1610], y∈[160,928]）
-    rx0 = max(0, int(round(310 * sx)))
-    rx1 = min(fw, int(round(1610 * sx)))
+    rx0 = max(0, int(round(300 * sx)))
+    rx1 = min(fw, int(round(1620 * sx)))
     ry0 = max(0, int(round(160 * sy)))
-    ry1 = min(fh, int(round(928 * sy)))
+    ry1 = min(fh, int(round(950 * sy)))
     if rx1 - rx0 <= tw + 4 or ry1 - ry0 <= th + 4:
         return []
 
