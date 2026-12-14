@@ -148,6 +148,9 @@ def _check_local_checkpoints(data_root: Path) -> tuple[bool | None, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="APAP 离线回归门禁")
     parser.add_argument("--ci", action="store_true", help="CI 模式：仅运行跨环境确定性检查")
     parser.add_argument(

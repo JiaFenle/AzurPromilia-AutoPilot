@@ -46,6 +46,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run offline regression gate
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
         run: |
           python tools/offline_regression_gate.py --ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
