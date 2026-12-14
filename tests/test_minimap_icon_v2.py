@@ -287,6 +287,19 @@ class VariantSelectionContracts(unittest.TestCase):
                 ActualSpecialKiboDetector._resolve_variant(None, template, 'explicit.npz'),
                 'existing')
 
+    def test_cpu_compile_options_limit_threads_and_streams(self):
+        from src.perception.minimap_icon_v2 import _cpu_compile_options
+
+        f32 = _cpu_compile_options('CPU', 'f32')
+        self.assertEqual(f32['PERFORMANCE_HINT'], 'LATENCY')
+        self.assertEqual(f32['INFERENCE_PRECISION_HINT'], 'f32')
+        self.assertEqual(f32['NUM_STREAMS'], '1')
+        self.assertTrue(1 <= f32['INFERENCE_NUM_THREADS'] <= 4)
+
+        int8 = _cpu_compile_options('CPU', 'int8')
+        self.assertNotIn('INFERENCE_PRECISION_HINT', int8)
+        self.assertEqual(int8['NUM_STREAMS'], '1')
+
 
 if __name__ == '__main__':
     unittest.main()

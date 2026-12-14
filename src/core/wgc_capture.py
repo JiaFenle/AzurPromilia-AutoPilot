@@ -7,8 +7,17 @@ from dataclasses import dataclass
 import math
 import threading
 import time
+import weakref
 
 import numpy as np
+
+
+def _closed_frame_handler(_frame, control):
+    control.stop()
+
+
+def _closed_session_handler():
+    return None
 
 
 class WgcUnavailable(RuntimeError):
@@ -110,8 +119,22 @@ class WgcCapture:
         self._control = None
         self._capture = (factory or _native_capture)(window_hwnd=geometry.hwnd, window_name=None,
                                                     monitor_index=None, cursor_capture=False, draw_border=None)
-        self._capture.frame_handler = self._on_frame
-        self._capture.closed_handler = self._on_closed
+        self_ref = weakref.ref(self)
+
+        def _dispatch_frame(frame, control):
+            owner = self_ref()
+            if owner is None:
+                control.stop()
+                return
+            owner._on_frame(frame, control)
+
+        def _dispatch_closed():
+            owner = self_ref()
+            if owner is not None:
+                owner._on_closed()
+
+        self._capture.frame_handler = _dispatch_frame
+        self._capture.closed_handler = _dispatch_closed
         self._control = self._capture.start_free_threaded()
 
     def _fail(self, error):
@@ -229,6 +252,18 @@ class WgcCapture:
     def closed_cleanly(self):
         return self._stop_finished.is_set() and self._stop_error is None
 
+    def _detach_native(self):
+        capture = self._capture
+        self._capture = None
+        self._control = None
+        if capture is not None:
+            for attr, value in (("frame_handler", _closed_frame_handler),
+                                ("closed_handler", _closed_session_handler)):
+                try:
+                    setattr(capture, attr, value)
+                except Exception:
+                    pass
+
     def close(self, timeout: float = 0.25) -> bool:
         with self._condition:
             self._closed = True
@@ -242,7 +277,9 @@ class WgcCapture:
                     except Exception as exc:
                         self._stop_error = str(exc)
                     finally:
-                        self._stop_finished.set()
+                        with self._condition:
+                            self._detach_native()
+                            self._stop_finished.set()
                 self._stop_thread = threading.Thread(target=stop, name="wgc-close", daemon=True)
                 self._stop_thread.start()
         self._stop_finished.wait(max(0.0, timeout))

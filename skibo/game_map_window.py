@@ -50,6 +50,66 @@ def promote_overlay(gui, con, hwnd, bounds=None):
     return bool(gui.GetWindowLong(hwnd, con.GWL_EXSTYLE) & con.WS_EX_TOPMOST)
 
 
+def _configure_win32_window_api(user):
+    import ctypes
+    is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+    set_long_ptr = getattr(user, 'SetWindowLongPtrW' if is_64 else 'SetWindowLongW')
+    get_long_ptr = getattr(user, 'GetWindowLongPtrW' if is_64 else 'GetWindowLongW')
+    set_long_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    set_long_ptr.restype = ctypes.c_void_p
+    get_long_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    get_long_ptr.restype = ctypes.c_void_p
+    user.SetWindowPos.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    user.SetWindowPos.restype = ctypes.c_bool
+    return get_long_ptr, set_long_ptr
+
+
+def promote_overlay_topmost(hwnd, *, user, get_long_ptr, set_long_ptr,
+                            rect_bounds=None, show=False):
+    """Detach any non-topmost WinForms ParkingWindow owner and enforce WS_EX_TOPMOST."""
+    import ctypes
+    import win32con
+    import win32gui
+
+    hwnd_ptr = ctypes.c_void_p(hwnd)
+    if get_long_ptr(hwnd_ptr, win32con.GWL_HWNDPARENT):
+        set_long_ptr(hwnd_ptr, win32con.GWL_HWNDPARENT, ctypes.c_void_p(0))
+    ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    wanted = ex_style | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_TOOLWINDOW | win32con.WS_EX_TOPMOST
+    if wanted != ex_style:
+        win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, wanted)
+
+    flags = win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER
+    if show:
+        flags |= win32con.SWP_SHOWWINDOW
+    if rect_bounds is not None:
+        x, y, w, h = (int(v) for v in rect_bounds)
+        pos_flags = flags
+    else:
+        x = y = w = h = 0
+        pos_flags = flags | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+
+    _HWND_TOPMOST = ctypes.c_void_p(-1)
+    _HWND_NOTOPMOST = ctypes.c_void_p(-2)
+    user.SetWindowPos(hwnd_ptr, _HWND_TOPMOST, x, y, w, h, pos_flags)
+    ex_after = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    if not (ex_after & win32con.WS_EX_TOPMOST):
+        # Retry with a NOTOPMOST -> TOPMOST bounce after re-detaching owner.
+        if get_long_ptr(hwnd_ptr, win32con.GWL_HWNDPARENT):
+            set_long_ptr(hwnd_ptr, win32con.GWL_HWNDPARENT, ctypes.c_void_p(0))
+        user.SetWindowPos(
+            hwnd_ptr, _HWND_NOTOPMOST, 0, 0, 0, 0,
+            win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE,
+        )
+        user.SetWindowPos(hwnd_ptr, _HWND_TOPMOST, x, y, w, h, pos_flags)
+        ex_after = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+    return bool(ex_after & win32con.WS_EX_TOPMOST)
+
+
 def run_window(host):
     import pythoncom
     pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
@@ -83,6 +143,7 @@ def _run_forms(host):
 
     user = ctypes.windll.user32
     user.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    get_long_ptr, set_long_ptr = _configure_win32_window_api(user)
     form = Form()
     form.Text = 'APAP · 游戏地图发现'
     form.FormBorderStyle = getattr(FormBorderStyle, 'None')
@@ -103,12 +164,9 @@ def _run_forms(host):
     form.Controls.Add(view)
     hwnd = form.Handle.ToInt64()
     host.overlay_hwnd = hwnd
-    style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
-    win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, style | win32con.WS_EX_NOACTIVATE | win32con.WS_EX_TOOLWINDOW)
-    # Detach WinForms' hidden non-topmost ParkingWindow owner (created by ShowInTaskbar=False),
-    # otherwise Windows silently refuses WS_EX_TOPMOST on SetWindowPos(-1).
-    win32gui.SetWindowLong(hwnd, win32con.GWL_HWNDPARENT, 0)
+    # Detach WinForms' hidden non-topmost ParkingWindow owner (64-bit safe) and enforce topmost.
     # Leave desktop screenshots enabled. WGC registration targets only the game HWND.
+    promote_overlay_topmost(hwnd, user=user, get_long_ptr=get_long_ptr, set_long_ptr=set_long_ptr)
     region = Region()
     region.MakeEmpty()
     form.Region = region
@@ -201,10 +259,21 @@ def _run_forms(host):
         core.NewWindowRequested += new_window
         core.WebMessageReceived += message
 
-    def _promote_topmost(rect_bounds=None):
-        nonlocal promotion_failed
+    def _promote_topmost(rect_bounds=None, *, show=False):
+        nonlocal hwnd, promotion_failed
+        current_hwnd = form.Handle.ToInt64()
+        if current_hwnd and current_hwnd != hwnd:
+            hwnd = current_hwnd
+            host.overlay_hwnd = hwnd
         try:
-            raised = promote_overlay(win32gui, win32con, hwnd, rect_bounds)
+            raised = promote_overlay_topmost(
+                hwnd,
+                user=user,
+                get_long_ptr=get_long_ptr,
+                set_long_ptr=set_long_ptr,
+                rect_bounds=rect_bounds,
+                show=show,
+            )
         except win32gui.error:
             raised = False
             if not promotion_failed:
@@ -214,6 +283,7 @@ def _run_forms(host):
         elif raised and promotion_failed:
             logging.getLogger(__name__).info('Game map overlay topmost restored')
         promotion_failed = not raised
+        return raised
 
     def tick(_, __):
         nonlocal last, generation, bounds, last_promotion, first_generation
@@ -252,16 +322,17 @@ def _run_forms(host):
             bounds_changed = state.bounds != bounds
             if bounds_changed:
                 bounds = state.bounds
-                form.SetBounds(bounds[0], bounds[1], bounds[2], bounds[3])
             if opening or bounds_changed:
                 win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
-                _promote_topmost(bounds)
+                is_topmost = _promote_topmost(bounds, show=True)
                 last_promotion = now
+            else:
+                is_topmost = bool(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST)
             if opening:
-                ex_now = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+                owner = get_long_ptr(ctypes.c_void_p(hwnd), win32con.GWL_HWNDPARENT)
                 logging.getLogger(__name__).info(
-                    'Game map overlay showing: map=%s gen=%d bounds=%s topmost=%s',
-                    state.map_id, generation, bounds, bool(ex_now & win32con.WS_EX_TOPMOST),
+                    'Game map overlay showing: map=%s gen=%d bounds=%s topmost=%s owner=%s',
+                    state.map_id, generation, bounds, is_topmost, owner,
                 )
             payload.update(mapId=state.map_id, projection=state.projection, roundedRegions=True)
         else:

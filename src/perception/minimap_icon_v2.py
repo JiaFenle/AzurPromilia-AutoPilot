@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from pathlib import Path
 import threading
 import time
@@ -72,6 +73,60 @@ SUSPECT_OBJECTNESS_THRESHOLD = .35
 SUSPECT_SPECIAL_THRESHOLD = .35
 SLOW_FRAME_SECONDS = .2
 DEFAULT_MIN_INTERVAL_SECONDS = .5
+
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_CACHE: dict[tuple, tuple] = {}
+
+
+def _cpu_compile_options(device: str, precision: str) -> dict[str, object]:
+    options: dict[str, object] = {"PERFORMANCE_HINT": "LATENCY"}
+    if "CPU" in str(device).upper():
+        options["INFERENCE_NUM_THREADS"] = min(4, max(1, (os.cpu_count() or 4) // 2))
+        options["NUM_STREAMS"] = "1"
+    if precision == "f32":
+        # 显式 f32：默认 bf16/f16 会让输出偏差达到约 5e-2。
+        options["INFERENCE_PRECISION_HINT"] = "f32"
+    return options
+
+
+def _load_shared_compiled_model(xml_path: Path, bin_path: Path, device: str, precision: str):
+    xml_stat = xml_path.stat()
+    bin_stat = bin_path.stat()
+    cache_key = (
+        str(xml_path.resolve()),
+        xml_stat.st_mtime_ns,
+        xml_stat.st_size,
+        bin_stat.st_mtime_ns,
+        bin_stat.st_size,
+        str(device),
+        precision,
+    )
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    model_sha256 = hashlib.sha256(xml_path.read_bytes() + bin_path.read_bytes()).hexdigest()
+    try:
+        import openvino as ov
+    except Exception as exc:  # noqa: BLE001 - actionable message below
+        raise RuntimeError("v2 模型需要 OpenVINO 运行时，当前环境无法导入 openvino") from exc
+    try:
+        core = ov.Core()
+        model = core.read_model(str(xml_path))
+        roi_name, desc_name = _read_model_inputs(model)
+        compiled = core.compile_model(model, str(device), _cpu_compile_options(device, precision))
+    except Exception as exc:  # noqa: BLE001 - keep path and cause in the error
+        raise RuntimeError(
+            f"v2 模型加载失败：{xml_path}（{type(exc).__name__}: {exc}）") from exc
+    output_names = {output.get_any_name() for output in compiled.outputs}
+    if not {"objectness_logit", "class_logits", "offset"} <= output_names:
+        raise RuntimeError(f"v2 模型输出不完整：{sorted(output_names)}")
+    entry = (compiled, (roi_name, desc_name), model_sha256, threading.Lock())
+    with _MODEL_CACHE_LOCK:
+        # Keep only the active model variant in RAM so switching FP32/INT8 releases the previous one.
+        _MODEL_CACHE.clear()
+        _MODEL_CACHE[cache_key] = entry
+    return entry
 
 
 def _softmax_rows(logits: np.ndarray) -> np.ndarray:
@@ -219,29 +274,12 @@ class MinimapIconV2Detector:
         self.suspect_special_threshold = float(suspect_special_threshold)
         self.min_interval_seconds = float(min_interval_seconds)
         self.slow_frame_seconds = float(slow_frame_seconds)
-        self.model_sha256 = hashlib.sha256(
-            xml_path.read_bytes() + bin_path.read_bytes()).hexdigest()
-        try:
-            import openvino as ov
-        except Exception as exc:  # noqa: BLE001 - actionable message below
-            raise RuntimeError("v2 模型需要 OpenVINO 运行时，当前环境无法导入 openvino") from exc
-        try:
-            core = ov.Core()
-            model = core.read_model(str(xml_path))
-            roi_name, desc_name = _read_model_inputs(model)
-            compile_options = {"PERFORMANCE_HINT": "LATENCY"}
-            if self.precision == "f32":
-                # 显式 f32：默认 bf16/f16 会让输出偏差达到约 5e-2。
-                compile_options["INFERENCE_PRECISION_HINT"] = "f32"
-            compiled = core.compile_model(model, self.device, compile_options)
-        except Exception as exc:  # noqa: BLE001 - keep path and cause in the error
-            raise RuntimeError(
-                f"v2 模型加载失败：{xml_path}（{type(exc).__name__}: {exc}）") from exc
-        output_names = {output.get_any_name() for output in compiled.outputs}
-        if not {"objectness_logit", "class_logits", "offset"} <= output_names:
-            raise RuntimeError(f"v2 模型输出不完整：{sorted(output_names)}")
+        compiled, input_names, model_sha256, infer_lock = _load_shared_compiled_model(
+            xml_path, bin_path, self.device, self.precision)
+        self.model_sha256 = model_sha256
         self._compiled = compiled
-        self._input_names = (roi_name, desc_name)
+        self._infer_lock = infer_lock
+        self._input_names = input_names
         self._output_names = ("objectness_logit", "class_logits", "offset")
         self.rejected = []
         self.last_diagnostics = {}
@@ -261,10 +299,12 @@ class MinimapIconV2Detector:
 
     def _infer(self, channels: np.ndarray, descriptors: np.ndarray):
         started = time.perf_counter()
-        result = self._compiled({
+        inputs = {
             self._input_names[0]: np.ascontiguousarray(channels, dtype=np.float32),
             self._input_names[1]: np.ascontiguousarray(descriptors, dtype=np.float32),
-        })
+        }
+        with self._infer_lock:
+            result = self._compiled(inputs)
         elapsed = time.perf_counter() - started
         objectness = np.asarray(result[self._output_names[0]], dtype=np.float32).reshape(-1)
         class_logits = np.asarray(result[self._output_names[1]], dtype=np.float32)
