@@ -17,7 +17,7 @@ class SharedConfigContracts(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.a = self.root / "用户甲"
         self.b = self.root / "用户乙"
         self.a.mkdir()
