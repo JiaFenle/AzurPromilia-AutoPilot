@@ -1,5 +1,6 @@
 """同原帧方位与已知目录的推测位置；不产生实测坐标或导航输入。"""
 from copy import deepcopy
+from dataclasses import dataclass
 import math
 
 VERSION = 'bearing-catalog-v1'
@@ -71,6 +72,54 @@ def _range_evidence(value, snapshot, label):
     if len(encoded) > 16384:
         return None
     return deepcopy(value)
+
+
+@dataclass(frozen=True)
+class EggRangeLimit:
+    origin: tuple[float, float]
+    max_units: float
+
+    def excludes(self, position):
+        return math.dist(self.origin, position[:2]) > self.max_units
+
+
+def egg_range_limit(record, units):
+    """仅复用当前蛋的原帧单目标测距；斜距只排除不可能的目录点。"""
+    from src.map.site_binding import _number, _point, _project, _snapshot
+    binding = record.get('fixed_site_binding')
+    if (not isinstance(binding, dict) or binding.get('label') != 'egg'
+            or binding.get('version') != VERSION or binding.get('schema') != 2
+            or record.get('source') != 'minimap' or record.get('classification') != 'egg'
+            or binding.get('method') != 'same_frame_bearing_catalog'
+            or binding.get('units_per_meter') != units or not _number(units) or units <= 0):
+        return None
+    policy = binding.get('range_policy')
+    sources = binding.get('source_evidence')
+    if (not isinstance(policy, dict) or not policy.get('range_evidence')
+            or not isinstance(sources, list) or len(sources) != 1 or not isinstance(sources[0], dict)):
+        return None
+    source = sources[0]
+    context = [record.get(key) for key in ('run_id', 'route_id', 'map_id')]
+    icon = record.get('icon')
+    if (binding.get('context') != context or source.get('context') != context
+            or not isinstance(icon, dict) or _point(icon.get('center')) != source.get('center')
+            or source.get('frame_id') != record.get('frame_id')
+            or source.get('captured_at') != record.get('capture_timestamp')
+            or source.get('frame_size') != record.get('frame_size')):
+        return None
+    try:
+        snapshot = _snapshot(center=source['center'], frame_size=source['frame_size'],
+            frame_id=source['frame_id'], captured_at=source['captured_at'], context=context,
+            observation_time=source['observation_time'], pose_evidence=source['pose'],
+            now=source['now'], map_id=record['map_id'])
+        projection = _project(snapshot, units, binding['radius_m'])
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    evidence = _range_evidence(policy['range_evidence'], snapshot, 'egg')
+    if snapshot != source or projection['mode'] != 'bearing' or evidence is None:
+        return None
+    maximum = evidence['horizontal_upper_bound_m'] + projection['pose_allowance_m']
+    return EggRangeLimit(tuple(snapshot['pose']['position']), maximum * units)
 
 
 def _hits(snapshot, sites, units, policy):

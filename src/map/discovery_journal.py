@@ -900,8 +900,8 @@ class DiscoveryJournal:
             state.binding_context = context
         from src.perception.world_range import unique_range_evidence
         rows = self.eggs if label == 'egg' else getattr(self.sightings, 'records', ())
-        count = sum(row.get('frame_id') == source['frame_id']
-                    and row.get('capture_timestamp') == source['captured_at'] for row in rows)
+        count = sum(row.get('capture_timestamp') == source['captured_at']
+                    and (label == 'egg' or row.get('frame_id') == source['frame_id']) for row in rows)
         range_evidence = unique_range_evidence(state.range_results.get(source['captured_at']),
             label=label, frame_id=source['frame_id'], captured_at=source['captured_at'],
             context=context, same_category_count=count)
@@ -936,6 +936,8 @@ class DiscoveryJournal:
                 record['fixed_site_binding'] = result
                 if result.get('source_evidence'):
                     record['fixed_site_binding_source'] = deepcopy(result['source_evidence'][-1])
+                if label == 'egg' and range_evidence is not None:
+                    self._discard_conflicting_egg_site(record, previous)
             # 多帧 2D 射线 + 3D 球面距联合补强：当单帧绑定仍停留在 bearing/ambiguous 时，
             # 统一对奇波蛋与特殊奇波运行多帧联合打分，支持近距竞争点自动区域合并
             if (result.get('status') not in ('catalog_associated', 'associated', 'region_merged')
@@ -1010,6 +1012,25 @@ class DiscoveryJournal:
         report['evidence'].append(dict(label=label, frame_id=source['frame_id'],
             captured_at=source['captured_at'], status=result['status'], site_id=result.get('site_id')))
         del report['evidence'][:-32]
+
+    def _discard_conflicting_egg_site(self, record, previous):
+        from src.map.bearing_catalog import egg_range_limit
+        from src.map.site_binding import _point
+        limit = egg_range_limit(record, self.units)
+        if limit is None:
+            return
+        association = record.get('fixed_site_association')
+        estimate = _point(association.get('catalog_position')) if isinstance(association, dict) else None
+        if estimate and limit.excludes(estimate):
+            record.pop('fixed_site_association', None)
+        position = _point(previous.get('catalog_position'))
+        if previous.get('status') != 'associated' or not position or not limit.excludes(position):
+            return
+        if record.get('fixed_site_id') == previous.get('site_id'):
+            record.pop('fixed_site_id', None)
+        for field in ('position', 'estimated_world'):
+            if _point(record.get(field)) == position:
+                record.pop(field, None)
 
     def configure_shared_icon_tracking(self, enabled, *, variant='tracked'):
         """仅由运行开始时冻结的 AA 模块选择启用；不改变旧 _track。"""
