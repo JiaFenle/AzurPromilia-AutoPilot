@@ -406,6 +406,82 @@
   border: 1px solid var(--border);
   object-fit: contain;
 }
+/* 右键钉住发现小弹窗（复刻悬浮卡片风格 + 底部快捷操作栏） */
+.leaflet-popup.map-discovery-popup .leaflet-popup-content-wrapper {
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px -4px rgb(0 0 0 / 0.42);
+  padding: 0;
+}
+.leaflet-popup.map-discovery-popup .leaflet-popup-tip {
+  background: var(--popover);
+  border: 1px solid var(--border);
+}
+.leaflet-popup.map-discovery-popup .leaflet-popup-content {
+  margin: 10px 12px;
+  min-width: 224px;
+  max-width: 268px;
+}
+.leaflet-popup.map-discovery-popup a.leaflet-popup-close-button {
+  top: 6px;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  line-height: 18px;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+}
+.leaflet-popup.map-discovery-popup a.leaflet-popup-close-button:hover {
+  color: var(--popover-foreground);
+  background: var(--muted);
+}
+.map-discovery-tip-actions {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.map-discovery-tip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+.map-discovery-tip-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.map-discovery-tip-btn-fp {
+  background: transparent;
+  color: var(--popover-foreground);
+  border: 1px solid var(--border);
+}
+.map-discovery-tip-btn-fp:hover:not(:disabled) {
+  background: var(--muted);
+}
+.map-discovery-tip-btn-capture {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  border: 1px solid transparent;
+}
+.map-discovery-tip-btn-capture:hover:not(:disabled) {
+  opacity: 0.9;
+}
+.map-discovery-tip-error {
+  font-size: 11px;
+  color: var(--destructive);
+  text-align: center;
+}
 .map-name-label {
   pointer-events: none;
 }

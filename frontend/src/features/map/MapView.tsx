@@ -12,6 +12,7 @@ import { Button } from '@/components/ui/button'
 import {
   useConfigSchema,
   useDiscoveryReviews,
+  useSetDiscoveryReview,
   useEggs,
   useGeometry,
   useLayerDefs,
@@ -817,6 +818,9 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
   const sightings = useSightings(geometry.id)
   const eggs = useEggs(geometry.id)
   const discoveryReviews = useDiscoveryReviews(geometry.id)
+  const setDiscoveryReview = useSetDiscoveryReview(geometry.id)
+  const setDiscoveryReviewRef = useRef(setDiscoveryReview)
+  setDiscoveryReviewRef.current = setDiscoveryReview
   const trackDisplay = useEngine((s) => s.trackDisplay)
   const runGeneration = useEngine((s) => s.runGeneration)
   const followPlayer = useUi((s) => s.followPlayer)
@@ -1959,6 +1963,94 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
               return
             }
             useUi.getState().selectDiscovery(`${key}:${item.group_id ?? item.ref}`, { expand: false })
+          })
+          .on('contextmenu', (event: L.LeafletMouseEvent) => {
+            L.DomEvent.preventDefault(event.originalEvent)
+            L.DomEvent.stopPropagation(event.originalEvent)
+            marker.closeTooltip()
+            const mapInst = mapRef.current
+            if (!mapInst) return
+            const reviewKey = `${key}:${item.group_id ?? item.ref}`
+            const currentStatus = reviewMap[reviewKey]?.status
+            const popupCard = tipBox.cloneNode(true) as HTMLDivElement
+            const popup = L.popup({
+              className: 'map-discovery-popup',
+              offset: [0, -halfPx],
+              closeButton: true,
+              autoClose: true,
+              closeOnClick: true,
+              closeOnEscapeKey: true,
+            })
+            if (evId && evRunId) {
+              const mediaSlot = popupCard.querySelector('.map-discovery-tip-media') as HTMLDivElement | null
+              if (mediaSlot) {
+                const loadingSpan = document.createElement('span')
+                loadingSpan.className = 'map-discovery-tip-media-status'
+                loadingSpan.textContent = '加载小地图截图…'
+                mediaSlot.replaceChildren(loadingSpan)
+                void api.discoveryImage(geometry.id, evRunId, evKind, evId)
+                  .then((blob) => {
+                    if (cancelledIcons) return
+                    const url = URL.createObjectURL(blob)
+                    const img = document.createElement('img')
+                    img.src = url
+                    img.alt = `${kindText}小地图截图`
+                    img.className = 'map-discovery-tip-img'
+                    img.onload = () => {
+                      URL.revokeObjectURL(url)
+                      popup.update()
+                    }
+                    mediaSlot.replaceChildren(img)
+                  })
+                  .catch(() => {
+                    const errText = document.createElement('span')
+                    errText.className = 'map-discovery-tip-media-status'
+                    errText.textContent = '暂无可用截图'
+                    mediaSlot.replaceChildren(errText)
+                  })
+              }
+            }
+            const actionsRow = document.createElement('div')
+            actionsRow.className = 'map-discovery-tip-actions'
+            const fpBtn = document.createElement('button')
+            fpBtn.type = 'button'
+            fpBtn.className = 'map-discovery-tip-btn map-discovery-tip-btn-fp'
+            fpBtn.textContent = currentStatus === 'false_positive' ? '取消误报' : '误报'
+            const capBtn = document.createElement('button')
+            capBtn.type = 'button'
+            capBtn.className = 'map-discovery-tip-btn map-discovery-tip-btn-capture'
+            capBtn.textContent = currentStatus === 'captured' ? '取消捕获' : '已捕获'
+            const errRow = document.createElement('div')
+            errRow.className = 'map-discovery-tip-error'
+            errRow.style.display = 'none'
+            const runReview = async (target: 'captured' | 'false_positive') => {
+              const nextStatus: 'captured' | 'false_positive' | 'active' =
+                currentStatus === target ? 'active' : target
+              fpBtn.disabled = true
+              capBtn.disabled = true
+              errRow.style.display = 'none'
+              try {
+                await setDiscoveryReviewRef.current.mutateAsync({ key: reviewKey, status: nextStatus })
+                mapInst.closePopup(popup)
+              } catch (err) {
+                fpBtn.disabled = false
+                capBtn.disabled = false
+                errRow.textContent = err instanceof Error ? err.message : '操作失败'
+                errRow.style.display = 'block'
+                popup.update()
+              }
+            }
+            fpBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation()
+              void runReview('false_positive')
+            })
+            capBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation()
+              void runReview('captured')
+            })
+            actionsRow.append(fpBtn, capBtn)
+            popupCard.append(actionsRow, errRow)
+            popup.setLatLng(marker.getLatLng()).setContent(popupCard).openOn(mapInst)
           })
         const setHovered = (hovered: boolean) => {
           marker.getElement()?.classList.toggle('is-hovered', hovered)
