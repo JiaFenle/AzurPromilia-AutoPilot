@@ -3329,7 +3329,7 @@ class SpecialKiboScanTask(BaseGameTask):
                     or (screen := self._diagnostic_screen(frame)) != "world"
                     or not 0 <= (age := time.perf_counter()-stamp) <= .75
                     or result.status == "unavailable")
-        if label in ("before_takeoff", "after_takeoff"):
+        if label in ("before_takeoff", "after_takeoff", "after_takeoff_retry"):
             # 只读本次检测使用的原帧身份；不补拍、不复判，也不把诊断当作准入条件。
             sequence = None
             try:
@@ -3579,6 +3579,13 @@ class SpecialKiboScanTask(BaseGameTask):
                 raise NavigationError("爬升被中断")
             stage = 'after_takeoff'
             after_airborne = self._patrol_flight_state("after_takeoff")
+            if not after_airborne:
+                # 起飞后右侧 Space/Ctrl 胶囊存在短暂淡入动画，首次未命中时延迟 0.45s 复检一次
+                recheck_delay = float(getattr(self, 'TAKEOFF_AFTER_RECHECK_DELAY_S', 0.45) or 0.0)
+                if recheck_delay > 0:
+                    time.sleep(recheck_delay)
+                after_airborne = self._patrol_flight_state("after_takeoff_retry")
+                attempt['after_airborne_retried'] = True
             attempt['after_airborne'] = after_airborne
             self._super_diag_capture("takeoff_done", cursor=0, extra={"after_airborne": after_airborne, "ascent": eff_ascent})
             if not after_airborne:

@@ -158,34 +158,54 @@ class TakeoffDiagnosticsTests(unittest.TestCase):
         del task._patrol_flight_state  # 只模拟捕获、界面和写图；执行原有飞行 HUD 检测。
         task._first_out = Path('.')
         task._patrol_budget = Mock()
-        before, after = (np.zeros((1080, 1920, 3), dtype=np.uint8) for _ in range(2))
-        task._first_fresh_frame = Mock(side_effect=[(before, 100.), (after, 101.)])
-        task.metadata_for_frame = Mock(side_effect=[FrameMetadata(100., 10), FrameMetadata(101., 11)])
+        task._diagnostic_images_enabled = lambda: True
+        before, after1, after2 = (np.zeros((1080, 1920, 3), dtype=np.uint8) for _ in range(3))
+        task._first_fresh_frame = Mock(side_effect=[(before, 100.), (after1, 101.), (after2, 101.5)])
+        task.metadata_for_frame = Mock(side_effect=[FrameMetadata(100., 10), FrameMetadata(101., 11), FrameMetadata(101.5, 12)])
         task._diagnostic_screen = Mock(return_value='world')
         task._flight.takeoff.return_value = True
         task._flight.hold_snapshot.return_value = HoldReceipt(key='space', requested=.05,
             pressed_at=100.1, released_at=100.15, release_confirmed=True, reason='completed', held_seconds=.05)
         with patch.object(module, 'write_image', return_value=True) as write, \
-                patch.object(module.time, 'perf_counter', side_effect=[100.2, 101.3]):
+                patch.object(module.time, 'sleep') as sleep_mock, \
+                patch.object(module.time, 'perf_counter', side_effect=[100.2, 101.3, 101.7]):
             with self.assertRaisesRegex(NavigationError, '未检测到飞行标识'):
                 task._patrol_takeoff()
+        sleep_mock.assert_called_once()
         task._flight.takeoff.assert_called_once_with(screen_guard=task._patrol_world_guard)
         task._flight.hold_snapshot.assert_called_once_with()
         task._flight.ascend.assert_not_called()
-        self.assertEqual(task._first_fresh_frame.call_args_list, [call(), call()])
-        self.assertEqual(write.call_count, 2)
-        for got, expected in zip(task.metadata_for_frame.call_args_list, (before, after)):
+        self.assertEqual(task._first_fresh_frame.call_args_list, [call(), call(), call()])
+        self.assertEqual(write.call_count, 3)
+        for got, expected in zip(task.metadata_for_frame.call_args_list, (before, after1, after2)):
             self.assertIs(got.args[0], expected)
         attempt, = task._first_report['takeoff_attempts']
         self.assertEqual(attempt['route_id'], '110')
         self.assertEqual(attempt['error_stage'], 'after_takeoff')
         self.assertIs(attempt['after_airborne'], False)
+        self.assertIs(attempt['after_airborne_retried'], True)
         self.assertIsNotNone(task._first_report['takeoff_input'][attempt['input_receipt_index']]['hold']['pressed_at'])
         evidence = [task._first_report['flight_evidence'][i] for i in attempt['flight_evidence_indices']]
         self.assertEqual([(e['label'], e['capture_timestamp'], e['frame_sequence'], e['screen'],
                            e['status'], e['hud_gate_accepted']) for e in evidence],
                          [('before_takeoff', 100., 10, 'world', 'ground', True),
-                          ('after_takeoff', 101., 11, 'world', 'ground', True)])
+                          ('after_takeoff', 101., 11, 'world', 'ground', True),
+                          ('after_takeoff_retry', 101.5, 12, 'world', 'ground', True)])
+
+    def test_takeoff_after_retry_recovers_from_fade_in(self):
+        from unittest.mock import call
+        from src.tasks.onetime import special_kibo_scan_task as module
+        task = self.make_task()
+        task._flight.takeoff.return_value = True
+        task._patrol_flight_state = Mock(side_effect=[False, False, True])
+        with patch.object(module.time, 'sleep') as sleep_mock:
+            task._patrol_takeoff()
+        sleep_mock.assert_called_once()
+        self.assertEqual(task._patrol_flight_state.call_args_list,
+                         [call('before_takeoff'), call('after_takeoff'), call('after_takeoff_retry')])
+        attempt, = task._first_report['takeoff_attempts']
+        self.assertIs(attempt['after_airborne'], True)
+        self.assertIs(attempt['after_airborne_retried'], True)
 
     def test_stale_hud_frame_is_rejected_without_additional_capture(self):
         from pathlib import Path
