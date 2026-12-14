@@ -152,10 +152,29 @@ class ApiConfigTests(unittest.TestCase):
         api._vd = lambda: SimpleNamespace(maps={})  # 本组只测热键，不读地图记录链
         return api
 
-    def test_schema_types_hotkey_in_keybindings_category(self):
-        schema = self.api(Runtime()).config_schema()
-        bindings = next(c for c in schema['categories'] if c['key'] == 'keybindings')
-        self.assertEqual([(i['key'], i['type'], i['value']) for i in bindings['items']], [('急停热键', 'hotkey', '')])
+    def test_hotkey_settings_and_conflicts(self):
+        api = self.api(Runtime())
+        task = api._meta_task
+        key = '调试叠加层热键'
+        task.default_config.update({key:'', '启动热键':''})
+        task.config_type.update({key:{'type':'hotkey'}, '启动热键':{'type':'hotkey'}})
+        schema = api.config_schema()
+        group = next(c for c in schema['categories'] if c['key'] == 'keybindings')
+        self.assertEqual([(i['key'], i['type'], i['value']) for i in group['items']],
+                         [('启动热键','hotkey',''), ('急停热键','hotkey',''), (key,'hotkey','')])
+        self.assertEqual(api.config_set(key, 'f12')['value'], 'F12')
+        self.assertFalse(api.config_set('急停热键', 'f12')['ok'])
+        self.assertEqual(api.config_set(key, 'shift+ctrl+f9')['value'], 'Ctrl+Shift+F9')
+        self.assertFalse(api.config_set('启动热键', 'Ctrl+Shift+F9')['ok'])
+        self.assertTrue(api.config_set('启动热键', 'F12')['ok'])
+        self.assertFalse(api.config_set(key, 'F12')['ok'])
+        self.assertFalse(api.config_set(key, 'W')['ok'])
+        self.assertEqual(task.config[key], 'Ctrl+Shift+F9')
+        self.assertTrue(api.config_set(key, '')['ok'])
+        self.assertEqual(task.config[key], '')
+        self.assertTrue(api.config_set(key, 'Ctrl+Shift+F9')['ok'])
+        self.assertTrue(api.config_reset(key)['ok'])
+        self.assertEqual(task.config[key], '')
 
     def test_bind_saves_canonical_and_reset_unbinds(self):
         runtime = Runtime()

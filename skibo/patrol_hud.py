@@ -21,7 +21,7 @@ import threading
 import time
 
 from skibo.overlay_focus import is_qq_screenshot
-from skibo.hud_model import (
+from skibo.hud_model import (coordinate_cells,
     BUTTON_RECT, CONFIG_KEY, HUD_HEIGHT, HUD_WIDTH, HUD_XYZ_SHIFT, MINIMAP_RECT, MISSING,
     HudGeometry, HudState, Rect, contains, hud_enabled, project_minimap,
     project_snapshot, union_rect, heading_chevron,
@@ -64,18 +64,11 @@ def suspend_for_input(hwnd, timeout=.8):
             else:
                 _suspended_windows.pop(hwnd, None)
 
-# 对齐 frontend/src/index.css 的深色语义令牌；原生 GDI 无 CSS 环境，
-# 集中转换同一组 OKLCH 值，不恢复旧版绿色面板/高亮外框。
-_DARK_TOKENS = {
-    'background': (0.185, 0.006, 260),
-    'foreground': (0.95, 0.003, 260),
-    'card': (0.215, 0.007, 260),
-    'muted': (0.255, 0.007, 260),
-    'muted_foreground': (0.7, 0.008, 260),
-    'primary': (0.76, 0.16, 152),
-    'destructive': (0.68, 0.19, 22),
-    'warning': (0.8, 0.15, 75),
-}
+# 深色使用调试层的 sRGB 配色，浅色保留桌面主题的 OKLCH 令牌。
+_DARK_RGB = dict(background=(12, 22, 34), card=(21, 39, 55), muted=(35, 53, 71),
+                 border=(53, 71, 88), foreground=(240, 246, 255),
+                 muted_foreground=(171, 191, 209), warning=(255, 203, 128),
+                 destructive=(255, 139, 143), primary=(100, 235, 196))
 _LIGHT_TOKENS = {
     'background': (1., 0., 0.),
     'foreground': (0.2, 0.006, 260),
@@ -87,15 +80,21 @@ _LIGHT_TOKENS = {
     'warning': (0.7, 0.16, 60),
     'border': (0.915, 0.003, 260),
 }
-_HUD_ALPHA = 246
+_HUD_ALPHA = 232
+
+
+def _hud_colors(theme, palette):
+    """透明绘制与 GDI 共用配色，保留浅色主题和中性蓝强调色。"""
+    tokens = _LIGHT_TOKENS if theme == 'light' else _DARK_RGB
+    return {key: _token_rgb(key, theme, palette) for key in tokens}
 
 
 def _token_rgb(name, theme='dark', palette='sprout'):
-    """将第三代受控主题令牌转换为 Win32 sRGB，不接受任意页面颜色。"""
-    tokens = _LIGHT_TOKENS if theme == 'light' else _DARK_TOKENS
-    lightness, chroma, hue = tokens[name]
-    if name == 'primary' and palette == 'neutral':
-        lightness, chroma, hue = (0.58, 0.18, 255) if theme == 'light' else (0.74, 0.14, 255)
+    """按主题返回 Win32 sRGB。"""
+    neutral = name == 'primary' and palette == 'neutral'
+    if theme != 'light':
+        return (135, 197, 255) if neutral else _DARK_RGB[name]
+    lightness, chroma, hue = (0.58, 0.18, 255) if neutral else _LIGHT_TOKENS[name]
     a, b = chroma * math.cos(math.radians(hue)), chroma * math.sin(math.radians(hue))
     ell = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3
     emm = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3
@@ -437,7 +436,7 @@ class _Win32Window:
         self._registered = True
         self._set_palette(self._state)
         self._fonts = {}
-        for name, size, weight in (('small', 12, 600), ('body', 13, 600),
+        for name, size, weight in (('small', 12, 400), ('body', 13, 400),
                                    ('title', 14, 600), ('metric', 17, 600)):
             font = g.LOGFONT()
             font.lfFaceName = 'Microsoft YaHei UI'
@@ -459,9 +458,7 @@ class _Win32Window:
         key = state.theme, state.palette
         if key == self._palette_key:
             return
-        rgb = {name: _token_rgb(name, *key) for name in _DARK_TOKENS}
-        rgb['border'] = (_token_rgb('border', *key) if state.theme == 'light'
-                         else _blend_rgb((255, 255, 255), rgb['background'], .085))
+        rgb = _hud_colors(*key)
         rgb['stop_background'] = _blend_rgb(rgb['destructive'], rgb['background'], .12)
         rgb['start_background'] = _blend_rgb(rgb['primary'], rgb['background'], .12)
         colors = {name: self.api.RGB(*value) for name, value in rgb.items()}
@@ -669,7 +666,9 @@ class _Win32Window:
 
             state = self._state
             rounded((0, 0, HUD_WIDTH - 1, state.height - 1), 'background', radius=24)
-            text(state.route_title, (8, 7, 220, 28), font='title')
+            text(state.route_title, (8, 7, state.title_right, 28), font='title', color='primary')
+            if state.special_text:
+                text(state.special_text, (144, 7, 224, 28), font='small', centered=True)
             status_color = 'warning' if state.paused or state.stop_only else (
                 'primary' if state.running else 'muted_foreground')
             if state.action:
@@ -682,7 +681,7 @@ class _Win32Window:
             x, y, width, height = state.minimap_rect
             rounded((x, y, x + width, y + height), 'card')
             minimap = project_minimap(state, state.minimap_rect)
-            g.SelectObject(dc, self._pens['muted_foreground'])
+            g.SelectObject(dc, self._pens['primary'])
             g.SelectObject(dc, g.GetStockObject(c.NULL_BRUSH))
             for path in minimap.paths:
                 if len(path) > 1:
@@ -696,12 +695,12 @@ class _Win32Window:
                     if point is None:
                         continue
                     px, py = point
-                    dot(px, py, 'muted_foreground', radius=2)
+                    dot(px, py, 'foreground', radius=2)
             if minimap.position is not None:
                 px, py = minimap.position
                 arrow = heading_chevron(minimap.position, state.heading)
                 if arrow:
-                    g.SelectObject(dc, self._pens['primary'])
+                    g.SelectObject(dc, self._pens['warning'])
                     g.Polyline(dc, arrow)
                 else:
                     dot(px, py, 'warning', radius=4)
@@ -719,63 +718,17 @@ class _Win32Window:
             # show_xyz 时状态行与三行指标统一下移，与 PIL 路径保持同一布局。
             lift = HUD_XYZ_SHIFT if state.show_xyz else 0
             if state.show_xyz:
-                # X/Y 用小字 muted 色，Z 用 metric 字号 primary 色，突出高度值。
-                position = state.position
-                xy_text = (f'X {position[0]:.1f}  Y {position[1]:.1f}'
-                           if position is not None else 'X —  Y —')
-                text(xy_text, (8, 32, 144, 53), color='muted_foreground', font='small')
-                text(f'Z {state.pos_z:.1f}' if state.pos_z is not None else 'Z —',
-                     (150, 30, 274, 55), color='primary', font='metric')
+                for label, bounds in coordinate_cells(state):
+                    text(label, bounds, font='small', color='muted_foreground')
             # 状态/错误复用一行；三组小图形+数值避免说明标签撑开右栏。
             dot(183, 41 + lift, 'warning' if state.info else status_color, radius=2)
             text(state.info or state.status, (190, 33 + lift, 272, 50 + lift),
                  color='warning' if state.info else status_color, font='small')
-            # 三行指标图标按墨迹对齐：左缘同为 178、右缘同为 190；垂直中心对齐各行文字。
-            def flag_icon(center):
-                top = center - 9.5
-                g.Polyline(dc, [(180, round(top)), (180, round(top + 16))])  # 旗杆
-                g.SelectObject(dc, self._brushes['muted_foreground'])
-                g.Polygon(dc, [(180, round(top)), (190, round(top + 4)), (180, round(top + 8))])  # 三角旗
-                g.Ellipse(dc, 178, round(top + 14), 183, round(top + 19))  # 底部圆点：旗杆立在这个点位上
-
-            def route_icon(center):
-                # lucide route：左下空心圆 + 右上空心圆 + S 形连线，与 hud_render 同几何。
-                scale = 12.0 / 20.0  # 24 视箱中图标横跨 x=2..22 共 20 单位
-
-                def px(x, y):
-                    return round(178 + (x - 2.) * scale), round(center + (y - 12.) * scale)
-
-                def ring(cx, cy):
-                    g.Ellipse(dc, round(cx - 1.9), round(cy - 1.9), round(cx + 1.9), round(cy + 1.9))
-                ring(180.4, center + 4.2)   # 左下空心圆
-                ring(187.6, center - 4.2)   # 右上空心圆
-                path = [px(9., 19.), px(17.5, 19.)]
-                for step in range(1, 13):   # 右凸半圆
-                    angle = math.pi * step / 12
-                    path.append(px(17.5 + 3.5 * math.sin(angle), 15.5 + 3.5 * math.cos(angle)))
-                path.append(px(6.5, 12.))
-                for step in range(1, 13):   # 左凸半圆
-                    angle = math.pi * step / 12
-                    path.append(px(6.5 - 3.5 * math.sin(angle), 8.5 + 3.5 * math.cos(angle)))
-                path.append(px(15., 5.))
-                g.Polyline(dc, path)
-
-            def clock_icon(center):
-                g.Ellipse(dc, 178, round(center - 6), 190, round(center + 6))  # 12px 圆环
-                g.Polyline(dc, [(184, round(center - 3)), (184, round(center + 1)),
-                                (187, round(center + 2))])
-
-            g.SelectObject(dc, self._pens['muted_foreground'])
-            g.SelectObject(dc, g.GetStockObject(c.NULL_BRUSH))
-            flag_icon(65.0 + lift)
-            g.SelectObject(dc, g.GetStockObject(c.NULL_BRUSH))
-            text(state.point_metric, (196, 52 + lift, 272, 78 + lift), font='metric')
-            route_icon(91.0 + lift)   # S 形连线与空心圆共用同一支 1px muted 画笔
-            text(state.route_metric, (196, 78 + lift, 272, 104 + lift), font='metric')
+            text(state.point_metric, (180, 52 + lift, 272, 78 + lift), font='metric')
+            text(state.route_metric, (180, 78 + lift, 272, 104 + lift), font='metric')
             if not state.recording_id:
-                clock_icon(117.0 + lift)
                 # task_eta 是剩余时间粗估；「剩余约X分钟」较宽，用 small 字号并放宽右界避免省略号。
-                text(state.task_eta, (196, 104 + lift, 279, 130 + lift), font='small')
+                text(state.task_eta, (180, 104 + lift, 279, 130 + lift), font='small')
         finally:
             g.RestoreDC(dc, saved)
             g.EndPaint(hwnd, paint)

@@ -44,6 +44,25 @@ class SnapshotTests(unittest.TestCase):
     def setUp(self):
         self.runtime = runtime_fixture()
 
+    def test_special_count_uses_report_records_not_observations(self):
+        report = self.runtime.task._first_report
+        snapshot = lambda: project_snapshot(patrol_snapshot(self.runtime))
+        self.assertIsNone(snapshot().special_count)
+        report['special_discoveries'] = []
+        empty = snapshot()
+        self.assertEqual(empty.special_text, '特殊奇波 0')
+        report['special_discoveries'].append({'id':'icon_0001', 'coordinate_observations': 8})
+        self.assertNotEqual(empty, snapshot())
+        self.assertEqual(snapshot().special_text, '特殊奇波 1')
+        report['finalized'] = True
+        self.assertIsNone(snapshot().special_count)
+
+    def test_manual_special_count_is_separate_from_eggs(self):
+        manual = dict(status='observing', scan_enabled=True, scan_stats=dict(sightings=3, eggs=12))
+        self.assertEqual(project_snapshot({'manual_observation': manual}).special_count, 3)
+        manual['scan_enabled'] = False
+        self.assertIsNone(project_snapshot({'manual_observation': manual}).special_count)
+
     def test_projects_current_route_remaining_includes_current_and_eta_is_unknown(self):
         patrol = patrol_snapshot(self.runtime)['patrol']
         self.assertEqual(patrol, {'route_id': '206', 'route_name': None,

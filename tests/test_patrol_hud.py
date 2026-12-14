@@ -728,29 +728,15 @@ class NativeWindowTests(unittest.TestCase):
     def test_paint_uses_route_and_position_without_capture_and_releases_dc(self):
         self.window.show(GEOMETRY, project_snapshot(SNAPSHOT))
         self.window._wndproc(9999, CON.WM_PAINT, 0, 0)
-        # 小地图航点只保留圆点（不编号、不插旗）；计数「1/9」左侧是旗子插在点位上。
-        self.assertEqual(self.gui.Polyline.call_count, 4)
-        self.assertEqual(self.gui.Ellipse.call_count, 9)
-        polylines = [call.args[1] for call in self.gui.Polyline.call_args_list]
-        self.assertIn([(180, 56), (180, 72)], polylines)  # 旗杆
-        route_path, = [path for path in polylines if len(path) > 4]
-        self.assertEqual(len(route_path), 28)  # lucide route 的 S 形连线（两段半圆各 12 个采样点）
-        self.assertEqual(min(x for x, _ in route_path), 179)  # S 形两端回弧在空心圆内侧
-        self.assertEqual(max(x for x, _ in route_path), 189)
-        self.assertEqual(self.gui.Polygon.call_count, 1)  # 三角旗
-        self.assertEqual(self.gui.Polygon.call_args.args[1], [(180, 56), (190, 60), (180, 64)])
-        ellipses = [call.args[1:] for call in self.gui.Ellipse.call_args_list]
-        # 三枚图标按墨迹对齐：左缘一致 178、右缘一致 190；右缘到文字框左缘 196 统一 6px。
-        for bounds in ((178, 70, 183, 74),    # 旗底点
-                       (178, 93, 182, 97),    # 路线左下空心圆
-                       (186, 85, 190, 89),    # 路线右上空心圆
-                       (178, 111, 190, 123)):  # 时钟
-            self.assertIn(bounds, ellipses)
+        # 仅保留小地图折线、航点、位置和状态圆点。
+        self.assertEqual(self.gui.Polyline.call_count, 1)
+        self.assertEqual(self.gui.Ellipse.call_count, 5)
+        self.gui.Polygon.assert_not_called()
         text_bounds = {call.args[1]: call.args[3] for call in self.gui.DrawText.call_args_list}
-        # 文字左缘统一 196，三行等距 26px，文字框中线与图标垂直中线一致（65 / 91 / 117）。
+        # 文字左缘统一 180，三行等距 26px，文字框中线与图标垂直中线一致（65 / 91 / 117）。
         for value, center in (('1/3', 65), ('4/5', 91), ('剩余约8分钟', 117)):
             left, top, right, bottom = text_bounds[value]
-            self.assertEqual(left, 196)
+            self.assertEqual(left, 180)
             self.assertEqual((top + bottom) / 2, center)
         texts = [call.args[1] for call in self.gui.DrawText.call_args_list]
         for text in ('206 · 林间巡航', '1/3', '4/5', '剩余约8分钟', '结束'):
