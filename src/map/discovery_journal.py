@@ -424,7 +424,15 @@ class DiscoveryJournal:
                         is_sp = (r.category == 'special')
                         lbl = f"3D特殊浮标 {r.confidence:.2f} · {int(r.distance_m)}m" if is_sp else f"3D奇波蛋 {r.confidence:.2f} · {int(r.distance_m)}m"
                         ov_boxes.append(OverlayBox(bx1, by1, bx2 - bx1, by2 - by1, lbl, COLOR_RED if is_sp else COLOR_YELLOW))
-                    # Only draw world buoys with valid OCR distance (raw_icons never enter 3D ray/binding)
+                    # 同步绘制 OCR 未读出距离但已命中的 3D 浮标原框（仅作调试叠加显示，不进入 3D 测距/绑定）
+                    for raw_kind, raw_center in (getattr(result, 'raw_icons', None) or ()):
+                        rx, ry = float(raw_center[0]), float(raw_center[1])
+                        if any(c_kind == raw_kind and math.hypot(rx - ccx, ry - ccy) <= 28.0
+                               for c_kind, ccx, ccy in covered_centers):
+                            continue
+                        is_sp = (raw_kind == 'special')
+                        lbl = "3D特殊浮标" if is_sp else "3D奇波蛋"
+                        ov_boxes.append(OverlayBox(rx - 24.0, ry - 24.0, 48.0, 48.0, lbl, COLOR_RED if is_sp else COLOR_CYAN))
                     ov.update_layer("world_buoy", ov_boxes)
             except Exception:
                 pass

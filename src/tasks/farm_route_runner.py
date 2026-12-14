@@ -467,13 +467,15 @@ def _probe_shiny(
         pass
     if ov_on and ov is not None:
         try:
-            ov.update_layer("world_buoy", buoy_boxes)
+            f_sz = (int(frame.shape[1]), int(frame.shape[0])) if getattr(frame, "ndim", 0) >= 2 else None
+            ov.update_layer("world_buoy", buoy_boxes, frame_size=f_sz)
         except Exception:
             pass
 
     mm_matched = False
     mm_edge_clamped = False
     mm_detail = ""
+    mm_boxes = []
     if minimap_channel:
         try:
             mm_det = _get_minimap_special_detector()
@@ -489,6 +491,21 @@ def _probe_shiny(
                         f"小地图特殊奇波命中（模型={mm_variant}，conf={mm_conf:.2f}"
                         f"{'，贴边' if mm_edge_clamped else ''}）"
                     )
+                    if ov_on and ov is not None:
+                        scale_mm = float(frame.shape[0]) / 1080.0 if getattr(frame, "ndim", 0) >= 2 else 1.0
+                        half_mm = 16.0 * scale_mm
+                        for o in obs:
+                            ctr = getattr(o, "center", None)
+                            if ctr is not None and len(ctr) == 2:
+                                ox, oy = float(ctr[0]), float(ctr[1])
+                                oc = float(getattr(o, "confidence", 0.0) or 0.0)
+                                mm_boxes.append(OverlayBox(ox - half_mm, oy - half_mm, 2 * half_mm, 2 * half_mm, f"刷闪小地图 {oc:.2f}", COLOR_RED))
+        except Exception:
+            pass
+    if ov_on and ov is not None and minimap_channel:
+        try:
+            f_sz = (int(frame.shape[1]), int(frame.shape[0])) if getattr(frame, "ndim", 0) >= 2 else None
+            ov.update_layer("farm_minimap", mm_boxes, frame_size=f_sz)
         except Exception:
             pass
     return matched, best_score, detail, best_xy, mm_matched, mm_edge_clamped, mm_detail
@@ -2030,6 +2047,19 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 if y_polled is not None:
                     y_hits, y_ts, y_frame = y_polled
                     if y_hits:
+                        try:
+                            from src.perception.debug_overlay import COLOR_RED, OverlayBox, get_debug_overlay
+                            ov = get_debug_overlay()
+                            if ov.is_enabled():
+                                y_boxes = [
+                                    OverlayBox(float(hxy[0]) - 24.0, float(hxy[1]) - 24.0, 48.0, 48.0,
+                                               f"YOLO·3D浮标 {float(hsc):.2f}", COLOR_RED)
+                                    for hxy, hsc in y_hits
+                                ]
+                                f_sz = (int(y_frame.shape[1]), int(y_frame.shape[0])) if getattr(y_frame, "ndim", 0) >= 2 else None
+                                ov.update_layer("world_buoy", y_boxes, frame_size=f_sz)
+                        except Exception:
+                            pass
                         best_xy, best_sc = max(y_hits, key=lambda item: float(item[1]))
                         y_xy = (float(best_xy[0]), float(best_xy[1]))
                         y_detail = f"YOLO+3D浮标复核命中({y_xy[0]:.0f},{y_xy[1]:.0f},conf={float(best_sc):.3f})"

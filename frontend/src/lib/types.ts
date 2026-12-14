@@ -1035,6 +1035,7 @@ export interface TrajectoryPoint extends WorldPoint {
   break_before?: boolean
   break_reasons?: string[]
   segment_id: string | number
+  label?: string
   seq?: number
   run_id?: string
   map_id?: string

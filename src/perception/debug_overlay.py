@@ -295,7 +295,7 @@ class DebugOverlayManager:
             # 闪烁小地图图标与间歇 3D 浮标 OCR：空帧不立即清屏，保留最近非空框防闪烁（最长 1.2s）
             if not box_tuple and layer_key in ("minimap", "world_buoy", "farm_minimap"):
                 prev = self._layers.get(layer_key)
-                hold_s = 0.45 if layer_key == "world_buoy" else 1.2
+                hold_s = 0.95 if layer_key == "world_buoy" else 1.2
                 if prev is not None and prev[1] and (now - prev[0]) < hold_s:
                     return
             self._layers[layer_key] = (now, box_tuple)

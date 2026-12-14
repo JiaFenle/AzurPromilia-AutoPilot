@@ -2134,8 +2134,11 @@ class AutopilotPatrolRunner:
                         pose_ok = self._is_pose_verified(pose, pose_error, in_ripple=in_ripple)
                         task._special_capture(frame, pose=pose, pose_error=pose_error, pose_verified=pose_ok,
                                               frame_stamp=stamp, **kwargs)
-                        # v77 快速扫描开启时同步启用异步 3D 浮标测距，把 60~100m 贴边目标结合 Z 轴单帧投影为精确坐标
-                        if journal is not None and bool(getattr(task, 'config', {}).get('快速扫描刷新', False)):
+                        # v77 快速扫描开启或启用识别框叠加显示时同步启用异步 3D 浮标检测/测距
+                        if journal is not None and (
+                            bool(getattr(task, 'config', {}).get('快速扫描刷新', False))
+                            or bool(getattr(task, 'config', {}).get('识别框叠加显示', False))
+                        ):
                             self._optional_world_range(frame, source_context, journal, submit=(source_context is not None))
                 except Exception as exc:  # noqa: BLE001 - 识别失败不影响导航
                     errors.append(f"special:{type(exc).__name__}: {exc}")

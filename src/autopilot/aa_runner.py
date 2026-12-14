@@ -1409,11 +1409,12 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                     tapped = False
                 if tapped and self.est is not None and hasattr(self.est, 'on_brake'):
                     self.est.on_brake(braked_at, getattr(self, 'brake_seconds', 0.12) + 0.06)
-        if getattr(self, 'pipeline', None) is not None:
-            self._halt()
-        else:
-            self.act.release()
-        self.flight.release_all()
+        if stop_sec != 0.0:
+            if getattr(self, 'pipeline', None) is not None:
+                self._halt()
+            else:
+                self.act.release()
+            self.flight.release_all()
         st = self.est.state(self.clock.perf_counter())
         if stop_sec != 0.0:
             key = self.flight.ascend_key if stop_sec > 0 else self.flight.descend_key
@@ -1440,10 +1441,11 @@ class AAPatrolRunner(AutopilotPatrolRunner):
             if stop_sec != 0.0:
                 self._terrain_alt.on_stationary_vertical(stop_sec, st.position)
             self.auto_report['terrain_altitude_loop'] = self._terrain_alt.summary()
+        actual_mode = 'stopped_fallback' if stop_sec != 0.0 else 'smooth'
         if record is not None:
             record.update(
                 status='completed',
-                actual_mode='stopped_fallback',
+                actual_mode=actual_mode,
                 fallback_reason=reason,
                 smooth_held_seconds=round(float(held_seconds or 0.0), 3),
                 stationary_compensation_seconds=float(stop_sec),
@@ -1463,7 +1465,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                     kind='ascend' if float(seconds) > 0 else 'descend',
                     seconds=abs(float(seconds)),
                     status='completed',
-                    mode='stopped_fallback',
+                    mode=actual_mode,
                     fallback_reason=reason,
                     smooth_held_seconds=round(float(held_seconds or 0.0), 3),
                     stationary_compensation_seconds=float(stop_sec),
@@ -1471,32 +1473,41 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 ))
             self.auto_report['stats']['actions'] += 1
         self._publish_deferred_passes(now)
-        # 不再调用 hold_in_place 假装角色停在原地（游戏飞行中松 W 仍会滑行前飞，必须以真实小地图画面定位为准）
-        if (self.brain.phase == 'stopping'
-                and getattr(self.brain, '_after_stop', None) == 'arrive'
-                and getattr(self.brain, '_stop_reason', None) == 'final'
-                and getattr(getattr(self.brain, 'target', None), 'final', False)):
-            # 仅在真正终点刹车（reason='final'）时保留 after='arrive'，绝不影响途中 sharp_turn 急弯重对准
-            pass
-        elif self.brain.phase in (CRUISE, 'pivot', 'stopping'):
-            if hasattr(self.brain, '_begin_stop'):
-                self.brain._begin_stop(now, after=ALIGN, reason=f'vertical_fallback_{reason}')
-            self.brain.phase = ALIGN
-        self._stage = None
-        if getattr(self, 'pipeline', None) is not None:
-            self._resume()
+        if stop_sec != 0.0:
+            # 不再调用 hold_in_place 假装角色停在原地（游戏飞行中松 W 仍会滑行前飞，必须以真实小地图画面定位为准）
+            if (self.brain.phase == 'stopping'
+                    and getattr(self.brain, '_after_stop', None) == 'arrive'
+                    and getattr(self.brain, '_stop_reason', None) == 'final'
+                    and getattr(getattr(self.brain, 'target', None), 'final', False)):
+                # 仅在真正终点刹车（reason='final'）时保留 after='arrive'，绝不影响途中 sharp_turn 急弯重对准
+                pass
+            elif self.brain.phase in (CRUISE, 'pivot', 'stopping'):
+                if hasattr(self.brain, '_begin_stop'):
+                    self.brain._begin_stop(now, after=ALIGN, reason=f'vertical_fallback_{reason}')
+                self.brain.phase = ALIGN
+            self._stage = None
+            if getattr(self, 'pipeline', None) is not None:
+                self._resume()
         if hasattr(self.task, 'log_info'):
-            self.task.log_info(
-                f"航点 {index} 平滑升降（{ALTITUDE_INTERRUPTION_REASONS.get(reason, reason)}）"
-                f"已自动降级为原地补做 {stop_sec:+.2f}s（已平滑 {float(held_seconds or 0.0):.2f}s），继续巡航",
-                notify=False,
-            )
+            if stop_sec != 0.0:
+                self.task.log_info(
+                    f"航点 {index} 平滑升降（{ALTITUDE_INTERRUPTION_REASONS.get(reason, reason)}）"
+                    f"已自动降级为原地补做 {stop_sec:+.2f}s（已平滑 {float(held_seconds or 0.0):.2f}s），继续巡航",
+                    notify=False,
+                )
+            else:
+                self.task.log_info(
+                    f"航点 {index} 平滑升降已基本完成（已平滑 {float(held_seconds or 0.0):.2f}s，"
+                    f"触发：{ALTITUDE_INTERRUPTION_REASONS.get(reason, reason)}），无需原地补做，继续巡航",
+                    notify=False,
+                )
         self._event(dict(
             event='aa_smooth_altitude_fallback_stationary',
             at=now, cursor=index, reason=reason,
             requested_smooth_seconds=float(seconds),
             smooth_held_seconds=round(float(held_seconds or 0.0), 3),
             stationary_compensation_seconds=float(stop_sec),
+            skipped_stationary=(stop_sec == 0.0),
             is_terrain_boost=bool(is_terrain_boost),
         ))
 

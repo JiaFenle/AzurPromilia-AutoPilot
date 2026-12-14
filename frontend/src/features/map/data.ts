@@ -44,11 +44,52 @@ function nativeDisplayConnection(a: TrajectoryPoint, b: TrajectoryPoint) {
 export function trajectorySegments(points: TrajectoryPoint[]) {
   const groups: TrajectoryPoint[][] = []
   let current: TrajectoryPoint[] | null = null
+  let lastEstimated: TrajectoryPoint[] | null = null
   for (const point of points) {
     if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
       current = null
+      lastEstimated = null
       continue
     }
+    if (point.kind === 'verified') {
+      groups.push([point])
+      const prevEst = lastEstimated?.[0]
+      if (
+        point.label === 'teleport_arrival' ||
+        !prevEst ||
+        prevEst.segment_id !== point.segment_id ||
+        prevEst.run_id !== point.run_id ||
+        prevEst.map_id !== point.map_id ||
+        prevEst.route_id !== point.route_id ||
+        prevEst.pause_epoch !== point.pause_epoch
+      ) {
+        lastEstimated = null
+      }
+      current = null
+      continue
+    }
+    if (point.kind === 'estimated') {
+      const head = lastEstimated?.[0]
+      if (
+        lastEstimated && head && !point.break_before &&
+        head.kind === point.kind &&
+        head.segment_id === point.segment_id &&
+        head.run_id === point.run_id &&
+        head.map_id === point.map_id &&
+        head.route_id === point.route_id &&
+        head.source === point.source &&
+        head.pause_epoch === point.pause_epoch
+      ) {
+        lastEstimated.push(point)
+        current = lastEstimated
+      } else {
+        current = [point]
+        lastEstimated = current
+        groups.push(current)
+      }
+      continue
+    }
+    lastEstimated = null
     const previous = current?.at(-1)
     const native = point.kind === 'input_track_fix'
     const nativeConnection = previous && nativeDisplayConnection(previous, point)
@@ -61,7 +102,6 @@ export function trajectorySegments(points: TrajectoryPoint[]) {
         (key === 'frame_seq' && nativeConnection ? point[key]! <= previous[key]! : point[key] !== previous[key]! + 1)))
     if (
       !current || point.break_before || clockGap || sequenceGap ||
-      point.kind === 'verified' ||
       current[0].kind !== point.kind ||
       current[0].segment_id !== point.segment_id ||
       current[0].run_id !== point.run_id || current[0].map_id !== point.map_id ||

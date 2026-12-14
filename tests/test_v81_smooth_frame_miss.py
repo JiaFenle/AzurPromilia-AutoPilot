@@ -433,6 +433,35 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'entered_halt'):
             aa_rejoin.perform(r_fin, base_fin, 'stuck', started_at=100.0)
 
+    def test_zero_remaining_fallback_skips_halt_and_stationary_compensation(self):
+        v_ok = SimpleNamespace(fresh=True, screen='world', flight='airborne')
+        r = self._make_fallback_runner(verdicts=[v_ok], held_seconds=10.375)
+        r.pipeline = object()
+        r._halt = Mock()
+        r._resume = Mock()
+        r.brain = SimpleNamespace(phase=CRUISE, cursor=5, _begin_stop=Mock())
+        rec = {'status': 'started'}
+        r._fallback_vertical_to_stationary(
+            index=4, seconds=10.42, reason='frame_miss', held_seconds=10.375,
+            action_id='climb_4', record=rec,
+        )
+        self.assertEqual(rec['status'], 'completed')
+        self.assertEqual(rec['actual_mode'], 'smooth')
+        self.assertEqual(rec['stationary_compensation_seconds'], 0.0)
+        r._halt.assert_not_called()
+        r._resume.assert_not_called()
+        r.act.release.assert_not_called()
+        r.flight.hold.assert_not_called()
+        r.brain._begin_stop.assert_not_called()
+        self.assertEqual(r.brain.phase, CRUISE)
+        self.assertIn(4, r.task._patrol_altitude_done)
+        self.assertIn('climb_4', r.task._patrol_action_done)
+        log_msg = r.task.log_info.call_args.args[0]
+        self.assertIn('无需原地补做', log_msg)
+        self.assertNotIn('+0.00s', log_msg)
+        ev = r._event.call_args.args[0]
+        self.assertTrue(ev['skipped_stationary'])
+
 
 if __name__ == '__main__':
     unittest.main()

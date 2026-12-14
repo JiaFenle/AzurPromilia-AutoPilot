@@ -2,7 +2,7 @@ name: Source checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
 
@@ -14,6 +14,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  pr-base-branch-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ensure external PRs target dev
+        run: |
+          if [ "${{ github.base_ref }}" = "main" ] && [ "${{ github.head_ref }}" != "dev" ]; then
+            echo "::error::请将 PR 目标分支设为 dev（基于 dev 分支开发）。main 分支仅用于从 dev 合入发版。"
+            exit 1
+          fi
+
   build-and-syntax:
     runs-on: windows-latest
     timeout-minutes: 15

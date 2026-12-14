@@ -227,13 +227,14 @@ def _native_display_connection(previous, point):
 
 def display_trajectory(records, map_id, *, run_id=None, route_id=None):
     """历史与增量共用只读投影；保留每个原始点和来源，断段不充定位/访问。"""
-    points, previous = [], None
+    points, previous, last_estimated = [], None, None
     for row in records:
         if (not isinstance(row, dict) or _is_preflight_trajectory_record(row) or not xy(row)
                 or row.get('kind') not in ('verified', 'estimated', 'input_track_fix')
                 or row.get('map_id', map_id) != map_id
                 or run_id is not None and row.get('run_id', run_id) != run_id):
             previous = None
+            last_estimated = None
             continue
         point = dict(row)
         point.setdefault('segment_id', 0)
@@ -252,36 +253,69 @@ def display_trajectory(records, map_id, *, run_id=None, route_id=None):
                     or tagged and (point['source'] != 'input_track_sift' or not point.get('route_id')
                                    or type(frame_seq) is not int or frame_seq < 1)):
                 previous = None
+                last_estimated = None
                 continue
         reasons = list(point.get('break_reasons') or [])
         if point.get('break_before'):
             reasons.append('explicit')
-        if previous is None:
-            reasons.append('start_or_invalid')
-        else:
-            native_connection = _native_display_connection(previous, point)
-            for key, reason in (('kind', 'kind'), ('source', 'source'), ('segment_id', 'segment'),
-                                ('run_id', 'run'), ('map_id', 'map'), ('route_id', 'route'),
-                                ('pause_epoch', 'pause'), ('anchor_epoch', 'reanchor'),
-                                ('resume_epoch', 'resume'), ('phase', 'phase'), ('action_epoch', 'action'),
-                                ('capture_clock', 'capture_clock'), ('frame_clock', 'frame_clock')):
-                if point.get(key) != previous.get(key) and not (key == 'action_epoch' and native_connection):
-                    reasons.append(reason)
-            old_stamp = previous.get('capture_timestamp')
-            if finite_number(stamp) and finite_number(old_stamp):
-                if not 0 < stamp - old_stamp < (.45 if point['kind'] == 'input_track_fix' else 2.):
-                    reasons.append('frame_clock_gap')
-            elif point['kind'] != 'verified' and previous['kind'] == point['kind']:
-                reasons.append('missing_clock')
-            if point['kind'] == 'input_track_fix' and previous['kind'] == point['kind']:
-                old_seq = previous.get('frame_seq')
-                if (frame_seq is not None or old_seq is not None) and not native_connection and (
-                        frame_seq is None or old_seq is None or frame_seq != old_seq + 1):
-                    reasons.append('frame_sequence_gap')
-            if 'seq' in point and 'seq' in previous and point['seq'] != previous['seq'] + 1:
-                reasons.append('sequence_gap')
         if point['kind'] == 'verified':
+            if previous is None:
+                reasons.append('start_or_invalid')
             reasons.append('verified_point')
+            if (point.get('label') == 'teleport_arrival'
+                    or last_estimated is None
+                    or any(point.get(k) != last_estimated.get(k)
+                           for k in ('segment_id', 'run_id', 'map_id', 'route_id', 'pause_epoch'))):
+                last_estimated = None
+        elif point['kind'] == 'estimated':
+            bridged = (previous is not None and previous.get('kind') == 'verified' and last_estimated is not None)
+            ref = last_estimated if bridged else previous
+            if ref is None:
+                reasons.append('start_or_invalid')
+            else:
+                # 融合估计航迹（红线与实际覆盖）：仅在真实切换航段/航线/手动暂停/来源变化或长断档(>=30s)时断线；
+                # 正常航点间 phase 切换、原地升降 resume_epoch、途中大地图重锚不撕裂红线。
+                for key, reason in (('kind', 'kind'), ('source', 'source'), ('segment_id', 'segment'),
+                                    ('run_id', 'run'), ('map_id', 'map'), ('route_id', 'route'),
+                                    ('pause_epoch', 'pause'), ('capture_clock', 'capture_clock'),
+                                    ('frame_clock', 'frame_clock')):
+                    if point.get(key) != ref.get(key):
+                        reasons.append(reason)
+                old_stamp = ref.get('capture_timestamp')
+                if finite_number(stamp) and finite_number(old_stamp):
+                    if not 0 < stamp - old_stamp < 30.0:
+                        reasons.append('frame_clock_gap')
+                elif ref['kind'] == 'estimated':
+                    reasons.append('missing_clock')
+                if not bridged and 'seq' in point and 'seq' in ref and point['seq'] != ref['seq'] + 1:
+                    reasons.append('sequence_gap')
+            last_estimated = point
+        else:
+            last_estimated = None
+            if previous is None:
+                reasons.append('start_or_invalid')
+            else:
+                native_connection = _native_display_connection(previous, point)
+                for key, reason in (('kind', 'kind'), ('source', 'source'), ('segment_id', 'segment'),
+                                    ('run_id', 'run'), ('map_id', 'map'), ('route_id', 'route'),
+                                    ('pause_epoch', 'pause'), ('anchor_epoch', 'reanchor'),
+                                    ('resume_epoch', 'resume'), ('phase', 'phase'), ('action_epoch', 'action'),
+                                    ('capture_clock', 'capture_clock'), ('frame_clock', 'frame_clock')):
+                    if point.get(key) != previous.get(key) and not (key == 'action_epoch' and native_connection):
+                        reasons.append(reason)
+                old_stamp = previous.get('capture_timestamp')
+                if finite_number(stamp) and finite_number(old_stamp):
+                    if not 0 < stamp - old_stamp < .45:
+                        reasons.append('frame_clock_gap')
+                elif previous['kind'] == point['kind']:
+                    reasons.append('missing_clock')
+                if previous['kind'] == point['kind']:
+                    old_seq = previous.get('frame_seq')
+                    if (frame_seq is not None or old_seq is not None) and not native_connection and (
+                            frame_seq is None or old_seq is None or frame_seq != old_seq + 1):
+                        reasons.append('frame_sequence_gap')
+                if 'seq' in point and 'seq' in previous and point['seq'] != previous['seq'] + 1:
+                    reasons.append('sequence_gap')
         if reasons:
             point.update(break_before=True, break_reasons=list(dict.fromkeys(reasons)))
         previous = point
