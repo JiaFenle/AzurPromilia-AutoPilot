@@ -2644,8 +2644,11 @@ class AAPatrolRunner(AutopilotPatrolRunner):
             if cmd.hold and self.brain.target is not None:
                 self._wasd_dir = self._choose_wasd_direction(now, st)
                 self.act.wasd_direction = self._wasd_dir
+        sp = getattr(self, '_scan_pulse', None)
         if getattr(self, '_vertical_queue', None) and self._vertical is None:
-            self._start_vertical(now, st, cmd)
+            # 切人动画/坐骑切换窗内（0.85s）暂缓按下 Space/Ctrl，避免单次 KEY_DOWN 边沿被游戏吞键
+            if sp is None or not sp.in_vertical_settle(now):
+                self._start_vertical(now, st, cmd)
         super()._actuate(now, st, cmd)
         if cmd.reason == 'rejoin_fresh_start' and self.act.holding:
             self._rejoin_ready = None
@@ -2671,7 +2674,17 @@ class AAPatrolRunner(AutopilotPatrolRunner):
         # 3) v77 纯水平巡航快速扫描切人脉冲（升降期间自动挂起，不打断边飞边调）
         sp = getattr(self, '_scan_pulse', None)
         if sp is not None and sp.enabled:
-            v_active = bool(self._vertical is not None or self._vertical_queue)
+            approaching_alt = False
+            cur = getattr(self.brain, 'cursor', None)
+            tgt = getattr(self.brain, 'target', None)
+            if (cur is not None and tgt is not None and 0 <= cur < len(self.route)
+                    and cur not in getattr(self, '_vertical_attempted', ())
+                    and cur not in getattr(self.task, '_patrol_altitude_done', ())
+                    and abs(float(self.route[cur].get('altitude_seconds') or 0.0)) >= 0.25):
+                spd = max(float(getattr(st, 'speed', 0.0) or 0.0), float(self.speed or 0.0), 1.0)
+                if math.dist(st.position, tgt.xy) <= float(tgt.radius) + 1.2 * spd:
+                    approaching_alt = True
+            v_active = bool(self._vertical is not None or self._vertical_queue or approaching_alt)
             h_cruise = bool(
                 self.act.holding and cmd.hold and not cmd.brake and not cmd.request
                 and self.brain.phase == CRUISE and self.brain._reconfirm is None

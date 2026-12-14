@@ -107,6 +107,9 @@ class V77ScanPulseTests(unittest.TestCase):
         self.assertTrue(ctrl.in_loc_grace(10.2))
         self.assertTrue(ctrl.in_hud_debounce(10.7))
         self.assertTrue(ctrl.in_ripple_window(10.6))
+        self.assertTrue(ctrl.in_vertical_settle(10.2))
+        self.assertTrue(ctrl.in_vertical_settle(10.8))
+        self.assertFalse(ctrl.in_vertical_settle(10.9))
         self.assertFalse(ctrl.in_loc_grace(10.5))
         # t=11.0 冷却期内不触发
         self.assertIsNone(ctrl.maybe_pulse(11.0, is_horizontal_cruise=True, vertical_active=False))

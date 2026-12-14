@@ -32,6 +32,7 @@ DEFAULT_INTERVAL_S = 4.5
 LOC_GRACE_S = 0.35
 HUD_DEBOUNCE_S = 0.85
 RIPPLE_WINDOW_S = 0.75
+VERTICAL_SETTLE_S = 0.85         # 切人后等待角色/坐骑切换完成再派发 Space/Ctrl，防止吃掉升降 KEY_DOWN 边沿
 
 
 def parse_party_keys(raw: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
@@ -168,6 +169,9 @@ class ScanPulseController:
 
     def in_ripple_window(self, now: float) -> bool:
         return self.enabled and 0.0 <= (now - self.last_switch_at) <= RIPPLE_WINDOW_S
+
+    def in_vertical_settle(self, now: float) -> bool:
+        return self.enabled and 0.0 <= (now - self.last_switch_at) < VERTICAL_SETTLE_S
 
     def on_vertical_active(self, now: float):
         """升降期间调用：若已到刷新间隔则挂起标记，待升降结束后立刻补切。"""
