@@ -205,3 +205,46 @@ class OverlayTests(unittest.TestCase):
                     self.assertGreater(a,0)
                     self.assertLess(e,0)
                 self.assertIsNone(reg.locate(np.zeros((1080,1920,3),dtype=np.uint8)))
+
+    def test_promote_overlay_topmost_detaches_owner_and_retries_if_needed(self):
+        import win32con
+        from skibo.game_map_window import promote_overlay_topmost
+
+        state = {'owner': 0x123456789, 'ex': 0, 'calls': []}
+
+        def get_long_ptr(_hwnd, idx):
+            self.assertEqual(idx, win32con.GWL_HWNDPARENT)
+            return state['owner']
+
+        def set_long_ptr(_hwnd, idx, val):
+            self.assertEqual(idx, win32con.GWL_HWNDPARENT)
+            state['owner'] = val.value or 0
+            return 0
+
+        class FakeUser:
+            def SetWindowPos(self, _hwnd, insert_after, x, y, w, h, flags):
+                z = insert_after.value
+                state['calls'].append((z, x, y, w, h, flags))
+                if len(state['calls']) == 1:
+                    # Simulate Windows ignoring first TOPMOST while style was stale.
+                    state['ex'] &= ~win32con.WS_EX_TOPMOST
+                elif z == (0xFFFFFFFFFFFFFFFF if (1 << 64) > 0 and z and z > 0 else -1) or z in (-1, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+                    state['ex'] |= win32con.WS_EX_TOPMOST
+                return True
+
+        with patch('win32gui.GetWindowLong', side_effect=lambda _h, _i: state['ex']), \
+             patch('win32gui.SetWindowLong', side_effect=lambda _h, _i, v: state.__setitem__('ex', v)):
+            ok = promote_overlay_topmost(
+                42,
+                user=FakeUser(),
+                get_long_ptr=get_long_ptr,
+                set_long_ptr=set_long_ptr,
+                rect_bounds=(0, 0, 3840, 2160),
+                show=True,
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(state['owner'], 0)
+        self.assertEqual(len(state['calls']), 3)
+        self.assertTrue(state['calls'][0][5] & win32con.SWP_NOOWNERZORDER)
+        self.assertEqual(state['calls'][2][1:5], (0, 0, 3840, 2160))
