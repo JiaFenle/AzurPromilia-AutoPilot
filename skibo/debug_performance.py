@@ -1,4 +1,4 @@
-"""只读 F12 性能视图。统计窗口来自已有的 HUD 快照，不启动采集线程。"""
+"""只读调试性能视图。统计窗口来自已有的 HUD 快照，不启动采集线程。"""
 import math
 import statistics
 from collections import deque

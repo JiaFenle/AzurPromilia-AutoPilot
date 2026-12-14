@@ -12,12 +12,12 @@ class DebugPanelTests(unittest.TestCase):
 
     def test_plain_f12_only_once_and_task_hotkeys_win(self):
         runtime = NS()
-        self.assertTrue(toggle_pressed(runtime, True, False, False))
-        self.assertFalse(toggle_pressed(runtime, True, True, False))
-        self.assertFalse(toggle_pressed(runtime, True, False, True))
-        self.assertFalse(toggle_pressed(runtime, False, True, False))
+        self.assertTrue(toggle_pressed(runtime, True, False, False, 'F12'))
+        self.assertFalse(toggle_pressed(runtime, True, True, False, 'F12'))
+        self.assertFalse(toggle_pressed(runtime, True, False, True, 'F12'))
+        self.assertFalse(toggle_pressed(runtime, False, True, False, 'F12'))
         for attr in ('_panic', '_start_hotkey'):
-            self.assertFalse(toggle_pressed(NS(**{attr: NS(active='F12')}), True, False, False))
+            self.assertFalse(toggle_pressed(NS(**{attr: NS(active='F12')}), True, False, False, 'F12'))
 
     def test_idle_independent_of_patrol_switch(self):
         host = HudHost(NS(task=None), NS())
@@ -123,6 +123,8 @@ class DebugPanelTests(unittest.TestCase):
     def test_debug_hotkey_rebind_and_modifiers(self):
         from skibo.debug_panel import current_binding, poll_binding
         runtime = NS(task=NS(config={}))
+        self.assertIsNone(current_binding(runtime))
+        runtime.task.config['调试叠加层热键'] = 'F12'
         self.assertEqual(current_binding(runtime), ('F12', 0, 0x7b))
         runtime.task.config['调试叠加层热键'] = 'Ctrl+Shift+F9'
         binding = current_binding(runtime)

@@ -29,7 +29,7 @@ def debug_binding(spec):
 
 def current_binding(runtime):
     config = getattr(getattr(runtime, 'task', None), 'config', None)
-    spec = config.get('调试叠加层热键', 'F12') if config is not None else 'F12'
+    spec = config.get('调试叠加层热键', '') if config is not None else ''
     return debug_binding(spec) if isinstance(spec, str) else None
 
 
@@ -46,7 +46,7 @@ def poll_binding(runtime, binding, previous, key_state):
     return toggle_pressed(runtime, down, previous, modifiers != expected, name), down
 
 
-def toggle_pressed(runtime, down, previous, modified, name='F12'):
+def toggle_pressed(runtime, down, previous, modified, name):
     if not down or previous or modified:
         return False
     return all(getattr(getattr(runtime, key, None), 'active', None) != name
@@ -235,7 +235,7 @@ def _dial(draw, cx, cy, heading, accent):
 
 
 @lru_cache(maxsize=48)
-def draw_card(width, height, title, accent, items, graph, embedded=False, hotkey='F12'):
+def draw_card(width, height, title, accent, items, graph, embedded=False, hotkey=''):
     from PIL import Image, ImageDraw
     image = Image.new('RGBA', (width, height))
     draw = ImageDraw.Draw(image)
@@ -361,7 +361,7 @@ def layout(data, g, task=None):
             remaining -= 36+take*step
         if sections:
             title, color = SIDE_HEADINGS[side]
-            hint = data.get('debug_hotkey', 'F12')+'  性能' if side else ''
+            hint = data.get('debug_hotkey', '')+'  性能' if side else ''
             yield x,0,_details(width,title,color,tuple(sections),hint,step)
 
 
@@ -552,7 +552,7 @@ def performance_layout(performance, task, data, g, now):
         overview = [specs[0]] + [specs[1+(start+i)%4] for i in range(batch)]
         if w < 460:
             overview = [specs[int(now//6)%5]]
-    yield x,y,_overview(w,h,tuple(overview),data.get('debug_hotkey','F12'))
+    yield x,y,_overview(w,h,tuple(overview),data.get('debug_hotkey',''))
     left, right, telemetry = [], [], []
     for spec in specs[5:]:
         name = spec[0]
