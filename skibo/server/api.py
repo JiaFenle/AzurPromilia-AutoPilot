@@ -895,6 +895,13 @@ class Api:
                                           else '当前组合不使用；保存值仍保留。'),
                         context_reason=combination_reason, basis='configuration', runtime_verified=False)
 
+        if key == '游戏进程优先级':
+            return projection(True, 'GameAffinity', 'Windows 真实模式',
+                              '保存后生效，游戏重启后自动设置进程优先级。')
+        if key == '游戏排除第一颗物理核心':
+            return projection(True, 'GameAffinity', 'Windows 真实模式',
+                              '独立于巡航运行，保存后生效。仅在检测到游戏窗口时设置进程亲和性。')
+
         if key == POLICY_KEY:
             applies = (aa and config.get('运行模式', '全地图巡航') == '全地图巡航'
                        and '奇波' not in str(config.get('扫描方式', '')))
@@ -1133,10 +1140,15 @@ class Api:
                     patch[key] = experiment_registry.validate_value(key, value)
                 elif key == PERCEPTION_MODE_KEY:
                     self._validate_perception_mode(value)
+                elif key == '游戏进程优先级':
+                    from src.core.game_priority import PRIORITY_OPTIONS
+                    if value not in PRIORITY_OPTIONS:
+                        raise ValueError('无效的游戏进程优先级')
                 elif key == '截图后端':
                     if not isinstance(value, str) or value not in ('auto', 'wgc', 'bitblt', 'gdi'):
                         raise ValueError('截图后端必须为 auto、wgc、bitblt 或 gdi')
-                elif key in (LEGACY_SCHEME_CONFIG_KEY, HUD_CONFIG_KEY, BACKGROUND_CONFIG_KEY, ESC_RECOVERY_KEY, ESC_BYPASS_KEY):
+                elif key in (LEGACY_SCHEME_CONFIG_KEY, HUD_CONFIG_KEY, BACKGROUND_CONFIG_KEY, ESC_RECOVERY_KEY,
+                             ESC_BYPASS_KEY, '游戏排除第一颗物理核心'):
                     if type(value) is not bool:
                         raise ValueError(f'{config_label(key)}必须是布尔值')
                 elif key == SCHEME_CONFIG_KEY:

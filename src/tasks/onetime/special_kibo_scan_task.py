@@ -60,6 +60,7 @@ import numpy as np
 import win32gui
 
 from src.core.base_game_task import BaseGameTask
+from src.core.game_priority import PRIORITY_DEFAULT, PRIORITY_KEY, PRIORITY_OPTIONS
 from src.core.capture import ScreenCapture, normalize_capture_backend
 from src.image.minimap_local import minimap_motion_sample, minimap_terrain_unchanged
 from src.map.patrol_motion import fast_bigmap, arrival_heading, TPObservationStore, MotionLearning
@@ -454,6 +455,8 @@ class SpecialKiboScanTask(BaseGameTask):
             "刷怪刷新冷却(分钟)": 10.0,
             "刷闪遇闪停机起飞": True,
             "刷闪浮标识别档位": 2,
+            "游戏排除第一颗物理核心": False,
+            PRIORITY_KEY: PRIORITY_DEFAULT,
             "战斗目标CNN切片采集": False,
             "_多图巡航航线": {},
             "识别框叠加显示": False,
@@ -598,6 +601,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "小地图朝向算法": '选择现有朝向识别、实验识别或仅记录差异的影子对照。',
         }
         self.config_type = {
+            PRIORITY_KEY: {"type": "drop_down", "options": list(PRIORITY_OPTIONS)},
             GAME_LANGUAGE_KEY: {"type": "drop_down", "options": list(GAME_LANGUAGE_OPTIONS),
                                 "option_labels": dict(GAME_LANGUAGE_LABELS)},
             "截图后端": {"type": "drop_down", "options": ["auto", "wgc", "bitblt"],

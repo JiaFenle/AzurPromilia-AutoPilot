@@ -321,6 +321,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
             api.patrol_scheduler()
         overlay = None
         bg_mute = None
+        affinity = None
         if not api.readonly and getattr(runtime, 'simulate', True) is False:
             prefs_res = api.ui_preferences()
             prefs_data = (prefs_res.get('preferences') or {}) if prefs_res.get('ok') else {}
@@ -341,9 +342,15 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
             bg_mute = BackgroundAutoMuteService(enabled=mute_on, exclude_hwnds_provider=_exclude_hwnds)
             api.set_background_auto_mute(bg_mute)
             bg_mute.start()
+            if os.name == 'nt':
+                from skibo.game_affinity import GameAffinity
+                affinity = GameAffinity(runtime)
+                affinity.start()
         try:
             yield
         finally:
+            if affinity:
+                await asyncio.to_thread(affinity.close)
             if bg_mute:
                 api.set_background_auto_mute(None)
                 await asyncio.to_thread(bg_mute.close)
