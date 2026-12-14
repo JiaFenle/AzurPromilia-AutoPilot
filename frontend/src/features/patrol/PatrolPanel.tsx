@@ -1,3 +1,4 @@
+import { patrolVisitProblem, usePatrolStart, usePatrolVisit } from '../workflow/patrolPage'
 import { useQueryClient } from '@tanstack/react-query'
 import { ChevronDown, CircleHelp, MapPin, Pause, Play, RotateCcw, Settings, Square } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
@@ -88,8 +89,9 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   const [preparing, setPreparing] = useState(false)
   const followPending = useRecordedFollowPending()
   const flightMode: PatrolFlightMode = resolvePatrolFlightMode(routeItem?.value, storedRoutes)
-  const [forceOn, setForceOn] = useState(false)
-  const [rounds, setRounds] = useState('0')
+  const visit = usePatrolVisit()
+  const [forceOn, setForceOn] = useState(Boolean(visit?.step.forceRounds))
+  const [rounds, setRounds] = useState(String(visit?.step.forceRounds ?? 0))
   const canForce = purpose === 'patrol' && flightMode !== 'recorded_follow' && mode.kind !== 'demo'
   const forcedRounds = canForce && forceOn ? Number(rounds || '1') : undefined
   const locked = active || preparing || followPending
@@ -119,7 +121,7 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   }, [active])
 
   const settings = (
-    <Popover onOpenChange={handleSettingsPopoverOpenChange}>
+    <Popover defaultOpen={visit?.settings === true} onOpenChange={handleSettingsPopoverOpenChange}>
       <PopoverTrigger asChild>
         <Button size="lg" variant="outline" aria-label={purpose === 'farm' ? '刷闪设置' : '巡航设置'} className="relative size-11 shrink-0 px-0">
           <Settings />
@@ -812,6 +814,10 @@ function ActionBar({
     const initial = patrolStartState(initialContext)
     // 未提交的门控由下方常规提示说明，不作为请求失败。过时的点击不能启动另一条航线。
     if (initial.problem || initial.token !== state.token) return
+    if (visit) {
+      const issue = patrolVisitProblem(visit.step, initialContext, forcedRounds)
+      if (issue) { visit.cancel(issue); return }
+    }
     const retry = recoveryKey === undefined ? undefined : patrolRecoveryState(initialContext, initial.mode.kind)
     if (retry && (retry.problem || retry.key !== recoveryKey)) {
       setStartNotice({ scope: startNoticeScope(initial.token, retry), recovery: true, kind: 'cancelled',
@@ -841,7 +847,7 @@ function ActionBar({
         else if (confirmedTransitions.has(key)) changed = true
       }
       if (
-        changed ||
+        visit?.signal.aborted || changed ||
         next.token !== initial.token ||
         (nextRecovery && (nextRecovery.problem || nextRecovery.key !== recoveryKey)) ||
         !current.schema.data?.ready ||
@@ -902,22 +908,23 @@ function ActionBar({
         phase = '跟飞未开始'
         const route = current.followRoute
         if (!route) throw new Error('请明确勾选一条已保存的录制航线')
-        await launchFollow.mutateAsync({ mid: currentContext.mapId, route, stillSelected: () => {
+        const started = await launchFollow.mutateAsync({ mid: currentContext.mapId, route, stillSelected: () => {
           observe()
           return mounted.current && !changed
         } })
-        return
+        return { ok: started === true }
       }
       phase = retry ? '恢复失败' : '启动失败'
       const recoveryToken = retry?.recovery?.token
       const force = !retry && forcedRounds !== undefined
-      await cmd.mutateAsync(force || recoveryToken || current.perceptionFingerprint ? {
+      return await cmd.mutateAsync(force || recoveryToken || current.perceptionFingerprint ? {
         ...(force ? { forced_rounds: forcedRounds } : {}),
         action: 'start',
         ...(current.perceptionFingerprint ? { expected_perception: current.perceptionFingerprint } : {}),
         ...(recoveryToken ? { recovery_token: recoveryToken } : {}),
       } : 'start')
     } catch (error) {
+      visit?.cancel(error instanceof Error ? error.message : '巡航启动失败')
       observe()
       const current = readCurrent()
       const currentState = patrolStartState(current, ownWrites)
@@ -937,6 +944,12 @@ function ActionBar({
     }
   }
 
+  const visit = usePatrolVisit()
+  const launch = usePatrolStart(start, schema.isPending || !schema.data?.ready || health.isPending ||
+    routes.isPending || maps.isPending || gates.isPending || perceptionModels.isFetching ||
+    routes.isFetching || schema.isFetching || health.isFetching || maps.isFetching || gates.isFetching ||
+    configPending || mapPending || preparing || followPending || cmd.isPending,
+    busy || state.problem ? state.problem || '巡航页暂不可用' : '')
   if (isTaskActive(snapshot)) {
     return (
       <div className="flex flex-col gap-2">
@@ -983,11 +996,18 @@ function ActionBar({
   // 「未勾选航线」只影响开始按钮的禁用态，不再在底部重复文案。
   const problemHint = problem === '请先勾选至少一条航线' ? '' : problem
   const recoveryProblem = recoveryState.problem
-  const canRecover = !following && Boolean(recovery && !recoveryProblem && recoveryState.key)
+  const canRecover = !visit && !following && Boolean(recovery && !recoveryProblem && recoveryState.key)
   const description = state.mode.kind === 'demo' ? '演示模式：仅用于界面预览，不会执行线路。'
     : following ? `按录制轨迹跟飞「${state.followRoute?.name || state.followRoute?.id || '未选择'}」` : ''
   return (
     <div className="flex flex-col gap-2">
+      {visit && (
+        <div className="flex items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2 text-xs">
+          <span>工作流 · {visit.step.confirmPatrol ? '调好设置后点开始，完成后自动返回' : '正在准备巡航'}</span>
+          <Button size="sm" variant="outline" disabled={preparing || followPending || cmd.isPending}
+            onClick={() => visit.cancel('已返回工作流')}>返回工作流</Button>
+        </div>
+      )}
       {canRecover && recovery && (
         <div id="patrol-recovery-help" className="space-y-1 break-words rounded-xl border border-warning/25 bg-warning/[0.06] px-3 py-2 text-xs leading-relaxed">
           <p className="font-medium">「{recoveryRoute?.name || recovery.route_id}」第 {recovery.waypoint} 航点失败 · {recovery.pending} 条待恢复</p>
@@ -997,7 +1017,7 @@ function ActionBar({
         </div>
       )}
       <div className="flex gap-2">
-        <Button size="lg" className="relative min-w-0 flex-1 px-2" disabled={busy || Boolean(problem)} onClick={() => void start()}>
+        <Button size="lg" className="relative min-w-0 flex-1 px-2" disabled={busy || Boolean(problem) || visit?.claimed === true} onClick={() => void launch()}>
           {state.selection.count > 0 && (
             <span className="pointer-events-none absolute left-0 top-1/2 w-[34%] -translate-y-1/2 truncate text-center text-[11px] font-normal tabular-nums text-white">
               已选 {state.selection.count} 条航线

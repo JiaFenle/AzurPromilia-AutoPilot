@@ -203,6 +203,7 @@ export const api = {
       (result) => result.data,
     ),
   openOutput: () => post<{ ok: boolean; readonly?: boolean }>('/api/native/open-output'),
+  workflowShutdown: () => post<{ ok: true }>('/api/workflow/shutdown', { confirmed: true }),
   restartApp: () => post<{ ok: boolean; restarting?: boolean; message?: string }>('/api/app/restart'),
   health: () => get<HealthStatus>('/api/health'),
   snapshot: () => get<{ snapshot: Snapshot }>('/api/snapshot').then((r) => r.snapshot),

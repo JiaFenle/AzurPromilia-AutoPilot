@@ -678,7 +678,7 @@ interface RecordedFollowTarget {
 }
 
 /** 确认后才取票；一次预检只允许发出一次启动，失败不重试或回退到原始回放。 */
-export function useRecordedFollow() {
+export function useRecordedFollow(source: 'patrol' | 'workflow' = 'patrol') {
   const qc = useQueryClient()
   return useMutation({ mutationKey: recordedFollowKey, retry: false,
     mutationFn: async ({ mid, route, stillSelected }: RecordedFollowTarget) => {
@@ -693,7 +693,7 @@ export function useRecordedFollow() {
         const health = qc.getQueryState<HealthStatus>(['health'])
         const perception = patrolPerceptionState(config?.data, models)
         const problem = (() => {
-          if (ui.page !== 'patrol' || ui.mapId !== mid || !stillSelected()) return '地图、航线或飞行模式已变化，请重新选择。'
+          if (ui.page !== source || ui.mapId !== mid || !stillSelected()) return '地图、航线或飞行模式已变化，请重新选择。'
           if (!engine.connected || isTaskActive(engine.snapshot) || engine.snapshot.recording_active)
             return '请连接引擎，并先停止巡航或录制。'
           if (health?.status !== 'success' || typeof health.data?.simulate !== 'boolean') return '尚未确认运行模式，不能跟飞。'

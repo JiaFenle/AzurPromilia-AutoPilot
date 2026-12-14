@@ -1,4 +1,4 @@
-import { Bot, Compass, Egg, Globe, History, Mountain, PanelLeftClose, PanelLeftOpen, Route, Settings, Sparkles, Sprout, Swords, Wheat, Zap } from 'lucide-react'
+import { ListOrdered, Bot, Compass, Egg, Globe, History, Mountain, PanelLeftClose, PanelLeftOpen, Route, Settings, Sparkles, Sprout, Swords, Wheat, Zap } from 'lucide-react'
 import type { ComponentType } from 'react'
 import { Tip } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
@@ -28,6 +28,7 @@ const GROUPS: { title: string; items: { page: Page; label: string; icon: Icon; b
   {
     title: '工作台',
     items: [
+      { page: 'workflow', label: '工作流', icon: ListOrdered },
       { page: 'routes', label: '线路', icon: Route },
       { page: 'shinylab', label: '刷闪工坊', icon: Zap, beta: true },
       { page: 'routehub', label: '线路库', icon: Globe },
@@ -45,7 +46,7 @@ const GROUPS: { title: string; items: { page: Page; label: string; icon: Icon; b
 ]
 
 /** 导航：展开 220px（分组 + 文字），收起 64px（图标轨 + 悬停提示）。底部常驻运行状态卡。 */
-export function Rail() {
+export function Rail({ workflowActive = false }: { workflowActive?: boolean } = {}) {
   const { page, setPage, navCollapsed: mini, toggleNav, showTerrain3D } = useUi()
 
   const item = (p: Page, label: string, Icon: Icon, beta?: boolean) => {
@@ -67,6 +68,7 @@ export function Rail() {
       >
         <Icon className={cn('size-[18px] shrink-0', active && 'text-primary')} strokeWidth={active ? 2.2 : 1.8} />
         {!mini && <span className="truncate">{label}</span>}
+        {p === 'workflow' && workflowActive && <span title="工作流进行中" className="size-2 rounded-full bg-primary" />}
         {!mini && beta && (
           <span
             title="测试功能"
