@@ -4,7 +4,7 @@ import { useRefreshCycle } from '@/lib/useRefreshCycle'
 import { eggThiefActive } from '@/lib/egg-thief'
 import { EggThiefPanel } from '@/features/egg-thief/EggThiefPanel'
 import { useQueryClient } from '@tanstack/react-query'
-import { Component, useEffect, type CSSProperties, type ReactNode, lazy, Suspense } from 'react'
+import { Component, useEffect, useState, type CSSProperties, type ReactNode, lazy, Suspense } from 'react'
 import { DesktopTitleBar } from '@/components/shell/DesktopTitleBar'
 import { Rail } from '@/components/shell/Rail'
 import { Button } from '@/components/ui/button'
@@ -25,6 +25,7 @@ import { MAP_PAGES, type Page, useUi } from '@/stores/ui'
 /* 布局（DESIGN.md §3）：导航轨 72px | 常驻地图（flex-1）| 任务面板 400px。
  * 设置页整页覆盖在地图之上；地图只隐藏不卸载，返回时不必重建 Leaflet、重拉瓦片。 */
 
+const WorkflowPage = lazy(() => import('@/features/workflow/WorkflowPage'))
 const MapView = lazy(() => import('@/features/map/MapView').then((module) => ({ default: module.MapView })))
 const Terrain3DPage = lazy(() => import('@/features/terrain/Terrain3DPage').then((module) => ({ default: module.Terrain3DPage })))
 const ShinyLabPage = lazy(() => import('@/features/shiny-lab/ShinyLabPage').then((module) => ({ default: module.ShinyLabPage })))
@@ -96,6 +97,7 @@ export default function App() {
     syncPatrolMapId(patrolMapId)
     void qc.invalidateQueries({ queryKey: ['config'] })
   }, [patrolMapId, mapId, syncPatrolMapId, qc])
+  const [workflowActive, setWorkflowActive] = useState(false)
   const onMap = MAP_PAGES.includes(page)
 
   return (
@@ -107,7 +109,7 @@ export default function App() {
       <DialogHost />
       <DesktopTitleBar />
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Rail />
+        <Rail workflowActive={workflowActive} />
         {/* 内容卡：灰色外框里的白色圆角面，地图、任务面板和整页设置都在卡内裁切 */}
         <div className="relative my-2 mr-2 flex min-w-0 flex-1 overflow-hidden rounded-2xl border bg-background shadow-sm">
           <section className={cn('relative min-w-0 flex-1', !onMap && 'invisible')}>
@@ -133,6 +135,15 @@ export default function App() {
               {(page === 'routes' || page === 'patrol' || page === 'farm' || page === 'shinylab') && <CoordinatesPreference />}
             </div>
           </aside>
+          {(page === 'workflow' || workflowActive) && (
+            <div className="absolute inset-0 z-[600] bg-background" hidden={page !== 'workflow'}>
+              <DeferredPageBoundary key="workflow">
+                <Suspense fallback={<div className="grid h-full place-items-center">加载工作流…</div>}>
+                  <WorkflowPage onActive={setWorkflowActive} />
+                </Suspense>
+              </DeferredPageBoundary>
+            </div>
+          )}
           {(page === 'settings' || page === 'terrain3d' || page === 'routehub' || page === 'ai') && (
             <div className="absolute inset-0 z-[600] bg-background">
               <DeferredPageBoundary key={page}>

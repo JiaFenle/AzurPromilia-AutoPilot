@@ -17,7 +17,7 @@ import { persist } from 'zustand/middleware'
  *   巡航 / 发现 / 航线 / 记录 —— 共用同一张常驻地图，右侧换任务面板；
  *   设置/外观 —— 独立整页覆盖（任务参数/纯UI偏好）。
  * 图层不再是导航项，而是地图右上角的浮层。 */
-export type Page = 'patrol' | 'farm' | 'discoveries' | 'eggthief' | 'gathering' | 'mill' | 'routes' | 'routehub' | 'terrain3d' | 'shinyplus' | 'shinylab' | 'history' | 'ai' | 'settings' | 'appearance'
+export type Page = 'workflow' | 'patrol' | 'farm' | 'discoveries' | 'eggthief' | 'gathering' | 'mill' | 'routes' | 'routehub' | 'terrain3d' | 'shinyplus' | 'shinylab' | 'history' | 'ai' | 'settings' | 'appearance'
 export const MAP_PAGES: Page[] = ['patrol', 'farm', 'discoveries', 'eggthief', 'gathering', 'mill', 'routes', 'shinylab', 'history']
 
 export type Theme = AppearanceSettings['theme']

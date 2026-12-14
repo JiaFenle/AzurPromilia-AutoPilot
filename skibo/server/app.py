@@ -1078,6 +1078,29 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     def open_output():
         return _ok(api.open_output())
 
+    @app.post('/api/workflow/shutdown')
+    def workflow_shutdown(body: dict):
+        """仅桌面主会话可在工作流倒计时结束时提交。复用巡航原有关机操作。"""
+        if (body.get('confirmed') is not True or child_worker_stop is not None
+                or api.readonly or api.desktop_chrome is None or os.name != 'nt'
+                or getattr(runtime, 'simulate', True) is not False):
+            raise HTTPException(403, '仅允许已确认的本机桌面工作流关机')
+        from skibo.patrol_loop import request_shutdown
+
+        with runtime._lock:
+            state = runtime.snapshot()
+            if (runtime._shutting_down or runtime._patrol_loop is not None or runtime._is_busy()
+                    or state.get('phase') != '待机' or state.get('boot_error')
+                    or state.get('shutdown_remaining') is not None or api._start_resources_busy()
+                    or any(state.get(k) for k in ('enabled', 'running', 'paused', 'preparing', 'recording_active'))
+                    or (state.get('egg_thief') or {}).get('status') in ('preparing', 'running', 'cancelling')):
+                raise HTTPException(409, '引擎未空闲，已取消关机')
+            try:
+                request_shutdown()
+            except OSError as exc:
+                raise HTTPException(500, '系统未接受关机请求') from exc
+        return {'ok': True}
+
     @app.post('/api/app/restart')
     def restart_app():
         if child_worker_stop is not None:
