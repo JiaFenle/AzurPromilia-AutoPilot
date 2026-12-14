@@ -208,6 +208,7 @@ class Brain:
 
     def on_skip_done(self, t, position):
         """runner 记录跳过后回调：已有可靠当前位置时直接停稳对准下一航点，不再强行开大地图。"""
+        self._pending = None
         if self.cursor < len(self.route) and position is not None:
             self._leg_start[self.cursor] = tuple(position)
         if self.cursor >= len(self.route):

@@ -290,15 +290,13 @@ def perform(r, base, reason, *, started_at=None):
     plan = FrozenLeg(r,base)
     report = r.auto_report.setdefault('stopped_recovery', dict(attempts=[],spent_seconds=0.,last_resume=None))
     last = report['last_resume']
-    require(report['spent_seconds'] < MAX_TOTAL_SECONDS and
-            (last is None or last[0] != r.brain.cursor or plan.distance-last[1] >= MIN_RETRY_PROGRESS_M*r.units),
-            '原航段尚未取得足够实测进展，不反复停车接回')
-    # 有大地图重锚兜底时，低纹理草地/水面原地干等 8s 无意义，缩短至 2.5s 快速转入大地图重锚
+    require(report['spent_seconds'] < MAX_TOTAL_SECONDS, 'rejoin_budget_exhausted')
+    require(last is None or last[0] != r.brain.cursor or plan.distance-last[1] >= MIN_RETRY_PROGRESS_M*r.units,
+            'rejoin_progress_insufficient')
     can_bigmap_anchor = (getattr(r, 'strategy', '') != '仅小地图'
                          and getattr(r, '_reanchors', 0) < getattr(r, 'MAX_REANCHORS', 0))
-    rejoin_cap = min(MAX_REJOIN_SECONDS, 2.5) if can_bigmap_anchor else MAX_REJOIN_SECONDS
-    until = min(begun+rejoin_cap,begun+MAX_TOTAL_SECONDS-report['spent_seconds'],
-                getattr(r.task,'_patrol_deadline',math.inf))
+    rejoin_cap = min(MAX_REJOIN_SECONDS, 4.0) if can_bigmap_anchor else MAX_REJOIN_SECONDS
+    until = getattr(r.task, '_patrol_deadline', math.inf)
     endpoint = getattr(r.brain,'_endpoint_deadline',None)
     if endpoint is not None:
         until = min(until,endpoint)
@@ -306,12 +304,16 @@ def perform(r, base, reason, *, started_at=None):
         until = min(until,r.brain._recovery_deadline)
     row = dict(reason=reason,cursor=r.brain.cursor,version='shared-stopped-rejoin-v66')
     report['attempts'].append(row)
+    hard_limit = until
+    r._halt()
+    evidence_start = clock()
+    until = min(hard_limit, evidence_start + rejoin_cap,
+                evidence_start + MAX_TOTAL_SECONDS - report['spent_seconds'])
     observer = AAObserver(r,token,until,base)
     old = AAOwner(observer,observer.allowed,until,clock=clock)
+    evidence_end = None
     cursor, legs = r.brain.cursor, dict(r.brain._leg_start)
     try:
-        # 保留原报告/感知暂停屏障；截止从停车请求计起，不从屏障结束后重计。
-        r._halt()
         require(clock() < until and observer.allowed(), '停车屏障超时或运行已改变')
         result = rejoin_route(plan,plan,old,observer,base,base,phase='air',next_action=0,
             cutoff=until,units=r.units,record=row,clock=clock,wait=r.clock.sleep,watch=False,
@@ -337,6 +339,7 @@ def perform(r, base, reason, *, started_at=None):
         r._blind = None
         r._stage = None
         r._resume()
+        until = min(hard_limit, max(until, clock() + .75))
         r._rejoin_ready = dict(cursor=cursor,until=until,after=r._resumed_at,aim=row['aim'],
                                needs_align=bool(row.get('needs_align')))
         report['last_resume'] = (cursor,result.distance)
@@ -428,6 +431,7 @@ def perform(r, base, reason, *, started_at=None):
         if can_bigmap:
             try:
                 r.act.release()
+                evidence_end = clock()
                 r._anchor('stopped_rejoin_fallback')
                 row.update(state='bigmap_anchored', fallback_reason=str(exc))
                 r._rejoin_ready = None
@@ -438,6 +442,6 @@ def perform(r, base, reason, *, started_at=None):
         row.update(state='failed',reason=str(exc))
         raise NavigationError(f'原航段停车接回失败：{exc}') from exc
     finally:
-        report['spent_seconds'] += clock()-begun
+        report['spent_seconds'] += (clock() if evidence_end is None else evidence_end) - evidence_start
         r.act.release()
         r._drain()

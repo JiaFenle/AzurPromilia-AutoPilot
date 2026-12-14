@@ -101,7 +101,7 @@ class MobileVerticalCoordinator:
             item = r._vertical_queue.popleft()
             r._fallback_vertical_to_stationary(
                 index=item['cursor'],
-                seconds=item['seconds'],
+                seconds=self.duration(item),
                 reason='deferred_smooth_window_ended',
                 held_seconds=0.0,
                 action_id=None if item.get('is_terrain_boost') else r.route[item['cursor']].get('_single_vertical_action'),
@@ -121,13 +121,13 @@ class MobileVerticalCoordinator:
         if not (getattr(r, '_vertical', None) or getattr(r, '_vertical_queue', None)):
             return False
         if not cmd.hold or cmd.brake or cmd.request or r.brain.phase != CRUISE:
-            r._vertical_failure('navigation_interrupted')
+            return self.fallback('navigation_interrupted')
         actual = r.clock.perf_counter()
         reason = r._live_vertical_evidence(actual, st, age=4.)
         if reason == 'current_arrow_missing' and r._vertical:
             cmd.yaw_pixels = 0
         elif reason == 'flight_guard':
-            return self._fallback_active_or_queued('flight_guard')
+            return self.fallback('flight_guard')
         elif reason:
             r._vertical_failure(reason)
         until = r._vertical['evidence_until'] if r._vertical else r._vertical_source_deadline(st)
@@ -142,47 +142,58 @@ class MobileVerticalCoordinator:
                 req_s = abs(float(r._vertical.get('seconds', 0.0) or 0.0)) + 0.35
         elif r._vertical_queue:
             head = r._vertical_queue[0]
-            raw_h = float(head.get('seconds', 0.0) or 0.0)
-            eff_h = raw_h if head.get('is_terrain_boost') else r._scale_smooth_altitude_seconds(raw_h)
-            req_s = abs(float(eff_h)) + 0.35
+            req_s = abs(self.duration(head)) + 0.35
         reason = r._vertical_path_block(actual, st, until, cmd=cmd, need_room=need_room, required_seconds=req_s)
         if reason == 'vertical_stopping_room':
-            return self._fallback_active_or_queued('vertical_stopping_room')
+            return self.fallback('vertical_stopping_room')
         if reason:
             r._vertical_failure(reason)
         return True
 
-    def _fallback_active_or_queued(self, reason):
-        """Release active/queued smooth vertical hold and safely finish remaining delta in stationary hover."""
+    def duration(self, item):
+        seconds = float(item['seconds'])
+        if item.get('is_terrain_boost') or item.get('actual_seconds'):
+            return seconds
+        return self.r._scale_smooth_altitude_seconds(seconds)
+
+    def released_seconds(self, action, reason):
+        runner = self.r
+        released = runner.flight.release_all()
+        receipt = runner.flight.vertical_hold_snapshot(action['token'])
+        held = getattr(receipt, 'held_seconds', None)
+        if (released is False or getattr(receipt, 'action_token', None) != action['token']
+                or not getattr(receipt, 'release_confirmed', False)
+                or getattr(runner.flight, '_held_keys', None)
+                or not isinstance(held, (int, float)) or not math.isfinite(held) or held < 0):
+            runner._vertical_failure('hold_not_owned')
+        return held
+
+    def finish_remaining(self, action, held, reason):
+        self.r._fallback_vertical_to_stationary(
+            index=action['cursor'], seconds=action['seconds'], reason=reason,
+            held_seconds=held, action_id=action['record'].get('action_id'),
+            is_terrain_boost=bool(action.get('is_terrain_boost')), record=action['record'])
+
+    def fallback(self, reason):
         r = self.r
         action = getattr(r, '_vertical', None)
+        if not action and not r._vertical_queue:
+            return 'fallback'
+        if r.act.cancelled() or reason == 'hold_not_owned':
+            r._vertical_failure(reason)
         if action is not None:
-            r.flight.release_all()
-            receipt = r.flight.vertical_hold_snapshot(action['token'])
-            if receipt is None or getattr(r.flight, '_held_keys', None):
-                r._vertical_failure(reason)
-            held_s = float(receipt.held_seconds or 0.0)
-            r._fallback_vertical_to_stationary(
-                index=action['cursor'],
-                seconds=action['seconds'],
-                reason=reason,
-                held_seconds=held_s,
-                action_id=action['record'].get('action_id'),
-                is_terrain_boost=bool(action.get('is_terrain_boost')),
-                record=action['record'],
-                allow_reset_cancel=(reason == 'flight_guard'),
-            )
+            held = self.released_seconds(action, reason)
+            self.finish_remaining(action, held, reason)
             return 'fallback'
         item = r._vertical_queue.popleft()
         r._fallback_vertical_to_stationary(
             index=item['cursor'],
-            seconds=item['seconds'],
+            seconds=self.duration(item),
             reason=reason,
             held_seconds=0.0,
             action_id=None if item.get('is_terrain_boost') else r.route[item['cursor']].get('_single_vertical_action'),
             is_terrain_boost=bool(item.get('is_terrain_boost')),
             record=item['record'],
-            allow_reset_cancel=(reason == 'flight_guard'),
         )
         return 'fallback'
 
@@ -206,7 +217,7 @@ class MobileVerticalCoordinator:
             item = r._vertical_queue.popleft()
             r._fallback_vertical_to_stationary(
                 index=item['cursor'],
-                seconds=item['seconds'],
+                seconds=self.duration(item),
                 reason='deferred_smooth_window_ended',
                 held_seconds=0.0,
                 action_id=None if item.get('is_terrain_boost') else r.route[item['cursor']].get('_single_vertical_action'),
@@ -215,7 +226,7 @@ class MobileVerticalCoordinator:
             )
             return True
         continuation = replace(cmd, continue_only=True, yaw_pixels=0)
-        need_s = abs(r._scale_smooth_altitude_seconds(float(deferred['seconds']))) + 0.35
+        need_s = abs(self.duration(deferred)) + 0.35
         if (r._live_vertical_evidence(actual, st, age=4.) is None
                 and r._vertical_path_block(actual, st, r._vertical_source_deadline(st),
                                            cmd=continuation, required_seconds=need_s) is None):
