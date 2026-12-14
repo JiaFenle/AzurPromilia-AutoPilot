@@ -4,7 +4,7 @@ import { createProcesses } from './processes'
 
 export function useProcesses() {
   const engine = useEngineCommand()
-  const follow = useRecordedFollow('workflow')
+  const follow = useRecordedFollow('workflows')
   const record = useRecordingCommand()
   return createProcesses(api, {
     engine: engine.mutateAsync,

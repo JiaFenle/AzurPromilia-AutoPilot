@@ -153,6 +153,9 @@ class Api:
         self._manual_reconcile_lock = threading.Lock()
         self._manual_next_try = 0.
         self._manual_preference_generation = 0
+        self._pre_task_overlay_prefs: dict[str, bool] | None = None
+        self._pre_task_overlay_armed_at = 0.
+        self._pre_task_overlay_saw_busy = False
         self._recording = RecordingService(runtime)  # 被动容器：仅显式 start 创建观测器。
         self._meta_task = None          # SpecialKiboScanTask(metadata_only=True)
         self._meta_error = ''
@@ -186,6 +189,10 @@ class Api:
         self.on_restart = None  # 桌面层注册的重启钩子；仅由用户显式点击“重启软件”触发。
         if not self.readonly and hasattr(self.runtime, '_start_hotkey_handler'):
             self.runtime._start_hotkey_handler = lambda: self.command('start')
+        if hasattr(self.runtime, '_extra_stop_handler'):
+            self.runtime._extra_stop_handler = self._stop_auxiliary_tasks
+        if hasattr(self.runtime, '_extra_status_provider'):
+            self.runtime._extra_status_provider = self._auxiliary_task_status
 
     def ui_preferences(self):
         from skibo.ui_preferences import PreferencesError
@@ -244,11 +251,77 @@ class Api:
                     self._game_map_overlay.set_enabled(bool(preferences.get('game_map_overlay_enabled', False)))
                 if self._background_auto_mute is not None and 'background_auto_mute' in patch:
                     self._background_auto_mute.set_enabled(bool(preferences.get('background_auto_mute', False)))
+                if self._pre_task_overlay_prefs is not None:
+                    for key in ('persistent_scan', 'persistent_auto_refresh', 'game_map_overlay_enabled'):
+                        if key in patch:
+                            self._pre_task_overlay_prefs[key] = bool(preferences.get(key, False))
+                    if not self._resource_busy():
+                        self._pre_task_overlay_prefs = None
+                        self._pre_task_overlay_saw_busy = False
+                        self._pre_task_overlay_armed_at = 0.
             return {'ok': True, 'readonly': self.readonly, 'preferences': preferences}
         except PreferencesError as exc:
             return {'ok': False, 'readonly': self.readonly, 'error': str(exc)}
 
-    def change_special_kibo_alarm(self, *, enabled=None, filename=None, audio=None, reset=False):
+    _TASK_MUTEX_OVERLAY_KEYS = ('persistent_scan', 'persistent_auto_refresh', 'game_map_overlay_enabled')
+
+    def _suspend_explore_overlays_for_task(self) -> None:
+        """巡航/刷闪启动时互斥关闭高开销叠加与扫描，并记录启动前状态以便结束后自动恢复。"""
+        try:
+            with self._lock:
+                cur_prefs = self._preferences.read()
+                snapshot = {k: bool(cur_prefs.get(k, False)) for k in self._TASK_MUTEX_OVERLAY_KEYS}
+                if not any(snapshot.values()):
+                    return
+                if self._pre_task_overlay_prefs is None:
+                    self._pre_task_overlay_prefs = snapshot
+                    self._pre_task_overlay_armed_at = time.monotonic()
+                    self._pre_task_overlay_saw_busy = False
+                self._preferences.patch({k: False for k in self._TASK_MUTEX_OVERLAY_KEYS})
+                self._manual_preference_generation += 1
+                if getattr(self, '_manual', None) is not None:
+                    self._manual.set_scan_enabled(False)
+                    self._manual.set_auto_refresh(False)
+                if self._game_map_overlay is not None:
+                    self._game_map_overlay.set_enabled(False)
+        except Exception:
+            pass
+
+    def _maybe_restore_explore_overlays(self, state: dict | None = None, *, force: bool = False) -> None:
+        """巡航/刷闪结束后按启动前状态自动恢复常驻扫描、自动刷新与大地图叠加。"""
+        if self._pre_task_overlay_prefs is None:
+            return
+        try:
+            with self._lock:
+                if self._pre_task_overlay_prefs is None:
+                    return
+                if state is not None:
+                    busy = any(state.get(k) for k in ('enabled', 'running', 'paused', 'preparing', 'recording_active'))
+                else:
+                    busy = self._resource_busy()
+                if busy:
+                    self._pre_task_overlay_saw_busy = True
+                    return
+                if not force and not self._pre_task_overlay_saw_busy:
+                    if time.monotonic() - self._pre_task_overlay_armed_at < 3.0:
+                        return
+                saved = dict(self._pre_task_overlay_prefs)
+                self._pre_task_overlay_prefs = None
+                self._pre_task_overlay_saw_busy = False
+                self._pre_task_overlay_armed_at = 0.
+                self._preferences.patch(saved)
+                self._manual_preference_generation += 1
+                if getattr(self, '_manual', None) is not None:
+                    self._manual.set_scan_enabled(bool(saved.get('persistent_scan', False)))
+                    self._manual.set_auto_refresh(bool(saved.get('persistent_auto_refresh', False)))
+                    self._manual.rearm()
+                self._manual_next_try = 0.
+                if self._game_map_overlay is not None:
+                    self._game_map_overlay.set_enabled(bool(saved.get('game_map_overlay_enabled', False)))
+        except Exception:
+            pass
+
+    def change_special_kibo_alarm(self, *, enabled=None, repeat_count=None, filename=None, audio=None, reset=False):
         from skibo.special_kibo_alarm import AlarmError
         with self._lock:
             try:
@@ -260,7 +333,7 @@ class Api:
                     return self.special_kibo_alarm.reset_sound()
                 if audio is not None:
                     return self.special_kibo_alarm.set_sound(filename, audio)
-                return self.special_kibo_alarm.set_enabled(enabled)
+                return self.special_kibo_alarm.update(enabled=enabled, repeat_count=repeat_count)
             except AlarmError as exc:
                 return {'ok': False, 'error': str(exc)}
 
@@ -287,6 +360,7 @@ class Api:
 
     def poll_special_kibo_alarm(self, state):
         """独立于发现页 GET；只读实时提交，识别与飞行线程不负责播放。"""
+        self._maybe_restore_explore_overlays(state)
         if getattr(self.runtime, 'simulate', True) is not False:
             return
         armed_at = self.special_kibo_alarm.armed_at()
@@ -344,6 +418,7 @@ class Api:
 
     def reconcile_manual_observation(self):
         """HUD 宿主低频协调；勾选常驻HUD或常驻扫描且引擎空闲时启动被动观察源。"""
+        self._maybe_restore_explore_overlays()
         if getattr(self, '_manual', None) is None:
             return
         if not self._manual_reconcile_lock.acquire(blocking=False):
@@ -501,7 +576,8 @@ class Api:
             alt_gather_key = str(config.get('F替代键', 'i') or 'i').strip().lower()
             capture_backend = str(config.get('截图后端', 'wgc') or 'wgc').strip().lower()
             return self._recording.start(map_id, takeoff_mode, world,
-                lambda: ForegroundSource(alt_gather_key=alt_gather_key, capture_backend=capture_backend),
+                lambda: ForegroundSource(alt_gather_key=alt_gather_key, capture_backend=capture_backend,
+                                         key_bindings=config),
                 lambda checkpoint: production_observer(world, units, mask, assets, self.root, checkpoint),
                 reference_speed=config.get('飞行速度(单位)'), ground_reference_speed=config.get('地面速度(单位)'),
                 units_per_meter=units)
@@ -542,6 +618,62 @@ class Api:
             'saved_ids': saved_ids,
             'saved_names': saved_names,
             'stats': macro_res.get('stats', {}),
+            'route_store': (last_result or {}).get('route_store'),
+        }
+
+    def recording_compile_preview(self, session_id, *, purpose='auto', smoothing=50, trim_idle=True,
+                                  route_name=None, farm_overrides=None):
+        map_id, res = self._recording.compile_preview(
+            session_id, purpose=purpose, smoothing=smoothing, trim_idle=trim_idle,
+            route_name=route_name, farm_overrides=farm_overrides,
+        )
+        return {'map_id': map_id, **res}
+
+    def recording_save_v2(self, session_id, *, save_mode='route', purpose='auto', smoothing=50,
+                          trim_idle=True, route_name=None, farm_overrides=None):
+        if save_mode not in ('route', 'macro', 'both'):
+            raise ValueError('保存模式须为 route、macro 或 both')
+        with self._lock:
+            if error := self._config_write_error():
+                raise ValueError(error)
+            if self.readonly:
+                return {'ok': True, 'readonly': True, 'saved_ids': [], 'saved_names': []}
+        routes_to_save = []
+        map_id = None
+        preview_meta = {}
+        macro_stats = {}
+        if save_mode in ('route', 'both'):
+            map_id, compiled = self._recording.compile_preview(
+                session_id, purpose=purpose, smoothing=smoothing, trim_idle=trim_idle,
+                route_name=route_name, farm_overrides=farm_overrides,
+            )
+            if not compiled.get('ok') and compiled.get('issues'):
+                raise ValueError('；'.join(compiled['issues']))
+            routes_to_save.append(compiled['route'])
+            preview_meta = {
+                'resolved_purpose': compiled.get('resolved_purpose'),
+                'stats': compiled.get('stats', {}),
+            }
+        if save_mode in ('macro', 'both'):
+            m_name = f'{route_name} · 按键宏' if (save_mode == 'both' and route_name) else route_name
+            m_map_id, macro_res = self._recording.compile_macro(session_id, smoothing=smoothing, route_name=m_name)
+            map_id = map_id or m_map_id
+            routes_to_save.append(macro_res['route'])
+            macro_stats = macro_res.get('stats', {})
+        saved_ids, saved_names = [], []
+        last_result = None
+        for r in routes_to_save:
+            last_result = self.save_routes(map_id, r, activate=False)
+            saved_ids.append(r['id'])
+            saved_names.append(r['name'])
+        return {
+            'ok': True,
+            'map_id': map_id,
+            'save_mode': save_mode,
+            'saved_ids': saved_ids,
+            'saved_names': saved_names,
+            'route_meta': preview_meta,
+            'macro_stats': macro_stats,
             'route_store': (last_result or {}).get('route_store'),
         }
 
@@ -1030,6 +1162,8 @@ class Api:
             '识别框叠加显示': '游戏画面防截屏透明识别框叠加 + 软件发现截图预览叠加框（排查用）',
             '避障后重校准Z': 'AAPatrolRunner 卡死脱困 / 临时插旗测距反解并主动升降校正 Z',
             '游戏语言': 'OCR 繁简转换与多语言界面/地名识别',
+            '看门狗自恢复次数': '心跳看门狗超时后自动重建飞控并恢复巡航的上限（0～10）',
+            '月卡自动领取时间': '每日指定整点前后 5 分钟自动点击月卡/获得物品弹窗',
         }
         if key in common:
             return projection(True, common[key], '当前巡航共享；开关关闭时不执行对应可选动作')
@@ -1777,6 +1911,37 @@ class Api:
             if self._mill_service is None:
                 self._mill_service = MillService(self.root, readonly=self.readonly)
             return self._mill_service
+
+    def _mill_running(self) -> bool:
+        with self._lock:
+            svc = self._mill_service
+        if svc is None:
+            return False
+        try:
+            return bool(svc.status().get('running'))
+        except Exception:
+            return False
+
+    def _auxiliary_task_status(self) -> dict:
+        return {'mill_running': self._mill_running()}
+
+    def _stop_auxiliary_tasks(self) -> bool:
+        with self._lock:
+            svc = self._mill_service
+        if svc is None:
+            return False
+        was_running = False
+        try:
+            was_running = bool(svc.status().get('running'))
+        except Exception:
+            pass
+        if not was_running:
+            return False
+        try:
+            svc.stop()
+        except Exception:
+            pass
+        return True
 
     def mill_status(self) -> dict:
         return self._mill().status()
@@ -2729,6 +2894,8 @@ class Api:
                         self._recorded_follow_launch = None  # 普通启动不能继承已确认的单次跟飞。
                 # 先固定配置，再在锁外验证文件；停止命令不必等待模型哈希。
                 with self._lock:
+                    if self._mill_running():
+                        return {'ok': False, 'error': '磨坊生产正在运行，请先停止磨坊后再启动巡航或刷闪'}
                     if self._start_resources_busy():
                         return {'ok': False, 'error': '运行资源正在准备，请完成或取消后再开始'}
                     start_state = self.runtime.snapshot()
@@ -2882,18 +3049,11 @@ class Api:
             if result is False:
                 return {'ok': False, 'error': '引擎未接受此操作，请检查任务就绪状态'}
             if action == 'start' and egg_thief is None:
-                # 巡航开始后自动关闭常驻扫描和自动刷新，避免冲突与性能开销；保留常驻覆盖半径偏好待重新开启时恢复。
-                try:
-                    with self._lock:
-                        cur_prefs = self._preferences.read()
-                        if cur_prefs.get('persistent_scan') or cur_prefs.get('persistent_auto_refresh'):
-                            self._preferences.patch({'persistent_scan': False, 'persistent_auto_refresh': False})
-                            self._manual_preference_generation += 1
-                            if getattr(self, '_manual', None) is not None:
-                                self._manual.set_scan_enabled(False)
-                                self._manual.set_auto_refresh(False)
-                except Exception:
-                    pass
+                # 巡航/刷闪开始后自动关闭常驻扫描、自动刷新与大地图叠加，并记录启动前状态以便结束后自动恢复。
+                self._suspend_explore_overlays_for_task()
+            elif action == 'stop':
+                self._stop_auxiliary_tasks()
+                self._maybe_restore_explore_overlays(force=True)
             return {'ok': True, 'action': action}
         except Exception as exc:
             # 默认链路保留素材、分辨率等原门控原因；模型文件错误在解析处单独脱敏。

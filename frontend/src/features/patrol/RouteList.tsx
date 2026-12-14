@@ -2,6 +2,8 @@ import { type ReactNode, useMemo, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronRight,
   Ellipsis,
   Eye,
   EyeOff,
@@ -15,7 +17,6 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { Select } from '@/components/ui/select'
 import { isFarmRoute, isGatherRoute, RecordedRouteBadge, RoutePurposeBadge, shortRouteId } from '@/features/routes/RecordedRouteBadge'
 import { confirmAction } from '@/lib/dialogs'
 import {
@@ -84,6 +85,7 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
   const [moveNewFolder, setMoveNewFolder] = useState('')
   const [folderError, setFolderError] = useState('')
   const [showHidden, setShowHidden] = useState(false)
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({})
   const [allPrefs, setAllPrefs] = useState<AllRoutePrefs>(() => loadRoutePrefs())
 
   const mapPrefs: MapRoutePrefs = allPrefs[activeMapId] ?? { order: [], hidden: [] }
@@ -120,11 +122,6 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
     }
     return out
   }, [library.data])
-
-  const effectiveActiveFolder =
-    activeFolder === '__all__' || activeFolder === DEFAULT_FOLDER_KEY || folders.includes(activeFolder)
-      ? activeFolder
-      : '__all__'
 
   if (!item) return topSlot ? <section className="mt-5 first:mt-0">{topSlot}</section> : null
 
@@ -198,38 +195,25 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
     else folderCounts.set(f, (folderCounts.get(f) ?? 0) + 1)
   }
 
-  const visibleOptions =
-    effectiveActiveFolder === '__all__'
-      ? visiblePurposeOptions
-      : effectiveActiveFolder === DEFAULT_FOLDER_KEY
-        ? visiblePurposeOptions.filter((id) => !folderOf(id))
-        : visiblePurposeOptions.filter((id) => folderOf(id) === effectiveActiveFolder)
-
+  const visibleOptions = visiblePurposeOptions
   const visibleSet = new Set(visibleOptions)
   const validSelected = selectedList.filter((id) => item.options.includes(id))
   const hiddenOrOtherSelected = validSelected.filter((id) => !visibleSet.has(id))
 
-  // 按文件夹分组渲染；单分组时「全选/全不选」并入文件夹标题行，多分组时留在 section 头部，避免重复出现。
-  const shouldGroupByFolders = folders.length > 0
+  // 始终按文件夹分组折叠展示（默认未分组 + 各自定义文件夹），每个分组头部自带独立「全选/全不选」
   const groups: { key: string; label: string; isCustom: boolean; ids: string[] }[] = []
-  if (shouldGroupByFolders) {
-    if (effectiveActiveFolder === '__all__' || effectiveActiveFolder === DEFAULT_FOLDER_KEY) {
-      const defIds = visiblePurposeOptions.filter((id) => !folderOf(id))
-      if (defIds.length > 0 || effectiveActiveFolder === DEFAULT_FOLDER_KEY) {
-        groups.push({ key: DEFAULT_FOLDER_KEY, label: '默认（未分组）', isCustom: false, ids: defIds })
-      }
-    }
-    const targetFolders =
-      effectiveActiveFolder === '__all__'
-        ? folders
-        : effectiveActiveFolder === DEFAULT_FOLDER_KEY
-          ? []
-          : [effectiveActiveFolder]
-    for (const fname of targetFolders) {
-      groups.push({ key: fname, label: fname, isCustom: true, ids: visiblePurposeOptions.filter((id) => folderOf(id) === fname) })
-    }
+  const defIds = visiblePurposeOptions.filter((id) => !folderOf(id))
+  if (defIds.length > 0 || folders.length === 0) {
+    groups.push({
+      key: DEFAULT_FOLDER_KEY,
+      label: folders.length > 0 ? '默认（未分组）' : '默认线路',
+      isCustom: false,
+      ids: defIds,
+    })
   }
-  const bulkActionsInGroupHeader = !locked && !following && groups.length === 1
+  for (const fname of folders) {
+    groups.push({ key: fname, label: fname, isCustom: true, ids: visiblePurposeOptions.filter((id) => folderOf(id) === fname) })
+  }
 
   const handleCreateFolder = async () => {
     const clean = newFolderName.trim()
@@ -240,6 +224,7 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
       setNewFolderName('')
       setNewFolderOpen(false)
       setActiveFolder(clean)
+      setCollapsedFolders((prev) => ({ ...prev, [clean]: false }))
     } catch (err) {
       setFolderError(err instanceof Error ? err.message : '新建文件夹失败')
     }
@@ -266,7 +251,7 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
   const handleDeleteFolder = async (folderName: string, deleteRoutes: boolean) => {
     if (folderBusy) return
     const msg = deleteRoutes
-      ? `确定删除文件夹「${folderName}」及其内部的所有非默认线路？该操作不可恢复。`
+      ? `确定删除文件夹「${folderName}」及其中的所有线路？自定义线路不可恢复，默认线路可通过线路页「恢复全部默认线路」找回。`
       : `确定删除文件夹「${folderName}」？文件夹内的线路会保留并移回「默认（未分组）」。`
     if (!(await confirmAction(msg))) return
     setFolderError('')
@@ -339,48 +324,12 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
   return (
     <section className="mt-5 first:mt-0">
       {topSlot && <div className="mb-2.5 border-b border-border/50 pb-2.5">{topSlot}</div>}
-      {!locked && !following && !bulkActionsInGroupHeader && (
-        <div className="mb-2 flex items-center justify-end gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-6 px-2 text-[11px]"
-            disabled={!visibleOptions.length}
-            onClick={() => save(new Set([...selected, ...visibleOptions]))}
-          >
-            全选
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-6 px-2 text-[11px]"
-            disabled={!selected.size}
-            onClick={() => save(new Set())}
-          >
-            全不选
-          </Button>
-        </div>
-      )}
 
-      {/* 线路库选择与新建栏 */}
-      <div className="mb-2.5 flex items-center gap-2" role="group" aria-label="按文件夹筛选航线">
-        <span className="shrink-0 text-[11px] text-muted-foreground">线路库</span>
-        <Select
-          aria-label="选择线路库"
-          className="h-7 flex-1 text-xs"
-          value={effectiveActiveFolder}
-          onValueChange={setActiveFolder}
-          options={[
-            { value: '__all__', label: `全部（${visiblePurposeOptions.length}）` },
-            ...(folders.length > 0
-              ? [{ value: DEFAULT_FOLDER_KEY, label: `默认（${defaultFolderCount}）` }]
-              : []),
-            ...folders.map((fname) => ({
-              value: fname,
-              label: `${fname}（${folderCounts.get(fname) ?? 0}）`,
-            })),
-          ]}
-        />
+      {/* 线路列表标题与新建文件夹栏 */}
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-muted-foreground">
+          {purpose === 'farm' ? '刷闪线路分组' : '巡航线路分组'}（{visiblePurposeOptions.length}）
+        </span>
         {!locked && !readonlyRoutes && (
           <Popover open={newFolderOpen} onOpenChange={setNewFolderOpen}>
             <PopoverTrigger asChild>
@@ -388,9 +337,10 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
                 type="button"
                 title="新建线路库"
                 aria-label="新建线路库"
-                className="inline-flex size-[30px] shrink-0 items-center justify-center rounded-lg border border-dashed border-border/70 text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-dashed border-border/70 px-2 text-[11px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
               >
-                <Plus className="size-4" />
+                <Plus className="size-3.5" />
+                <span>新建文件夹</span>
               </button>
             </PopoverTrigger>
             <PopoverContent align="end" className="w-60 space-y-2 p-2.5">
@@ -644,22 +594,7 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
           )
         }
 
-        if (!shouldGroupByFolders) {
-          if (!visibleOptions.length) {
-            return (
-              <p className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-3 py-4 text-center text-xs text-muted-foreground">
-                {purpose === 'farm' ? '暂无刷闪线路' : '暂无符合筛选条件的线路'}
-              </p>
-            )
-          }
-          return (
-            <div className="flex flex-col gap-1.5" onMouseLeave={() => setHoverRoute(null)}>
-              {visibleOptions.map((id, idx) => renderRouteCard(id, idx, visibleOptions))}
-            </div>
-          )
-        }
-
-        // 存在文件夹时按文件夹分组折叠展示（默认未分组 + 各自定义文件夹）
+        // 始终按文件夹分组折叠展示（默认线路/未分组 + 各自定义文件夹）
         if (!groups.length) {
           return (
             <p className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-3 py-4 text-center text-xs text-muted-foreground">
@@ -673,13 +608,28 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
             {groups.map((grp) => {
               const selectedInGrp = grp.ids.filter((id) => selected.has(id)).length
               const isRenaming = grp.isCustom && renamingFolder === grp.label
+              const isCollapsed = collapsedFolders[grp.key] === true
+              const grpSet = new Set(grp.ids)
               return (
                 <div key={grp.key} className="rounded-xl border border-border/60 bg-muted/15 p-1.5">
                   <div className="flex items-center gap-1 px-1 py-0.5">
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-medium text-foreground">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        !isRenaming &&
+                        setCollapsedFolders((prev) => ({ ...prev, [grp.key]: !prev[grp.key] }))
+                      }
+                      aria-expanded={!isCollapsed}
+                      className="flex min-w-0 flex-1 items-center gap-1 text-left text-xs font-medium text-foreground"
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                      )}
                       <FolderOpen className="size-3.5 shrink-0 text-primary" />
                       {!isRenaming && <span className="truncate">{grp.label}</span>}
-                    </div>
+                    </button>
                     {isRenaming ? (
                       <div className="flex flex-1 items-center gap-1">
                         <Input
@@ -704,14 +654,14 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
                         <span className="shrink-0 rounded bg-muted/80 px-1.5 py-px text-[10px] text-muted-foreground tabular-nums">
                           {selectedInGrp}/{grp.ids.length}
                         </span>
-                        {bulkActionsInGroupHeader && (
+                        {!locked && !following && (
                           <>
                             <Button
                               size="sm"
                               variant="ghost"
                               className="h-6 shrink-0 px-1.5 text-[10px]"
-                              disabled={!visibleOptions.length}
-                              onClick={() => save(new Set([...selected, ...visibleOptions]))}
+                              disabled={!grp.ids.length || selectedInGrp === grp.ids.length}
+                              onClick={() => save(new Set([...selected, ...grp.ids]))}
                             >
                               全选
                             </Button>
@@ -719,8 +669,8 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
                               size="sm"
                               variant="ghost"
                               className="h-6 shrink-0 px-1.5 text-[10px]"
-                              disabled={!selected.size}
-                              onClick={() => save(new Set())}
+                              disabled={selectedInGrp === 0}
+                              onClick={() => save(new Set([...selected].filter((id) => !grpSet.has(id))))}
                             >
                               全不选
                             </Button>
@@ -774,15 +724,17 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
                       </>
                     )}
                   </div>
-                  <div className="mt-1.5 flex flex-col gap-1.5">
-                    {grp.ids.length === 0 ? (
-                      <p className="rounded-lg border border-dashed border-border/50 px-2.5 py-2 text-center text-[11px] text-muted-foreground">
-                        文件夹暂无匹配线路（可在线路右侧点击移动图标加入）
-                      </p>
-                    ) : (
-                      grp.ids.map((id, idx) => renderRouteCard(id, idx, grp.ids))
-                    )}
-                  </div>
+                  {!isCollapsed && (
+                    <div className="mt-1.5 flex flex-col gap-1.5">
+                      {grp.ids.length === 0 ? (
+                        <p className="rounded-lg border border-dashed border-border/50 px-2.5 py-2 text-center text-[11px] text-muted-foreground">
+                          文件夹暂无匹配线路（可在线路右侧点击移动图标加入）
+                        </p>
+                      ) : (
+                        grp.ids.map((id, idx) => renderRouteCard(id, idx, grp.ids))
+                      )}
+                    </div>
+                  )}
                 </div>
               )
             })}

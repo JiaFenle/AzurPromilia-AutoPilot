@@ -17,6 +17,9 @@ MAX_MP3_BYTES = 5 * 1024 * 1024
 _MAX_SETTINGS_BYTES = 4 * ((MAX_MP3_BYTES + 2) // 3) + 4096
 _DEFAULT_FILE = 'sounds/dudu.mp3'
 _DEFAULT_NAME = 'dudu.mp3'
+DEFAULT_REPEAT_COUNT = 3
+MIN_REPEAT_COUNT = 1
+MAX_REPEAT_COUNT = 10
 
 
 class AlarmError(ValueError):
@@ -102,6 +105,7 @@ class _Settings:
     enabled: bool = False
     filename: str | None = None
     audio: bytes | None = None
+    repeat_count: int = DEFAULT_REPEAT_COUNT
 
 
 def _confirmed(item):
@@ -199,14 +203,17 @@ class SpecialKiboAlarm:
             doc = json.loads(data)
             if not isinstance(doc, dict) or doc.get('schema') != 1 or type(doc.get('enabled')) is not bool:
                 raise ValueError('settings schema')
+            raw_repeat = doc.get('repeat_count', DEFAULT_REPEAT_COUNT)
+            if type(raw_repeat) is not int or not (MIN_REPEAT_COUNT <= raw_repeat <= MAX_REPEAT_COUNT):
+                raw_repeat = DEFAULT_REPEAT_COUNT
             custom = doc.get('custom')
             if custom is None:
-                self._settings = _Settings(doc['enabled'])
+                self._settings = _Settings(doc['enabled'], repeat_count=raw_repeat)
             else:
                 name = custom['filename']
                 audio = base64.b64decode(custom['mp3'], validate=True)
                 validate_mp3(name, audio)
-                self._settings = _Settings(doc['enabled'], name, audio)
+                self._settings = _Settings(doc['enabled'], name, audio, repeat_count=raw_repeat)
         except FileNotFoundError:
             self._settings = _Settings()
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -225,7 +232,7 @@ class SpecialKiboAlarm:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', prefix='.special-kibo-alarm-',
                                              dir=self._path.parent, delete=False) as stream:
                 pending = Path(stream.name)
-                json.dump(dict(schema=1, enabled=value.enabled, custom=custom), stream, ensure_ascii=False)
+                json.dump(dict(schema=1, enabled=value.enabled, repeat_count=value.repeat_count, custom=custom), stream, ensure_ascii=False)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(pending, self._path)
@@ -238,6 +245,7 @@ class SpecialKiboAlarm:
 
     def _view(self, settings):
         return dict(ok=True, readonly=self.readonly, enabled=settings.enabled,
+                    repeat_count=settings.repeat_count,
                     filename=settings.filename, default_name=_DEFAULT_NAME)
 
     def read(self):
@@ -258,17 +266,35 @@ class SpecialKiboAlarm:
                     self._pending = False
             return self._view(value)
 
-    def set_enabled(self, enabled):
-        if type(enabled) is not bool:
+    def update(self, *, enabled=None, repeat_count=None):
+        if enabled is None and repeat_count is None:
+            raise AlarmError('请提供要修改的提示音设置。')
+        if enabled is not None and type(enabled) is not bool:
             raise AlarmError('提示音开关无效。')
-        return self._change(lambda current: _Settings(enabled, current.filename, current.audio))
+        if repeat_count is not None:
+            if type(repeat_count) is not int or not (MIN_REPEAT_COUNT <= repeat_count <= MAX_REPEAT_COUNT):
+                raise AlarmError(f'播放次数须为 {MIN_REPEAT_COUNT}～{MAX_REPEAT_COUNT} 的整数。')
+        return self._change(
+            lambda current: _Settings(
+                current.enabled if enabled is None else enabled,
+                current.filename,
+                current.audio,
+                current.repeat_count if repeat_count is None else repeat_count,
+            )
+        )
+
+    def set_enabled(self, enabled):
+        return self.update(enabled=enabled)
+
+    def set_repeat_count(self, repeat_count):
+        return self.update(repeat_count=repeat_count)
 
     def set_sound(self, filename, audio):
         validate_mp3(filename, audio)
-        return self._change(lambda current: _Settings(current.enabled, filename, bytes(audio)))
+        return self._change(lambda current: _Settings(current.enabled, filename, bytes(audio), current.repeat_count))
 
     def reset_sound(self):
-        return self._change(lambda current: _Settings(current.enabled))
+        return self._change(lambda current: _Settings(current.enabled, repeat_count=current.repeat_count))
 
     def armed_at(self):
         with self._lock:
@@ -297,17 +323,28 @@ class SpecialKiboAlarm:
                     return
                 self._pending = False
                 clip = self._settings.audio
+                repeat_count = max(MIN_REPEAT_COUNT, min(MAX_REPEAT_COUNT, int(self._settings.repeat_count)))
             try:
                 if clip is None:
                     path = self._program_root / 'frontend/dist' / _DEFAULT_FILE
                     if not path.is_file():
                         path = self._program_root / 'frontend/public' / _DEFAULT_FILE
-                    self._player(path)
+                    for idx in range(repeat_count):
+                        if self._closed or self.armed_at() is None:
+                            break
+                        if idx > 0:
+                            time.sleep(0.25)
+                        self._player(path)
                 else:
                     with tempfile.TemporaryDirectory(prefix='apap-kibo-alarm-') as directory:
                         path = Path(directory) / 'alarm.mp3'
                         path.write_bytes(clip)
-                        self._player(path)
+                        for idx in range(repeat_count):
+                            if self._closed or self.armed_at() is None:
+                                break
+                            if idx > 0:
+                                time.sleep(0.25)
+                            self._player(path)
             except (OSError, AlarmError) as exc:
                 logging.getLogger(__name__).warning('特殊奇波提示音播放失败：%s', exc)
 

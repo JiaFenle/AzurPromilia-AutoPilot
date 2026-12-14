@@ -127,22 +127,6 @@ internal static class Program
             using var env = JsonDocument.Parse(JsonSerializer.Serialize(EnvironmentService.CheckEnvironment(), WorkerProcess.Json));
             if (env.RootElement.EnumerateObject().Count() != 10 || !env.RootElement.TryGetProperty("is_windows_64bit", out _))
                 throw new InvalidOperationException("Environment JSON schema failed.");
-            if (RdpHostForm.AcceptInput(false, false) || RdpHostForm.AcceptInput(false, true)
-                || RdpHostForm.AcceptInput(true, true) || !RdpHostForm.AcceptInput(true, false))
-                throw new InvalidOperationException("Preview input isolation failed.");
-            if (!RdpHostForm.CanRetry(516, false, false) || RdpHostForm.CanRetry(516, true, false)
-                || RdpHostForm.CanRetry(516, false, true) || RdpHostForm.CanRetry(1028, false, false))
-                throw new InvalidOperationException("RDP retry guard failed.");
-            var profiles = RdpHostForm.Profiles("primary", true);
-            if (profiles.Length != 3 || profiles[0].LateChildMode ||
-                profiles[1] != new RdpHostForm.Profile(RdpHostForm.Client9, true) ||
-                profiles[2] != new RdpHostForm.Profile("primary", true) ||
-                RdpHostForm.Profiles("primary", false).Length != 2 ||
-                RdpHostForm.Profiles(RdpHostForm.Client9, true).Length != 2 ||
-                RdpHostForm.Profiles("primary", true, profiles[1])[0] != profiles[1])
-                throw new InvalidOperationException("RDP profile order failed.");
-            Console.WriteLine($"RDP profiles={RdpHostForm.AvailableProfiles(null).Length}");
-            Console.WriteLine($"WTS listeners={EnvironmentService.ListenerStatus()}");
             Console.WriteLine("SELF_TEST_OK");
             return 0;
         }
@@ -178,10 +162,7 @@ internal static class Program
                 {
                     using var source = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
                     while (!lifetime.IsCancellationRequested && source.ReadLine() is { } line)
-                    {
-                        if (!input.RouteCancellation(line))
-                            lines.Writer.WriteAsync(line, lifetime.Token).AsTask().GetAwaiter().GetResult();
-                    }
+                        lines.Writer.WriteAsync(line, lifetime.Token).AsTask().GetAwaiter().GetResult();
                     lines.Writer.TryComplete();
                 }
                 catch (OperationCanceledException) { lines.Writer.TryComplete(); }

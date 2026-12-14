@@ -943,8 +943,11 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
                 -confidence if finite_number(confidence) else 0, s['ref'])
 
     def same_cycle(a, b):
-        return (a['map_id'] == b['map_id'] and (persistent or (a['cycle_start'] is not None
-                and a['cycle_start'] == b['cycle_start'] and not a['spans_refresh'] and not b['spans_refresh'])))
+        if a['map_id'] != b['map_id'] or a['spans_refresh'] or b['spans_refresh']:
+            return False
+        if a['cycle_start'] is not None and b['cycle_start'] is not None:
+            return a['cycle_start'] == b['cycle_start']
+        return persistent and a['cycle_start'] is None and b['cycle_start'] is None
 
     def candidates(s):
         # Co-located catalog entries are multiple possible species, not distinct identities.
@@ -1065,7 +1068,7 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
     if unplaced and (spawn_sites or len(unplaced) >= 1):
         cycle_buckets = {}
         for s in unplaced:
-            ckey = (s['map_id'], None if persistent else s['cycle_start'], s['spans_refresh'])
+            ckey = (s['map_id'], s['cycle_start'], s['spans_refresh'])
             cycle_buckets.setdefault(ckey, []).append(s)
         remaining_unplaced = []
         for _ckey, bucket in cycle_buckets.items():
@@ -1259,7 +1262,7 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
     # batch, not a swarm of guessed boxes or a claimed single creature identity.
     batches = {}
     for s in unplaced:
-        key = (s['map_id'], s['run_id'], None if persistent else s['cycle_start'], s['spans_refresh'])
+        key = (s['map_id'], s['run_id'], s['cycle_start'], s['spans_refresh'])
         batches.setdefault(key, []).append(s)
     groups.extend(batches.values())
     all_grouped = [(m, None) for m in groups] + voted_groups
@@ -1392,6 +1395,7 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
                 group['suspected'] = True
                 group['suspected_reason'] = 'ray_vote_low_consensus'
         out.append(group)
+    out = _merge_same_site_groups(out, persistent=persistent)
     if not persistent:
         out = _merge_nearby_regional_groups(out, persistent=persistent)
     # 过滤「0 射线且位姿未验证」的未定位孤立噪声：无定位坐标、无多射线投票、无 3D 浮标/测距证据、
@@ -1418,6 +1422,122 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
 
     out = [g for g in out if not _is_zero_ray_unverified(g)]
     return sorted(out, key=lambda s: s['first_seen'] or 0, reverse=True)
+
+
+def _merge_same_site_groups(groups, *, persistent=False):
+    """合并同一刷新周期内落到完全相同目录站点或相同坐标的同类分组（奇波蛋与特殊奇波通用）。
+
+    解决未定位记录经多射线投票指向已确认站点/同坐标时被拆成独立疑似条目的问题：
+    - 合并入主条目并累加观测次数、成员、时间范围与轨迹证据；
+    - 保持已确认状态与精确坐标单调不降级，且不误标为 region_merged（区域合并仅留给不同相邻站点）。
+    """
+    if len(groups) <= 1:
+        return groups
+
+    def _display_pos(g):
+        return xy(g.get('position')) or xy(g.get('estimated_position'))
+
+    def _site_id(g):
+        if g.get('region_merged'):
+            return None
+        sid = g.get('fixed_site_id')
+        if sid:
+            return sid
+        vote = g.get('multi_ray_vote')
+        if isinstance(vote, dict) and not vote.get('region_merged'):
+            return vote.get('site_id')
+        return None
+
+    def _is_confirmed(g):
+        return (
+            xy(g.get('position')) is not None
+            and g.get('position_allowed') is not False
+            and not g.get('suspected')
+            and not g.get('boss_suspect')
+        )
+
+    def _priority(g):
+        return (
+            0 if g.get('position_source') == 'user_confirmed_sidecar' else 1,
+            0 if _is_confirmed(g) else 1,
+            0 if g.get('fixed_site_id') else 1,
+            -int(g.get('observations') or 0),
+            -(float(g.get('last_seen') or 0.0)),
+        )
+
+    ordered = sorted(groups, key=_priority)
+    kept = []
+    for g in ordered:
+        if g.get('classification') == 'unknown_flashing' or g.get('association_blocked') or g.get('region_merged'):
+            kept.append(g)
+            continue
+        sid_g = _site_id(g)
+        pos_g = _display_pos(g)
+        if sid_g is None and pos_g is None:
+            kept.append(g)
+            continue
+        upm = float(g.get('units_per_meter') or 3.2768)
+        co_g = set(g.get('_co_frame_buoy_keys') or ())
+        target = None
+        for base in kept:
+            if base.get('classification') == 'unknown_flashing' or base.get('association_blocked') or base.get('region_merged'):
+                continue
+            if (base.get('map_id') != g.get('map_id')
+                    or base.get('cycle_start') != g.get('cycle_start')
+                    or base.get('spans_refresh') != g.get('spans_refresh')):
+                continue
+            if (base.get('fixed_site_label') and g.get('fixed_site_label')
+                    and base.get('fixed_site_label') != g.get('fixed_site_label')):
+                continue
+            if base.get('position_source') == 'user_confirmed_sidecar' and g.get('position_source') == 'user_confirmed_sidecar':
+                continue
+            co_base = set(base.get('_co_frame_buoy_keys') or ())
+            sid_base = _site_id(base)
+            same_site = bool(sid_base and sid_g and sid_base == sid_g)
+            # 奇波蛋同巢穴最多一颗（与 near_interior 一致），同 site_id 强制合并；其它情况保留同帧双浮标互斥
+            if co_base and co_g and (co_base & co_g) and not (persistent and same_site):
+                continue
+            if not same_site:
+                if sid_base and sid_g and sid_base != sid_g:
+                    continue
+                pos_base = _display_pos(base)
+                if pos_base is None or pos_g is None:
+                    continue
+                if math.hypot(pos_base[0] - pos_g[0], pos_base[1] - pos_g[1]) > 1.0 * upm:
+                    continue
+            target = base
+            break
+        if target is None:
+            kept.append(g)
+            continue
+
+        target['observations'] = int(target.get('observations') or 0) + int(g.get('observations') or 0)
+        target['members'] = list(target.get('members') or ()) + list(g.get('members') or ())
+        target['member_count'] = len(target['members']) or (int(target.get('member_count') or 1) + int(g.get('member_count') or 1))
+        target['anchor_member_count'] = int(target.get('anchor_member_count') or 0) + int(g.get('anchor_member_count') or 0)
+        fs = [v for v in (target.get('first_seen'), g.get('first_seen')) if finite_number(v)]
+        ls = [v for v in (target.get('last_seen'), g.get('last_seen')) if finite_number(v)]
+        if fs:
+            target['first_seen'] = min(fs)
+        if ls:
+            target['last_seen'] = max(ls)
+        if (target.get('evidence_image') or {}).get('status') != 'available' and (g.get('evidence_image') or {}).get('status') == 'available':
+            target['evidence_image'] = g.get('evidence_image')
+            target['evidence_run_id'] = g.get('evidence_run_id')
+            target['evidence_image_kind'] = g.get('evidence_image_kind')
+        if not target.get('world_3d_range') and g.get('world_3d_range'):
+            target['world_3d_range'] = g.get('world_3d_range')
+        target['world_3d_history'] = sorted(
+            list(target.get('world_3d_history') or ()) + list(g.get('world_3d_history') or ()),
+            key=lambda e: float(e.get('t') or 0), reverse=True,
+        )[:64]
+        target['bearing_track'] = sorted(
+            list(target.get('bearing_track') or ()) + list(g.get('bearing_track') or ()),
+            key=lambda e: float(e.get('t') or 0), reverse=True,
+        )[:64]
+        if co_g:
+            target['_co_frame_buoy_keys'] = sorted(set(target.get('_co_frame_buoy_keys') or ()) | co_g)
+    return kept
 
 
 def _merge_nearby_regional_groups(groups, *, persistent=False, radius_m=35.0):
@@ -2117,8 +2237,10 @@ class ViewerData:
                 mstate = store['maps'].setdefault(mid, {'routes': {}})
                 if not isinstance(mstate, dict) or not isinstance(mstate.get('routes'), dict):
                     continue
-                # 仅当该地图当前尚无任何 qs-* 航线时自动补入，不覆盖用户后续编辑或删除
-                if not any(str(k).startswith('qs-') for k in mstate['routes']):
+                deleted = set(mstate.get('deleted_defaults') or [])
+                # 仅当该地图当前尚无任何 qs-* 航线且未被用户主动全部删除时自动补入
+                if (not any(str(k).startswith('qs-') for k in mstate['routes'])
+                        and not any(str(k).startswith('qs-') for k in deleted)):
                     mstate['routes'].update(qs_base)
                     changed = True
             if changed:
@@ -2390,6 +2512,16 @@ class ViewerData:
                     for o in route_items(report.get('observations'))]
         contexts = list(dict.fromkeys(v for v in contexts if isinstance(v, str)))
         run_ok = self._report_run_ok(report)
+        farm_ws = report.get('farm_workstation') if isinstance(report.get('farm_workstation'), dict) else None
+        is_farm = bool(farm_ws)
+        if not is_farm:
+            for key in ('planned_routes', 'route_snapshots', 'routes_completed'):
+                for item in route_items(report.get(key)):
+                    if isinstance(item, dict) and (item.get('farm_profile') is not None or item.get('route_kind') == 'farm'):
+                        is_farm = True
+                        break
+                if is_farm:
+                    break
         maps = {}
         for mid, m in self.maps.items():
             names = self._map_names.get(mid, (mid, m.name))
@@ -2397,6 +2529,7 @@ class ViewerData:
                 continue
             ids = report_route_ids(report, mid)
             maps[mid] = dict(status=report.get('status', ''), route_ids=ids, ok=run_ok,
+                is_farm=is_farm,
                 result=project_result(report, run_id='', map_id=mid, map_name=m.name,
                                       modified=0, route_ids=ids))
         return dict(map_id=report.get('map_id'), contexts=contexts, maps=maps)
@@ -2685,9 +2818,17 @@ class ViewerData:
     def report_index(self, mid):
         runs, modified = self._reports(mid, include_egg_thief=True)
         archived = self.archives.archived(mid)
-        entries = [{'id': p.parent.name, 'modified': modified[p], 'status': d.get('status', ''),
-                    'archived_at': archived.get(p.parent.name, {}).get('archived_at')}
-                   for p, d in runs]
+        m = self.maps[mid]
+        store_routes = list_routes(m, self.route_store).get('routes', [])
+        farm_route_ids = {
+            r['id'] for r in store_routes
+            if isinstance(r, dict) and (r.get('farm_profile') is not None or r.get('route_kind') == 'farm')
+        }
+        entries = [{
+            'id': p.parent.name, 'modified': modified[p], 'status': d.get('status', ''),
+            'run_kind': 'shiny' if (d.get('is_farm') or any(rid in farm_route_ids for rid in d.get('route_ids', []))) else 'patrol',
+            'archived_at': archived.get(p.parent.name, {}).get('archived_at'),
+        } for p, d in runs]
         return {'map_id': mid, 'runs': [r for r in entries if r['archived_at'] is None],
                 'archived_runs': [r for r in entries if r['archived_at'] is not None]}
 
@@ -2717,20 +2858,27 @@ class ViewerData:
             selected = (selected[0], self._read_json(selected[0], {}))
         store_data = list_routes(m, self.route_store)
         store_routes = store_data.get('routes', [])
+        farm_route_ids = {
+            r['id'] for r in store_routes
+            if isinstance(r, dict) and (r.get('farm_profile') is not None or r.get('route_kind') == 'farm')
+        }
+
+        def _run_kind(d):
+            return 'shiny' if (d.get('is_farm') or any(rid in farm_route_ids for rid in d.get('route_ids', []))) else 'patrol'
 
         def _extract_run_summary(d):
             ids = d['route_ids']
             return f"航线 {', '.join(ids[:3])}" if ids else ''
 
         result = {'map_id': mid, 'runs': [{'id': p.parent.name, 'modified': modified[p],
-                  'status': d.get('status', ''), 'ok': d.get('ok'),
+                  'status': d.get('status', ''), 'ok': d.get('ok'), 'run_kind': _run_kind(d),
                   'route_summary': _extract_run_summary(d)} for p, d in runs], 'run_id': None,
                   'planned_route': [], 'trajectory': [], 'sightings': [], 'status': '暂无巡逻记录',
                   'trajectory_note': '实测点之间的连线仅为观测连接，不代表完整运动轨迹。按键脉冲不推算位置。',
                   'route_store': store_data, 'run_route_id': None,
                   **read_planned_routes({}, [])}
         result['archived_runs'] = [{'id': p.parent.name, 'modified': modified[p],
-                                   'status': d.get('status', ''),
+                                   'status': d.get('status', ''), 'run_kind': _run_kind(d),
                                    'archived_at': archived[p.parent.name]['archived_at']}
                                   for p, d in all_runs if p.parent.name in archived]
         result['run_archived'] = bool(selected and selected[0].parent.name in archived)
@@ -2740,7 +2888,8 @@ class ViewerData:
                           stage=report.get('stage', ''), current_target=report.get('current_target'),
                           route_cursor=report.get('route_cursor'), route_source=report.get('route_source'),
                           units_per_meter=report.get('units_per_meter'), run_passed=report.get('run_passed'),
-                          pulse_count=report.get('pulse_count', len(report.get('pulses', []))))
+                          pulse_count=report.get('pulse_count', len(report.get('pulses', []))),
+                          farm_workstation=report.get('farm_workstation') if isinstance(report.get('farm_workstation'), dict) else None)
             result.update(read_planned_routes(report, store_routes, mid))
             result.update(annotate_route_execution(result.get('planned_routes', []), report, mid))
             result['run_ok'] = (

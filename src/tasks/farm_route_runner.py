@@ -333,10 +333,83 @@ def _resolve_buoy_level(raw: Any) -> str:
         return SHINY_BUOY_DEFAULT_LEVEL
 
 
-def _probe_shiny(frame, *, buoy_level: Any = SHINY_BUOY_DEFAULT_LEVEL) -> tuple[bool, float, str]:
-    """纯 3D 浮标刷闪检测：与巡航共用最新 3D 浮标 CNN + 互斥复核策略，不看小地图图标。"""
+SHINY_ACTION_OPTIONS = ("avoid_route", "stop_all", "off")
+SHINY_OCR_GATE_MODES = ("soft", "strict", "off")
+_MM_SPECIAL_CACHE: dict[str, Any] = {"variant": None, "detector": None, "reason": ""}
+
+
+def _resolve_shiny_action(config: dict[str, Any] | None) -> str:
+    """解析刷闪遇闪动作：avoid_route（默认）/ stop_all / off；兼容旧布尔开关。"""
+    cfg = config if isinstance(config, dict) else {}
+    raw = str(cfg.get("刷闪遇闪动作") or "").strip().lower()
+    if raw in SHINY_ACTION_OPTIONS:
+        # 若旧布尔开关被显式关闭且动作未改，则以关闭为准
+        if raw != "off" and cfg.get("刷闪遇闪停机起飞") is False:
+            return "off"
+        return raw
+    if cfg.get("刷闪遇闪停机起飞") is False:
+        return "off"
+    return "avoid_route"
+
+
+def _resolve_ocr_gate_mode(raw: Any) -> str:
+    val = str(raw or "soft").strip().lower()
+    return val if val in SHINY_OCR_GATE_MODES else "soft"
+
+
+def _get_minimap_special_detector():
+    """刷闪小地图三模型（v1 CNN / 新-int8 / 新-fp32）动态热切换检测器。
+
+    跟随用户设置中的模型档位自动切换，无需重启；仅在显式 legacy 回退或权重缺失时禁用。
+    """
+    try:
+        from src.image.actual_special_kibo import (
+            ActualSpecialKiboDetector,
+            get_active_icon_model_variant,
+        )
+        wanted = get_active_icon_model_variant()
+        if _MM_SPECIAL_CACHE["variant"] == wanted and _MM_SPECIAL_CACHE["detector"] is not None:
+            return _MM_SPECIAL_CACHE["detector"]
+        det = ActualSpecialKiboDetector(variant=wanted)
+        if not getattr(det, "cnn_enabled", False):
+            _MM_SPECIAL_CACHE.update(variant=wanted, detector=None, reason=str(det.cnn_status.get("reason") or "非CNN回退"))
+            return None
+        _MM_SPECIAL_CACHE.update(variant=wanted, detector=det, reason="")
+        return det
+    except Exception as exc:
+        _MM_SPECIAL_CACHE.update(variant=None, detector=None, reason=f"{type(exc).__name__}: {exc}")
+        return None
+
+
+def _local_ocr_distance_verify(task, frame, buoy_xy: tuple[float, float] | None) -> tuple[str, int | None, str]:
+    """复用巡航的浮标正下方局部 OCR（2×放大+白字反色增强，仅 ~30ms）。
+
+    返回 (state, distance_m, reason)：state ∈ verified / no_label / ocr_unavailable。
+    """
+    ocr_fn = getattr(task, "ocr", None)
+    if not callable(ocr_fn) or buoy_xy is None:
+        return "ocr_unavailable", None, "no_ocr_or_xy"
+    try:
+        from src.perception.world_range import read_distance_below_buoy
+        dm, _conf, st = read_distance_below_buoy(frame, ocr_fn, buoy_xy, budget_seconds=0.35)
+        if st == "verified" and dm is not None:
+            return "verified", int(dm), ""
+        if st.startswith("ocr_unavailable"):
+            return "ocr_unavailable", None, st
+        return "no_label", None, st
+    except Exception as exc:
+        return "ocr_unavailable", None, f"{type(exc).__name__}: {exc}"
+
+
+def _probe_shiny(
+    frame,
+    *,
+    buoy_level: Any = SHINY_BUOY_DEFAULT_LEVEL,
+    minimap_channel: bool = False,
+) -> tuple[bool, float, str, tuple[float, float] | None, bool, bool, str]:
+    """刷闪双通道检测：3D 特殊奇波浮标（含精确中心坐标）+ 可选小地图三模型通道（仅裁切圆盘 ~6–9ms）。"""
     if frame is None or getattr(frame, "ndim", 0) != 3:
-        return False, 0.0, ""
+        return False, 0.0, "", None, False, False, ""
     cfg = SHINY_BUOY_LEVELS.get(_resolve_buoy_level(buoy_level), SHINY_BUOY_LEVELS[SHINY_BUOY_DEFAULT_LEVEL])
     ov = None
     ov_on = False
@@ -350,6 +423,7 @@ def _probe_shiny(frame, *, buoy_level: Any = SHINY_BUOY_DEFAULT_LEVEL) -> tuple[
     buoy_boxes = []
     matched = False
     best_score = 0.0
+    best_xy: tuple[float, float] | None = None
     detail = ""
     try:
         from src.image.minimap_special_icon import (
@@ -364,8 +438,6 @@ def _probe_shiny(frame, *, buoy_level: Any = SHINY_BUOY_DEFAULT_LEVEL) -> tuple[
             min_margin=float(cfg["min_margin"]),
             min_template_score=float(cfg["min_template_score"]),
         )
-        # 四分类模型（3D 浮标 CNN / 新-int8 / 新-fp32）激活时 detect_world_marker 已完成四分类互斥，
-        # 仅在纯模板回退模式下额外调用双模板互斥复核，避免对同一候选重复跑两遍模型。
         need_extra_kind_check = not world_buoy_has_active_model()
         for hit in hits:
             center = hit[0]
@@ -374,8 +446,8 @@ def _probe_shiny(frame, *, buoy_level: Any = SHINY_BUOY_DEFAULT_LEVEL) -> tuple[
                 frame, center, "special", min_confidence=float(cfg["min_confidence"]),
             ):
                 continue
+            cx, cy = float(center[0]), float(center[1])
             if ov_on:
-                cx, cy = float(center[0]), float(center[1])
                 buoy_boxes.append(
                     OverlayBox(
                         cx - 24.0,
@@ -388,6 +460,7 @@ def _probe_shiny(frame, *, buoy_level: Any = SHINY_BUOY_DEFAULT_LEVEL) -> tuple[
                 )
             if score > best_score:
                 best_score = score
+                best_xy = (cx, cy)
                 matched = True
                 detail = f"3D 特殊奇波浮标命中（档位={cfg['label']}，score={score:.2f}）"
     except Exception:
@@ -397,7 +470,28 @@ def _probe_shiny(frame, *, buoy_level: Any = SHINY_BUOY_DEFAULT_LEVEL) -> tuple[
             ov.update_layer("world_buoy", buoy_boxes)
         except Exception:
             pass
-    return matched, best_score, detail
+
+    mm_matched = False
+    mm_edge_clamped = False
+    mm_detail = ""
+    if minimap_channel:
+        try:
+            mm_det = _get_minimap_special_detector()
+            if mm_det is not None:
+                obs = mm_det.detect(frame, world_visible=True)
+                if obs:
+                    best_obs = max(obs, key=lambda o: float(getattr(o, "confidence", 0.0)))
+                    mm_matched = True
+                    mm_edge_clamped = bool(getattr(best_obs, "edge_clamped", False))
+                    mm_conf = float(getattr(best_obs, "confidence", 0.0))
+                    mm_variant = str(getattr(mm_det, "variant", "") or "cnn")
+                    mm_detail = (
+                        f"小地图特殊奇波命中（模型={mm_variant}，conf={mm_conf:.2f}"
+                        f"{'，贴边' if mm_edge_clamped else ''}）"
+                    )
+        except Exception:
+            pass
+    return matched, best_score, detail, best_xy, mm_matched, mm_edge_clamped, mm_detail
 
 
 def _ensure_dismounted(task, flight, frame) -> None:
@@ -826,7 +920,10 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
     world_guard = getattr(task, "_patrol_world_guard", None)
 
     localizer = _build_localizer_for_farm(task, rid, mid)
-    stop_on_shiny = bool(task.config.get("刷闪遇闪停机起飞", True))
+    shiny_action = _resolve_shiny_action(task.config)
+    stop_on_shiny = (shiny_action != "off")
+    mm_channel_on = stop_on_shiny
+    ocr_gate_mode = _resolve_ocr_gate_mode(task.config.get("刷闪OCR距离复核", "soft"))
     buoy_level = _resolve_buoy_level(task.config.get("刷闪浮标识别档位", SHINY_BUOY_DEFAULT_LEVEL))
     buoy_level_cfg = SHINY_BUOY_LEVELS[buoy_level]
     if purpose == "shiny" and stop_on_shiny:
@@ -835,12 +932,20 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             has_buoy_cnn = _get_world_buoy_cnn() is not None
         except Exception:
             has_buoy_cnn = False
+        mm_det_init = _get_minimap_special_detector() if mm_channel_on else None
+        mm_status_txt = (
+            f"开启({getattr(mm_det_init, 'variant', 'cnn')})"
+            if mm_det_init is not None
+            else ("已开启但未加载CNN" if mm_channel_on else "关闭")
+        )
+        action_txt = "仅回避本线" if shiny_action == "avoid_route" else "停全部任务"
         task.log_info(
-            f"[刷闪] 已启用 3D 浮标遇闪停机保护（识别档位：{buoy_level_cfg['label']}，"
-            f"仅检测 3D 浮标不看小地图，模型={'world_buoy_cnn' if has_buoy_cnn else '模板回退'}）"
+            f"[刷闪] 已启用遇闪保护（动作={action_txt}，3D档位={buoy_level_cfg['label']}，"
+            f"3D模型={'world_buoy_cnn' if has_buoy_cnn else '模板回退'}，"
+            f"小地图通道={mm_status_txt}，局部OCR距离门={ocr_gate_mode}）"
         )
     elif purpose == "shiny" and not stop_on_shiny:
-        task.log_info("[刷闪] 已关闭「遇特殊奇波停机起飞」开关，本轮仅执行巡逻与战斗，不触发遇闪停机起飞")
+        task.log_info("[刷闪] 遇闪动作已设为「关闭遇闪停机」（纯刷怪模式），跳过全部遇闪视觉检测")
     task.log_info(
         f"[刷闪全局配置] 排轴={'智能滚键盘' if smart_mash else '普通排轴'}（{rotation_name}）"
         f" | 强制实时A*={'开启（所有节点强制走A*）' if force_realtime_astar else '关闭（按单节点勾选）'}"
@@ -1598,8 +1703,15 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             task.log_info(f"【遇闪回城】传送回「{tp_name}」失败：{type(exc).__name__}: {exc}")
             return False, tp_name
 
-    def _handle_shiny_hit(level: str, detail: str, frame=None) -> str | None:
-        # 严格要求达到「已确认（confirmed）」级别才停手截图、报警并传回起点停机
+    def _handle_shiny_hit(
+        level: str,
+        detail: str,
+        frame=None,
+        *,
+        channel: str = "buoy3d",
+        ocr_distance_m: int | None = None,
+    ) -> str | None:
+        # 严格要求达到「已确认（confirmed）」级别才停手截图、报警并执行回避或回城停机
         if level != "confirmed":
             return None
         hit_frame = frame if frame is not None else _grab_world()
@@ -1615,10 +1727,17 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 ex.mouse_up(key="left")
         except Exception:
             pass
-        _set_farm_state("遇闪命中 · 正在传回起点停机")
+        has_other_routes = bool(getattr(task, "_shiny_has_other_routes", False))
+        do_avoid_only = (shiny_action == "avoid_route" and has_other_routes)
         _play_shiny_chime(task)
-        tp_ok, tp_name = _teleport_back_to_route_start()
-        setattr(task, "_shiny_stop_all", True)
+        if do_avoid_only:
+            _set_farm_state("遇闪命中 · 回避本线切换下一线")
+            tp_ok, tp_name = False, ""
+            report["shiny_avoided"] = True
+        else:
+            _set_farm_state("遇闪命中 · 正在传回起点停机")
+            tp_ok, tp_name = _teleport_back_to_route_start()
+            setattr(task, "_shiny_stop_all", True)
         route_name = str(getattr(planned, "name", "") or fp.get("route_name") or rid or "刷闪线路")
         elapsed_now = max(0.0, time.perf_counter() - started)
         saved_rec = None
@@ -1638,57 +1757,155 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 stations_done=rounds_done * max(1, zone_count),
                 tp_name=tp_name,
                 tp_return_ok=tp_ok,
+                channel=channel,
+                ocr_distance_m=ocr_distance_m,
+                action="avoid_route" if do_avoid_only else "stop_all",
             )
         except Exception as exc:
             task.log_info(f"【刷闪记录】保存遇闪截图/历史失败：{type(exc).__name__}: {exc}")
 
-        _set_farm_state("遇闪命中 · 已传回起点停机" if tp_ok else "遇闪命中 · 已截图停机")
-        if tp_ok:
+        if do_avoid_only:
+            _set_farm_state("遇闪命中 · 已回避本线")
             task.log_info(
-                f"【刷闪命中】{detail}！已截图记录位置 ({hit_pos[0]:.1f}, {hit_pos[1]:.1f}) 并传送回「{tp_name}」，停止任务",
+                f"【刷闪命中·回避本线】{detail}！已截图记录位置 ({hit_pos[0]:.1f}, {hit_pos[1]:.1f})，跳过本线并切换其余未遇闪线路",
                 notify=True,
             )
         else:
-            task.log_info(
-                f"【刷闪命中】{detail}！已截图记录位置 ({hit_pos[0]:.1f}, {hit_pos[1]:.1f}) 并停止任务（回城传送未完成，请手动接管）",
-                notify=True,
-            )
+            _set_farm_state("遇闪命中 · 已传回起点停机" if tp_ok else "遇闪命中 · 已截图停机")
+            reason_tail = "（单线/末线已无其余可回避线路）" if shiny_action == "avoid_route" else ""
+            if tp_ok:
+                task.log_info(
+                    f"【刷闪命中】{detail}！已截图记录位置 ({hit_pos[0]:.1f}, {hit_pos[1]:.1f}) 并传送回「{tp_name}」，停止任务{reason_tail}",
+                    notify=True,
+                )
+            else:
+                task.log_info(
+                    f"【刷闪命中】{detail}！已截图记录位置 ({hit_pos[0]:.1f}, {hit_pos[1]:.1f}) 并停止任务（回城传送未完成，请手动接管）{reason_tail}",
+                    notify=True,
+                )
         report["shiny_hit"] = {
             "level": "confirmed",
+            "channel": channel,
+            "ocr_distance_m": ocr_distance_m,
+            "action": "avoid_route" if do_avoid_only else "stop_all",
             "detail": detail,
             "position": list(hit_pos),
             "tp_return_ok": tp_ok,
             "tp_name": tp_name,
             "history_id": saved_rec.get("id") if isinstance(saved_rec, dict) else None,
         }
-        return "stop"
+        return "avoid" if do_avoid_only else "stop"
 
-    shiny_streak: dict[str, Any] = {"hits": []}
+    shiny_streak: dict[str, Any] = {
+        "buoy_hits": [],   # list[tuple[float, tuple[float, float] | None, bool]] -> (ts, xy, from_yolo)
+        "mm_hits": [],     # list[tuple[float, bool]] -> (ts, edge_clamped)
+        "ocr_extended": False,
+    }
     shiny_triggered_flag = False
     SHINY_WINDOW_S = 4.0
 
-    def _consume_shiny_probe(matched: bool, detail: str, frame, *, now_s: float | None = None) -> bool:
+    def _consume_shiny_probe(
+        matched: bool,
+        detail: str,
+        frame,
+        *,
+        now_s: float | None = None,
+        buoy_xy: tuple[float, float] | None = None,
+        from_yolo: bool = False,
+        mm_matched: bool = False,
+        mm_edge_clamped: bool = False,
+        mm_detail: str = "",
+    ) -> bool:
         nonlocal shiny_triggered_flag
         if shiny_triggered_flag:
             return True
         if purpose != "shiny" or not stop_on_shiny:
             return False
         t_now = time.perf_counter() if now_s is None else float(now_s)
-        # 4 秒滑动时间窗累计：容忍游戏卡帧、特效遮挡与浮标闪烁导致的短时漏检，
-        # 只要最近 4 秒内累计命中达到帧数门限且首尾跨度达到时长门限即确认停机。
-        hits: list[float] = [ts for ts in shiny_streak["hits"] if (t_now - ts) <= SHINY_WINDOW_S]
-        if not matched:
-            shiny_streak["hits"] = hits
-            return False
-        hits.append(t_now)
-        shiny_streak["hits"] = hits
+        # 4 秒双通道独立滑动时间窗 + 双通道交叉互证：
+        # 1) 3D 浮标（含 YOLO 补位）与小地图三模型各自维护 4 秒滑动窗，抗卡帧/战斗特效闪烁；
+        # 2) 若 4 秒内 3D 与小地图双通道均有 ≥2 帧命中（跨度 ≥0.4s），强互证直接确认不漏报；
+        # 3) 仅 3D 单通道达标时，走巡航同款「浮标正下方局部 OCR」（~30ms，YOLO 复核命中免拦截）；
+        # 4) 仅小地图单通道达标时，采用更严格门限（+2 帧，跨度 ≥1.3s，贴边再 +1 帧）防误报。
+        buoy_hits = [row for row in shiny_streak["buoy_hits"] if (t_now - row[0]) <= SHINY_WINDOW_S]
+        mm_hits = [row for row in shiny_streak["mm_hits"] if (t_now - row[0]) <= SHINY_WINDOW_S]
+        if matched:
+            buoy_hits.append((t_now, buoy_xy, bool(from_yolo)))
+        if mm_matched:
+            mm_hits.append((t_now, bool(mm_edge_clamped)))
+        shiny_streak["buoy_hits"] = buoy_hits
+        shiny_streak["mm_hits"] = mm_hits
+
         min_frames = int(buoy_level_cfg["min_frames"])
         min_span_s = float(buoy_level_cfg["min_span_s"])
-        if len(hits) >= min_frames and (hits[-1] - hits[0]) >= min_span_s:
-            shiny_streak["hits"] = []
-            if _handle_shiny_hit("confirmed", detail, frame=frame) == "stop":
+
+        # (A) 双通道交叉互证：3D 浮标与小地图 4 秒内均 ≥2 帧命中，且任一通道跨度 ≥0.4s -> 快速确认
+        if len(buoy_hits) >= 2 and len(mm_hits) >= 2:
+            b_span = buoy_hits[-1][0] - buoy_hits[0][0]
+            m_span = mm_hits[-1][0] - mm_hits[0][0]
+            if max(b_span, m_span) >= 0.40:
+                latest_xy = next((row[1] for row in reversed(buoy_hits) if row[1] is not None), buoy_xy)
+                ocr_dm = None
+                if ocr_gate_mode != "off" and latest_xy is not None:
+                    st, dm, _ = _local_ocr_distance_verify(task, frame, latest_xy)
+                    if st == "verified" and dm is not None:
+                        ocr_dm = dm
+                dual_detail = f"双通道互证命中（3D {len(buoy_hits)}帧 + 小地图 {len(mm_hits)}帧）"
+                if ocr_dm is not None:
+                    dual_detail += f"，局部OCR距离 {ocr_dm}m"
+                shiny_streak["buoy_hits"] = []
+                shiny_streak["mm_hits"] = []
+                shiny_streak["ocr_extended"] = False
+                if _handle_shiny_hit("confirmed", dual_detail, frame=frame, channel="dual", ocr_distance_m=ocr_dm) in ("stop", "avoid"):
+                    shiny_triggered_flag = True
+                    return True
+
+        # (B) 3D 浮标单通道达标（含 YOLO 补位）
+        if len(buoy_hits) >= min_frames and (buoy_hits[-1][0] - buoy_hits[0][0]) >= min_span_s:
+            yolo_corroborated = any(row[2] for row in buoy_hits)
+            latest_xy = next((row[1] for row in reversed(buoy_hits) if row[1] is not None), buoy_xy)
+            ocr_dm = None
+            final_detail = detail or "3D 特殊奇波浮标命中"
+            if ocr_gate_mode != "off" and latest_xy is not None:
+                st, dm, reason = _local_ocr_distance_verify(task, frame, latest_xy)
+                if st == "verified" and dm is not None:
+                    ocr_dm = dm
+                    final_detail = f"{final_detail}，局部OCR距离 {ocr_dm}m"
+                elif st == "no_label" and not yolo_corroborated:
+                    if ocr_gate_mode == "strict":
+                        task.log_info(f"[刷闪] 3D 浮标达标但局部 OCR 未读到距离（严格模式，{reason}），重置窗口继续巡逻")
+                        shiny_streak["buoy_hits"] = []
+                        return False
+                    if not shiny_streak["ocr_extended"]:
+                        shiny_streak["ocr_extended"] = True
+                        shiny_streak["buoy_hits"] = buoy_hits[-max(1, min_frames - 2):]
+                        task.log_info("[刷闪] 3D 浮标达标但局部 OCR 首轮未读到距离（软复核），延长一轮确认")
+                        return False
+            shiny_streak["buoy_hits"] = []
+            shiny_streak["mm_hits"] = []
+            shiny_streak["ocr_extended"] = False
+            ch = "yolo" if yolo_corroborated else "buoy3d"
+            if _handle_shiny_hit("confirmed", final_detail, frame=frame, channel=ch, ocr_distance_m=ocr_dm) in ("stop", "avoid"):
                 shiny_triggered_flag = True
                 return True
+
+        # (C) 小地图单通道独立达标（更严门限：比 3D 多 2 帧、跨度 ≥1.3s，贴边再 +1 帧）
+        if mm_channel_on and mm_hits:
+            any_edge = any(row[1] for row in mm_hits)
+            mm_min_frames = min_frames + 2 + (1 if any_edge else 0)
+            mm_min_span_s = max(min_span_s + 0.30, 1.30)
+            if len(mm_hits) >= mm_min_frames and (mm_hits[-1][0] - mm_hits[0][0]) >= mm_min_span_s:
+                shiny_streak["buoy_hits"] = []
+                shiny_streak["mm_hits"] = []
+                shiny_streak["ocr_extended"] = False
+                if _handle_shiny_hit(
+                    "confirmed",
+                    mm_detail or f"小地图特殊奇波持续命中（{len(mm_hits)}帧）",
+                    frame=frame,
+                    channel="minimap",
+                ) in ("stop", "avoid"):
+                    shiny_triggered_flag = True
+                    return True
         return False
 
     def _check_shiny_stop(frame) -> bool:
@@ -1706,7 +1923,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
 
     class _FarmAsyncPerception:
         """单槽覆盖式后台识别线程（复用巡航 LatestWorker 架构）：
-        - 巡逻/赶路期与战斗期均异步执行 3D 特殊奇波浮标检测（以及可选 YOLO 增强兜底），主线程零阻塞；
+        - 巡逻/赶路期与战斗期均异步执行 3D 特殊奇波浮标 + 小地图三模型双通道检测（以及独立 YOLO 增强兜底）；
         - 携带采帧时间戳，超过 0.55s 的陈旧遇闪结果自动丢弃，避免切阶段或退战后的残留误触发；
         - 进战、切点、脱困或停止时通过 invalidate() 递增 generation 立刻作废旧帧索敌结果。
         """
@@ -1760,7 +1977,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         frame,
                         purple_cand_count=int(diag.get("purple_count", 0) or 0),
                         borderline_or_hit=bool(diag.get("borderline", False)),
-                        min_confidence=float(buoy_level_cfg["min_conf"]),
+                        min_confidence=float(buoy_level_cfg["min_confidence"]),
                         min_margin=float(buoy_level_cfg["min_margin"]),
                         capture_ts=ts,
                     )
@@ -1775,8 +1992,10 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 shiny_res = None
                 combat_res = None
                 if want_shiny:
-                    m, _sc, det_s = _probe_shiny(frame, buoy_level=buoy_level)
-                    shiny_res = (bool(m), str(det_s), frame, ts)
+                    m, _sc, det_s, b_xy, mm_m, mm_edge, mm_det_s = _probe_shiny(
+                        frame, buoy_level=buoy_level, minimap_channel=mm_channel_on,
+                    )
+                    shiny_res = (bool(m), str(det_s), b_xy, bool(mm_m), bool(mm_edge), str(mm_det_s), frame, ts)
                 if want_combat:
                     if combat_light_lockon_only:
                         from src.perception.combat_target import detect_lockon_star
@@ -1812,8 +2031,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     y_hits, y_ts, y_frame = y_polled
                     if y_hits:
                         best_xy, best_sc = max(y_hits, key=lambda item: float(item[1]))
-                        y_detail = f"yolo+v4_buoy({best_xy[0]:.0f},{best_xy[1]:.0f},conf={float(best_sc):.3f})"
-                        shiny_stop = _consume_shiny_probe(True, y_detail, y_frame, now_s=y_ts)
+                        y_xy = (float(best_xy[0]), float(best_xy[1]))
+                        y_detail = f"YOLO+3D浮标复核命中({y_xy[0]:.0f},{y_xy[1]:.0f},conf={float(best_sc):.3f})"
+                        shiny_stop = _consume_shiny_probe(
+                            True, y_detail, y_frame, now_s=y_ts, buoy_xy=y_xy, from_yolo=True,
+                        )
                         if shiny_stop:
                             return True, False, None
             try:
@@ -1825,9 +2047,12 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             self.last_bg_ms = float(res.get("elapsed_ms", 0.0) or 0.0)
             sh = res.get("shiny")
             if sh is not None:
-                m, det_s, f_ref, ts_s = sh
+                m, det_s, b_xy, mm_m, mm_edge, mm_det_s, f_ref, ts_s = sh
                 if (time.perf_counter() - float(ts_s)) <= 0.55:
-                    shiny_stop = _consume_shiny_probe(m, det_s, f_ref, now_s=ts_s)
+                    shiny_stop = _consume_shiny_probe(
+                        m, det_s, f_ref, now_s=ts_s, buoy_xy=b_xy,
+                        mm_matched=mm_m, mm_edge_clamped=mm_edge, mm_detail=mm_det_s,
+                    )
             if shiny_stop:
                 return True, False, None
             if res.get("has_combat") and int(res.get("gen", -1)) == self._generation:
@@ -3322,10 +3547,22 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     continue
                 d_chk = _detect_combat_here(f_chk)
                 if d_chk is None or not (d_chk.get("locked") or d_chk.get("in_combat")):
-                    # 未检测到目标时立刻停步，绝不按着 W 盲冲往围栏边缘跑；连续 3 帧看不到再判脱锁退出
+                    # 未检测到目标时立刻停步，绝不按着 W 盲冲往围栏边缘跑；连续 3 帧看不到时先补 1-2 下平 A 试探（防怪贴脸绕出屏幕外）
                     _stop_walking()
                     app_miss_streak += 1
                     if app_miss_streak >= 3:
+                        if still_locked_local and _alive() and not _outside_fence(extra_m=8.0 if seen_hp_local else 3.5):
+                            for probe_idx in range(2):
+                                _dispatch_lmb(task, screen_guard=world_guard)
+                                time.sleep(0.18)
+                                if not _alive() or _outside_fence(extra_m=8.0 if seen_hp_local else 3.5):
+                                    break
+                                f_probe = _grab_world()
+                                if f_probe is not None:
+                                    _update_pose(f_probe)
+                                    d_probe = _detect_combat_here(f_probe)
+                                    if d_probe is not None and d_probe.get("in_combat"):
+                                        return True, True, last_in_ellipse_local, True
                         return False, seen_hp_local, last_in_ellipse_local, False
                     continue
                 app_miss_streak = 0
@@ -4214,6 +4451,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         flight.release_all()
         task._farm_pit_escape_active = False
 
+    shiny_avoided = bool(report.get("shiny_avoided", False))
+    shiny_stop_all_flag = bool(shiny_stopped and not shiny_avoided)
     report["farm_workstation"] = {
         "purpose": purpose,
         "rotation_name": rotation_name,
@@ -4221,14 +4460,16 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         "rounds_done": rounds_done,
         "fights": fights,
         "actions_executed": actions_executed,
-        "shiny_stopped": shiny_stopped,
+        "shiny_stopped": shiny_stop_all_flag,
+        "shiny_avoided": shiny_avoided,
         "route_failed": route_failed,
         "route_fail_reason": route_fail_reason,
         "elapsed_seconds": round(time.perf_counter() - started, 1),
     }
     return {
         "status": status,
-        "shiny_stopped": shiny_stopped,
+        "shiny_stopped": shiny_stop_all_flag,
+        "shiny_avoided": shiny_avoided,
         "route_failed": route_failed,
         "route_fail_reason": route_fail_reason,
         "pulses": getattr(task, "_patrol_run_pulses", 0),

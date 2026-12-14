@@ -19,6 +19,8 @@ const behaviorOptions = [
   ['auto_launch_game', '连接子会话后自动打开游戏'],
   ['suppress_startup_apps', '子会话登录时屏蔽开机自启软件'],
   ['logoff_on_exit', '关闭 APAP 时自动注销子会话'],
+  ['gamepad_guard', '手柄输入穿透熔断（检测到手柄活动时自动暂停并弹出只读画面）'],
+  ['hidden_error_guard', '隐藏画面异常停机保护（隐藏态异常停机时自动弹出只读画面并提醒）'],
 ] as const
 
 const checks = [
@@ -63,7 +65,7 @@ function BehaviorConfig({ status, disabled }: { status: ChildSessionStatus; disa
         {behaviorOptions.map(([key, label]) => (
           <label key={key} className="flex items-center justify-between gap-3 py-2.5 text-sm">
             {label}
-            <Switch checked={config[key]} disabled={disabled}
+            <Switch checked={Boolean(config[key] ?? true)} disabled={disabled}
               onCheckedChange={(checked) => save.mutate({ [key]: checked })} />
           </label>
         ))}
@@ -107,7 +109,7 @@ export function ChildSessionPanel({ locked }: { locked: boolean }) {
           </div>
           <div>
             <dt className="font-medium">后台子会话（单引擎隔离）</dt>
-            <dd className="text-muted-foreground">主会话仅保留控制界面，不加载 OCR。子会话独占后端引擎与游戏，切屏保护可降低切换桌面时卡死的风险。</dd>
+            <dd className="text-muted-foreground">主会话仅保留控制界面，不加载 OCR。子会话独占后端引擎与游戏，切屏保护可降低切换桌面时卡死的风险。注意：Windows 子会话仅隔离键鼠焦点，无法隔离物理/虚拟手柄输入，挂机期间请勿在主桌面使用手柄。</dd>
           </div>
         </dl>
         {status && <ChildSessionMode status={status} disabled={disabled} />}

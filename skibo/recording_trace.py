@@ -17,6 +17,8 @@ from skibo.recording_input_track import build_track
 MODES = ('连续跳跃', '长按跳跃')
 HORIZONTAL = ('W', 'A', 'S', 'D')
 VERTICAL = ('Space', 'Ctrl')
+COMBAT_KEYS = ('1', '2', '3', 'Q', 'E', 'R', 'LMB')
+LMB_HOLD_THRESHOLD_S = 0.35
 MAX_TIME = 1800.
 MAX_POINTS = 4096
 MAX_INTERVALS = 2048
@@ -31,7 +33,10 @@ class FullTrace(Exception):
 
 def idle():
     return dict(session_id=None, route_id=None, map_id=None, status='idle', stage='未录制', elapsed=0., seq=0,
-                points=[], heading=None, actions=[], issues=[], takeoff_mode='')
+                points=[], heading=None, actions=[], issues=[], takeoff_mode='',
+                locomotion='unknown', localizer_backend='',
+                gather_count=0, combat_count=0, gap_count=0,
+                locomotion_counts={'foot': 0, 'mount': 0, 'air': 0})
 
 
 def _clean_gather_waypoints(rows, *, min_spacing: float = 12.0, rdp_tol: float = 6.5):
@@ -258,6 +263,13 @@ class Trace:
         self.first_control = math.inf
         self.early_control = False
         self.relative_ok = None
+        # Phase 1 扩展：三态移动、实测定位后端、战斗/刷闪事件与缺口计数。
+        self.locomotion: str = 'unknown'
+        self.localizer_backend: str = ''
+        self.locomotion_changes: list[tuple[float, str]] = []
+        self.combat_events: list[dict] = []
+        self.open_combat: dict[str, tuple[float, float | None, float | None, int]] = {}
+        self.gap_count: int = 0
 
     def _origin_stage(self):
         origin = self.origin_window.origin
@@ -305,14 +317,36 @@ class Trace:
             if len(self.intervals) >= MAX_INTERVALS:
                 raise FullTrace
 
+    def _flush_combat(self, t: float):
+        if not self.open_combat:
+            return
+        for k, (start_t, px, py, seg) in list(self.open_combat.items()):
+            self.open_combat.pop(k, None)
+            dur = max(0.0, t - start_t)
+            if len(self.combat_events) < MAX_INTERVALS:
+                if k == 'LMB':
+                    token = 'lmb_hold' if dur >= LMB_HOLD_THRESHOLD_S else 'lmb'
+                else:
+                    token = k.lower()
+                self.combat_events.append(dict(
+                    t=start_t, end=max(start_t, t), duration=round(dur, 4),
+                    key=k, token=token, x=px, y=py, segment=seg,
+                ))
+                self.seq += 1
+
     def gap(self, why):
         if self.live_segment:
             self.live_segment = False
+            self.gap_count += 1
             self._end_group('h', self.last_key, False)
             self._end_group('v', self.last_key, False)
             self._end_group('sprint', self.last_key, False)
             self._end_group('dismount', self.last_key, False)
             self._end_group('gather', self.last_key, True)
+            if math.isfinite(self.last_key):
+                self._flush_combat(self.last_key)
+            else:
+                self.open_combat.clear()
             self.segment += 1
             self.seq += 1
         self.heading = None
@@ -324,7 +358,7 @@ class Trace:
         self.relative_ok = None
         self._stage(why)
 
-    def frame(self, stamp, pos, heading, flight, *, anchor=False):
+    def frame(self, stamp, pos, heading, flight, *, anchor=False, locomotion='', localizer_backend=''):
         t = stamp - self.origin
         if not math.isfinite(t) or t < 0 or t <= self.frame_at:
             return
@@ -348,7 +382,19 @@ class Trace:
             self.world_at = t
             self.note_flight(t, flight)
         self.heading = float(heading) if heading is not None and math.isfinite(heading) else None
-        self.points.append(dict(x=float(pos[0]), y=float(pos[1]), t=t, segment=self.segment, heading=self.heading))
+        loco = locomotion if locomotion in ('foot', 'mount', 'air') else (
+            'air' if flight == 'airborne' else ('foot' if flight == 'ground' else self.locomotion)
+        )
+        if loco in ('foot', 'mount', 'air') and loco != self.locomotion:
+            self.locomotion = loco
+            if len(self.locomotion_changes) < MAX_CHANGES:
+                self.locomotion_changes.append((t, loco))
+        if localizer_backend:
+            self.localizer_backend = str(localizer_backend)
+        pt = dict(x=float(pos[0]), y=float(pos[1]), t=t, segment=self.segment, heading=self.heading)
+        if loco in ('foot', 'mount', 'air'):
+            pt['locomotion'] = loco
+        self.points.append(pt)
         if self.first_control == math.inf:
             self.origin_window.observe(len(self.points)-1, dict(self.points[-1], phase={'airborne':'air', 'ground':'ground'}.get(flight)))
         self._origin_stage()
@@ -390,6 +436,25 @@ class Trace:
             self._end_group(group, t, True)
             if combo:
                 self.open[group] = combo, t
+        # 独立记录战斗 / 刷闪按键（1/2/3/Q/E/R/LMB），锚定最近实测坐标，绝不截断移动/升降组。
+        cur_combat = {k for k in COMBAT_KEYS if k in keys}
+        last_pt = self.points[-1] if self.points else None
+        cur_x = float(last_pt['x']) if last_pt is not None else None
+        cur_y = float(last_pt['y']) if last_pt is not None else None
+        for k in list(self.open_combat):
+            if k not in cur_combat:
+                start_t, px, py, seg = self.open_combat.pop(k)
+                dur = max(0.0, t - start_t)
+                if len(self.combat_events) < MAX_INTERVALS:
+                    token = ('lmb_hold' if dur >= LMB_HOLD_THRESHOLD_S else 'lmb') if k == 'LMB' else k.lower()
+                    self.combat_events.append(dict(
+                        t=start_t, end=t, duration=round(dur, 4),
+                        key=k, token=token, x=px, y=py, segment=seg,
+                    ))
+                    self.seq += 1
+        for k in cur_combat:
+            if k not in self.open_combat:
+                self.open_combat[k] = (t, cur_x, cur_y, self.segment)
 
     def turns(self, packets):
         if packets is None:
@@ -556,10 +621,20 @@ class Trace:
         return out
 
     def snapshot(self, now):
+        actions = self.actions()
+        loco_counts = {'foot': 0, 'mount': 0, 'air': 0}
+        for pt in self.points:
+            m = pt.get('locomotion')
+            if m in loco_counts:
+                loco_counts[m] += 1
+        gather_count = sum(1 for a in actions if a.get('kind') == 'gather')
         return dict(session_id=self.id, route_id=self.route_id, map_id=self.map_id, takeoff_mode=self.mode,
                     status='stopped' if self.end is not None else 'recording', stage=self.stage,
                     elapsed=max(0., (self.end if self.end is not None else now)-self.origin), seq=self.seq,
-                    heading=self.heading, points=deepcopy(self.points), actions=self.actions(), issues=self.issues[:])
+                    heading=self.heading, points=deepcopy(self.points), actions=actions, issues=self.issues[:],
+                    locomotion=self.locomotion, localizer_backend=self.localizer_backend,
+                    gather_count=gather_count, combat_count=len(self.combat_events),
+                    gap_count=self.gap_count, locomotion_counts=loco_counts)
 
     def draft(self, segment, world):
         """兼容选段草稿；和整条草稿共用位置抽稀与升降复核逻辑。"""

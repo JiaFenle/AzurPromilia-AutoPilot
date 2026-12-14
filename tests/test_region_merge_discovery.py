@@ -138,6 +138,54 @@ class RegionMergeDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(groups), 2)
         self.assertFalse(any(g.get('region_merged') for g in groups))
 
+    def test_same_site_confirmed_and_suspected_egg_merge_and_sum_observations(self):
+        site = {'site_id': 'promilia:100:egg:150137', 'position': [-393.4, 2380.5]}
+        confirmed = _located('egg_confirmed', [-393.4, 2380.5], obs=27, suspected=False, run_id='r1', cycle=1797192000)
+        confirmed.update(fixed_site_id=site['site_id'], fixed_site_label='egg', position_source='fixed_site_catalog')
+        # 昨日同站点已确认记录，不应干扰今日未定位记录归并
+        yesterday = _located('egg_yesterday', [-393.4, 2380.5], obs=32, suspected=False, run_id='r0', cycle=1797105600)
+        yesterday.update(fixed_site_id=site['site_id'], fixed_site_label='egg', position_source='fixed_site_catalog')
+        # 今日未定位记录（低共识多射线投票落到同一 site_id）
+        suspected = _unlocated(
+            'egg_suspected',
+            rays=[_ray_to(-393.4 - 60.0 * UPM, 2380.5, -393.4, 2380.5)],
+            obs=6,
+            run_id='r1',
+            cycle=1797192000,
+        )
+        suspected['raw_record'] = {}
+        # 人为让其单帧主方位略偏，从而进入多射线投票阶段再落回同一站点
+        suspected['bearing_deg'] = 0.0
+        groups = group_sightings([yesterday, confirmed, suspected], persistent=True, spawn_sites=[site])
+        self.assertEqual(len(groups), 2)
+        today_groups = [g for g in groups if g['cycle_start'] == 1797192000]
+        self.assertEqual(len(today_groups), 1)
+        g = today_groups[0]
+        self.assertFalse(g.get('suspected'))
+        self.assertFalse(g.get('region_merged'))
+        self.assertEqual(g.get('fixed_site_id'), site['site_id'])
+        self.assertEqual(g.get('observations'), 33)
+
+    def test_same_site_confirmed_and_suspected_special_merge_without_false_region(self):
+        site = {'site_id': 'spawn:worldmap_100:6101574', 'position': [1404.9, -1320.9]}
+        confirmed = _located('sp_confirmed', [1404.9, -1320.9], obs=18, suspected=False, run_id='r1', cycle=1797192000)
+        confirmed.update(fixed_site_id=site['site_id'], fixed_site_label='special', position_source='fixed_site_catalog')
+        suspected = _unlocated(
+            'sp_suspected',
+            rays=[_ray_to(1404.9 - 50.0 * UPM, -1320.9, 1404.9, -1320.9)],
+            obs=5,
+            run_id='r2',
+            cycle=1797192000,
+        )
+        suspected['bearing_deg'] = 0.0
+        groups = group_sightings([confirmed, suspected], persistent=False, spawn_sites=[site])
+        self.assertEqual(len(groups), 1)
+        g = groups[0]
+        self.assertFalse(g.get('suspected'))
+        self.assertFalse(g.get('region_merged'))
+        self.assertEqual(g.get('fixed_site_id'), site['site_id'])
+        self.assertEqual(g.get('observations'), 23)
+
 
 if __name__ == '__main__':
     unittest.main()

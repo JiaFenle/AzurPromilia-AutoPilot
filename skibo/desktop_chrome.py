@@ -12,6 +12,8 @@ _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
 _MIN_LOGICAL_W = 1100
 _MIN_LOGICAL_H = 700
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+_MONITOR_DEFAULTTONEAREST = 2
 _RESIZE_DIRS = frozenset((
     'resize-w', 'resize-e', 'resize-n', 'resize-s',
     'resize-nw', 'resize-ne', 'resize-sw', 'resize-se',
@@ -20,8 +22,33 @@ _RESIZE_LOCK = threading.Lock()
 _RESIZE_ACTIVE = False
 
 
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ('cbSize', wintypes.DWORD),
+        ('rcMonitor', wintypes.RECT),
+        ('rcWork', wintypes.RECT),
+        ('dwFlags', wintypes.DWORD),
+    ]
+
+
+def _compute_resize_min_size(dpi: int, cur_w: int, cur_h: int, work_w: int = 0, work_h: int = 0, *, physical_coords: bool = True) -> tuple[int, int]:
+    """计算与当前坐标系一致的最小宽高；绝不超出当前屏幕工作区，也不在点击瞬间强行拉宽已更小的窗口。"""
+    scale = (dpi / 96.0) if (physical_coords and dpi >= 72) else 1.0
+    min_w = max(800, int(round(_MIN_LOGICAL_W * scale)))
+    min_h = max(560, int(round(_MIN_LOGICAL_H * scale)))
+    if work_w > 0:
+        min_w = min(min_w, max(640, int(work_w * 0.85)))
+    if work_h > 0:
+        min_h = min(min_h, max(480, int(work_h * 0.85)))
+    if cur_w > 0:
+        min_w = min(min_w, max(640, cur_w))
+    if cur_h > 0:
+        min_h = min(min_h, max(480, cur_h))
+    return min_w, min_h
+
+
 def _start_win32_resize(hwnd: int, action: str) -> None:
-    """无边框窗口（无 WS_THICKFRAME）专用平滑缩放：用 GetCursorPos + SetWindowPos 跟踪左键拖拽并锁定最小尺寸。"""
+    """无边框窗口（无 WS_THICKFRAME）专用平滑缩放：统一 Per-Monitor-V2 DPI 坐标系后跟踪左键拖拽。"""
     global _RESIZE_ACTIVE
     if sys.platform != 'win32' or not hwnd or action not in _RESIZE_DIRS:
         return
@@ -34,26 +61,55 @@ def _start_win32_resize(hwnd: int, action: str) -> None:
 
     def _worker():
         global _RESIZE_ACTIVE
+        prev_dpi_ctx = None
+        set_dpi_ctx = None
         try:
             user32 = ctypes.windll.user32
-            if user32.IsZoomed(hwnd):
+            # 统一缩放线程为 Per-Monitor-V2 物理坐标系，避免 Python 进程 DPI-unaware 时
+            # GetWindowRect 返回 96-DPI 逻辑值却乘了 GetDpiForWindow 物理 DPI 导致 min_w 暴涨至全屏宽。
+            physical_coords = False
+            try:
+                set_dpi_ctx = user32.SetThreadDpiAwarenessContext
+                set_dpi_ctx.argtypes = [ctypes.c_void_p]
+                set_dpi_ctx.restype = ctypes.c_void_p
+                prev_dpi_ctx = set_dpi_ctx(_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                physical_coords = bool(prev_dpi_ctx)
+            except Exception:
+                prev_dpi_ctx = None
+                physical_coords = False
+
+            hwnd_arg = wintypes.HWND(hwnd)
+            if user32.IsZoomed(hwnd_arg):
                 return
             user32.ReleaseCapture()
             pt0 = wintypes.POINT()
             rect0 = wintypes.RECT()
-            if not user32.GetCursorPos(ctypes.byref(pt0)) or not user32.GetWindowRect(hwnd, ctypes.byref(rect0)):
+            if not user32.GetCursorPos(ctypes.byref(pt0)) or not user32.GetWindowRect(hwnd_arg, ctypes.byref(rect0)):
                 return
             dpi = 96
+            if physical_coords:
+                try:
+                    d = int(user32.GetDpiForWindow(hwnd_arg))
+                    if d >= 72:
+                        dpi = d
+                except Exception:
+                    pass
+            work_w = work_h = 0
             try:
-                d = int(user32.GetDpiForWindow(hwnd))
-                if d >= 72:
-                    dpi = d
+                hmon = user32.MonitorFromWindow(hwnd_arg, _MONITOR_DEFAULTTONEAREST)
+                if hmon:
+                    mi = _MonitorInfo()
+                    mi.cbSize = ctypes.sizeof(_MonitorInfo)
+                    if user32.GetMonitorInfoW(wintypes.HMONITOR(hmon), ctypes.byref(mi)):
+                        work_w = mi.rcWork.right - mi.rcWork.left
+                        work_h = mi.rcWork.bottom - mi.rcWork.top
             except Exception:
                 pass
-            min_w = max(800, int(round(_MIN_LOGICAL_W * dpi / 96.0)))
-            min_h = max(560, int(round(_MIN_LOGICAL_H * dpi / 96.0)))
 
             l0, t0, r0, b0 = rect0.left, rect0.top, rect0.right, rect0.bottom
+            min_w, min_h = _compute_resize_min_size(
+                dpi, r0 - l0, b0 - t0, work_w, work_h, physical_coords=physical_coords,
+            )
             last = (l0, t0, r0, b0)
             pt = wintypes.POINT()
             # 只要左键按住就以 ~120Hz 同步窗口边界；最多保护 60s 防止异常卡死
@@ -65,6 +121,9 @@ def _start_win32_resize(hwnd: int, action: str) -> None:
                     break
                 dx = pt.x - pt0.x
                 dy = pt.y - pt0.y
+                if dx == 0 and dy == 0:
+                    time.sleep(0.008)
+                    continue
                 nl, nt, nr, nb = l0, t0, r0, b0
                 if 'w' in edges:
                     nl = min(r0 - min_w, l0 + dx)
@@ -76,12 +135,17 @@ def _start_win32_resize(hwnd: int, action: str) -> None:
                     nb = max(t0 + min_h, b0 + dy)
                 cur = (nl, nt, nr, nb)
                 if cur != last:
-                    user32.SetWindowPos(hwnd, 0, nl, nt, nr - nl, nb - nt, _SWP_NOZORDER | _SWP_NOACTIVATE)
+                    user32.SetWindowPos(hwnd_arg, 0, nl, nt, nr - nl, nb - nt, _SWP_NOZORDER | _SWP_NOACTIVATE)
                     last = cur
                 time.sleep(0.008)
         except Exception:
             pass
         finally:
+            if set_dpi_ctx is not None and prev_dpi_ctx:
+                try:
+                    set_dpi_ctx(ctypes.c_void_p(prev_dpi_ctx))
+                except Exception:
+                    pass
             with _RESIZE_LOCK:
                 _RESIZE_ACTIVE = False
 

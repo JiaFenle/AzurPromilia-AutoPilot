@@ -421,6 +421,11 @@ class ApapHostDispatcher:
             return await self._operate(lambda: asyncio.to_thread(
                 self.manager.launch_game, body.exe_path if body else None), drain=False)
 
+        @shell.post(prefix + '/clear-alert')
+        async def clear_alert():
+            self.manager.safety_guard.clear_alert()
+            return await self._status()
+
         @shell.get('/api/desktop/window')
         @shell.get('/api/native/window')
         def window_state():

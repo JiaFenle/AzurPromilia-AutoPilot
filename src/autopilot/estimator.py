@@ -205,15 +205,17 @@ class PositionFilter:
         # 避免 14~20 单位的正常巡航残差被过窄的 1.7u 先验方差误判为野点（静止时附加项为 0，不影响定点精度）。
         x_pred, _ = self.state_at(float(t))
         v_est = math.hypot(float(x_pred[2]), float(x_pred[3]))
-        eff_sigma = math.hypot(float(sigma), 0.14 * v_est)
+        eff_sigma = math.hypot(float(sigma), 0.22 * v_est)
         R = np.eye(2) * eff_sigma ** 2
         blind_age = (float(t) - self.last_fix_at) if self.last_fix_at is not None else 0.0
-        # 盲推超过 2.0s / 3.5s 后重新抓到绝对定位时平滑放宽门限，避免把真实重连当“瞬移”拒掉。
+        # 盲推超过 0.8s / 2.0s / 3.5s 后重新抓到绝对定位时平滑放宽门限，避免把真实重连当“瞬移”拒掉。
         if gate:
             if blind_age >= 3.5:
                 eff_gate = self.cfg.fix_gate * 4.0
             elif blind_age >= 2.0:
                 eff_gate = self.cfg.fix_gate * 3.0
+            elif blind_age >= 0.8:
+                eff_gate = self.cfg.fix_gate * 1.8
             else:
                 eff_gate = self.cfg.fix_gate
         else:

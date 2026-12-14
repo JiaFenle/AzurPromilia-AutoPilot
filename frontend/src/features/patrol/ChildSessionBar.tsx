@@ -4,7 +4,6 @@ import { useEffect, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Segmented } from '@/components/ui/segmented'
-import { Select } from '@/components/ui/select'
 import { Tip } from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
 import { watchPatrolResultScroll } from '@/lib/patrol-result-scroll'
@@ -12,6 +11,7 @@ import { isTaskActive, summarizeGates } from '@/lib/patrol-state'
 import {
   useChildSessionConnect,
   useChildSessionDisconnect,
+  useChildSessionClearAlert,
   useChildSessionLaunchGame,
   useChildSessionPending,
   useChildSessionPreview,
@@ -119,8 +119,12 @@ export function RuntimeEnvControls() {
   const currentEnv = cloudActive ? 'cloud' : (status?.mode === 'child' ? 'child' : 'local')
 
   const handleEnvChange = async (value: string) => {
-    if (value === currentEnv || locked || envBusy) return
+    if (value === 'cloud') {
+      setEnvError('当前版本还在调整，云游戏模式暂时无法使用。')
+      return
+    }
     setEnvError('')
+    if (value === currentEnv || locked || envBusy) return
     setEnvBusyExtra(true)
     try {
       if (value === 'cloud') {
@@ -186,49 +190,53 @@ export function RuntimeEnvControls() {
     <section
       aria-label="运行环境与巡航前检查"
       className={cn(
-        'mb-3 shrink-0 overflow-hidden rounded-xl border bg-card transition-colors',
-        showGates && !passed && gateState.status !== 'loading' ? 'border-warning/40' : 'border-border',
+        'mb-3 shrink-0 overflow-hidden rounded-xl border bg-muted/20 transition-colors',
+        showGates && !passed && gateState.status !== 'loading' ? 'border-warning/45 bg-warning/[0.03]' : 'border-border/70',
       )}
     >
-      <div className="flex items-center gap-2 px-2.5 py-1.5">
-        <span className="shrink-0 text-[11px] font-medium text-muted-foreground">运行环境</span>
+      <div className="flex items-center gap-2 p-1.5">
         {(hasChildBar && status) || cloudAvailable ? (
-          <Select
+          <Segmented
+            compact
             aria-label="运行环境"
-            disabled={locked || envBusy}
+            className="min-w-0 flex-1 [&_button]:whitespace-nowrap [&_button]:text-[11px]"
             value={currentEnv}
             onValueChange={(value) => {
               void handleEnvChange(value)
             }}
-            className="h-7 w-[116px] shrink-0 px-2.5 text-xs"
+            onSameValueClick={(value) => {
+              if (value !== 'cloud') setEnvError('')
+            }}
             options={[
-              { value: 'local', label: '主桌面' },
-              ...(hasChildBar ? [{ value: 'child', label: '后台子会话' }] : []),
-              ...(cloudAvailable ? [{ value: 'cloud', label: '云游戏' }] : []),
+              { value: 'local', label: '主桌面', disabled: locked || envBusy },
+              ...(hasChildBar ? [{ value: 'child', label: '子会话后台', disabled: locked || envBusy }] : []),
+              ...(cloudAvailable ? [{ value: 'cloud', label: <span title="当前版本还在调整，暂时无法使用" className="text-muted-foreground/45 opacity-55">云游戏</span>, disabled: locked || envBusy }] : []),
             ]}
           />
-        ) : null}
+        ) : (
+          <span className="px-2 text-[11px] font-medium text-muted-foreground">主桌面</span>
+        )}
         {showGates && (
-          <Tip content={gateTip} side="right">
+          <Tip content={gateTip} side="left">
             <button
               type="button"
               aria-expanded={expanded}
               aria-label="展开或收起环境检查详情"
               onClick={() => setChoice({ key: gateKey, open: !expanded })}
               className={cn(
-                'ml-auto inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors',
+                'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-[11px] font-medium transition-colors',
                 passed
-                  ? 'text-primary hover:bg-primary/10'
+                  ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-400'
                   : gateState.status === 'loading'
-                    ? 'text-muted-foreground hover:bg-muted/60'
-                    : 'bg-warning/10 text-warning hover:bg-warning/15',
-                expanded && (passed ? 'bg-muted/60' : 'bg-warning/15'),
+                    ? 'border-border/60 bg-background text-muted-foreground hover:bg-muted/60'
+                    : 'border-warning/40 bg-warning/15 text-warning hover:bg-warning/20',
+                expanded && 'ring-1 ring-border',
               )}
             >
               {gateState.status === 'loading' ? (
                 <LoaderCircle className="size-3 animate-spin" />
               ) : (
-                <span className={cn('size-2 rounded-full', passed ? 'bg-primary' : 'bg-warning')} />
+                <span className={cn('size-1.5 rounded-full', passed ? 'bg-emerald-500' : 'bg-warning')} />
               )}
               <span className="whitespace-nowrap tabular-nums">
                 {totalCount > 0 ? `${okCount}/${totalCount}` : (passed ? '就绪' : '检查中')}
@@ -306,6 +314,7 @@ export function ChildSessionControls({
   const disconnect = useChildSessionDisconnect()
   const preview = useChildSessionPreview()
   const launchGame = useChildSessionLaunchGame()
+  const clearAlert = useChildSessionClearAlert()
   const [error, setError] = useState('')
   const callbacks = {
     onSuccess: () => setError(''),
@@ -382,6 +391,27 @@ export function ChildSessionControls({
           </>
         )}
       </div>
+      {status.safety_alert && (
+        <div role="alert" className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive">
+          <div className="space-y-0.5">
+            <p className="font-semibold">{status.safety_alert.title}（{status.safety_alert.ts}）</p>
+            <p>{status.safety_alert.message}</p>
+          </div>
+          <Button size="sm" variant="outline" disabled={clearAlert.isPending} onClick={() => clearAlert.mutate(undefined)}>
+            已知悉
+          </Button>
+        </div>
+      )}
+      {status.mode === 'child' && status.gamepad_connected && (
+        <p role="status" className="text-xs text-warning">
+          检测到本机已连接手柄（{status.gamepad_count ?? 1} 个）：子会话仅隔离键鼠，无法隔离手柄输入，挂机期间切勿在主桌面使用手柄。
+        </p>
+      )}
+      {canConnect && status.mode === 'child' && !status.gamepad_connected && (
+        <p className="text-xs text-muted-foreground">
+          提示：后台子会话仅隔离键鼠，无法隔离手柄输入；挂机期间请勿在主桌面使用手柄。
+        </p>
+      )}
       {canConnect && status.mode === 'child' && status.game_in_main_session && (
         <p className="text-xs text-warning">检测到主桌面正在运行游戏，建议先关闭后再在子会话启动</p>
       )}

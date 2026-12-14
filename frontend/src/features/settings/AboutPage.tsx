@@ -190,7 +190,7 @@ export function AboutPage() {
       <div className="mt-6 flex items-center gap-4">
         <BrandMark size={80} className="shrink-0" />
         <div className="min-w-0">
-          <BrandWordmark large className="max-w-full" />
+          <BrandWordmark large showVersion={false} className="max-w-full" />
           <p className="mt-2 break-words text-xs text-muted-foreground">
             {PRODUCT_NAME} ({PRODUCT_SHORT_NAME}) · 蓝色星原：旅谣自动巡航与特殊奇波发现工作台
           </p>

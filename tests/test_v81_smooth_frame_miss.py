@@ -362,6 +362,77 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
                 r._request(Command(request='stopped_rejoin', reason='stuck'))
         self.assertEqual(r.brain.cursor, 1)
 
+    def test_smooth_altitude_dispatched_with_confirmed_release_returns_skip(self):
+        from unittest.mock import patch
+        from src.tasks.onetime.special_kibo_scan_task import SpecialKiboScanTask
+
+        task = object.__new__(SpecialKiboScanTask)
+        task._flight = SimpleNamespace(release_all=Mock(return_value=True), _held_keys=set())
+        task._special_motion = None
+        task._special_flush = Mock()
+        task._patrol_close_wasd_b = Mock(return_value=True)
+        task._first_report = {'autopilot': {'pipeline_stopped': True, 'world_range_stopped': True}}
+        task._patrol_interrupted = False
+        task._first_failure_close_map = Mock()
+        task._confirm_positive_world_screen = Mock(return_value=True)
+        task._patrol_action_unknown = {'climb'}
+
+        with patch('src.tasks.onetime.special_kibo_scan_task.game_input_allowed', return_value=True):
+            exc_ok = SmoothAltitudeInterrupted('原地补做未确认', reason='stationary_compensation_failed', dispatched=True, release_confirmed=True)
+            self.assertEqual(task._classify_smooth_altitude_batch_action(exc_ok), 'skip')
+
+            exc_unreleased = SmoothAltitudeInterrupted('松键未确认', reason='release_unconfirmed', dispatched=True, release_confirmed=False)
+            self.assertEqual(task._classify_smooth_altitude_batch_action(exc_unreleased), 'pause')
+
+    def test_rejoin_exempts_final_waypoint_from_9m_progress_gate(self):
+        from unittest.mock import patch
+        from src.autopilot import aa_rejoin
+        from src.autopilot.brain import Brain, BrainConfig, GuidanceConfig, Waypoint
+        from src.map.input_timeline import ReplayDenied
+
+        def _make_rejoin_runner(*, start_cursor):
+            r = self._make_fallback_runner(verdicts=[SimpleNamespace(fresh=True, screen='world', flight='airborne')])
+            wps = [
+                Waypoint(0.0, 0.0, 10.0, point_id='w0'),
+                Waypoint(50.0, 0.0, 10.0, point_id='w1', must_reach=False, final=False),
+                Waypoint(100.0, 0.0, 10.0, point_id='w2', must_reach=True, final=True),
+            ]
+            r.brain = Brain(wps, BrainConfig(allow_skip=True, max_stalls_per_point=2), GuidanceConfig(units=1.0), start_cursor=start_cursor, now=100.0)
+            r.brain._recovery_deadline = None
+            r.route = [{'point_id': w.point_id, 'name': w.point_id} for w in wps]
+            r.bcfg = SimpleNamespace(lost_fix_age_s=10.0)
+            r.units = 1.0
+            r._context = 'ctx'
+            r._resumed_at = 0.0
+            r.report = {}
+            r.auto_report = {
+                'route_id': 'r1',
+                'stopped_recovery': {'attempts': [], 'spent_seconds': 0.0, 'last_resume': (start_cursor, 45.0)},
+            }
+            r._vertical = None
+            r._vertical_queue = []
+            r._deferred_passes = []
+            r._vertical_interrupted = False
+            r.controller = SimpleNamespace(clearance=lambda pt: 10.0, safe_leg=lambda a, b: True)
+            r.est = SimpleNamespace(state=lambda t: SimpleNamespace(pixels_per_degree=5.0))
+            r.task = SimpleNamespace(_patrol_deadline=200.0, log_info=Mock())
+            r._halt = Mock(side_effect=RuntimeError('entered_halt'))
+            r._drain = Mock()
+            r.act = SimpleNamespace(release=Mock())
+            return r
+
+        # 非终点航点仍触发 9m 进度门槛
+        r_mid = _make_rejoin_runner(start_cursor=1)
+        base_mid = SimpleNamespace(token=aa_rejoin.source_token(r_mid), stamp=99.0, xy=(47.0, 0.0))
+        with self.assertRaisesRegex(ReplayDenied, 'rejoin_progress_insufficient'):
+            aa_rejoin.perform(r_mid, base_mid, 'stuck', started_at=100.0)
+
+        # 终点航点豁免 9m 进度门槛，能够正常进入停车接回流程
+        r_fin = _make_rejoin_runner(start_cursor=2)
+        base_fin = SimpleNamespace(token=aa_rejoin.source_token(r_fin), stamp=99.0, xy=(97.0, 0.0))
+        with self.assertRaisesRegex(RuntimeError, 'entered_halt'):
+            aa_rejoin.perform(r_fin, base_fin, 'stuck', started_at=100.0)
+
 
 if __name__ == '__main__':
     unittest.main()

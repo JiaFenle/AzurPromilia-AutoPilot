@@ -3,14 +3,18 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
   CloudUpload,
+  Copy,
   Download,
   Ellipsis,
+  Eraser,
   Folder,
+  FolderUp,
   Footprints,
   LocateFixed,
   MapPin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Route as RouteIcon,
   Save,
   Search,
@@ -40,6 +44,7 @@ import type { FarmProfile, HardFencePolygon, Route, RouteDocument } from '@/lib/
 import { useEngine } from '@/stores/engine'
 import {
   confirmRouteLeave,
+  copyRoute,
   countLoopVerticesOutsideSoftFence,
   newId,
   useRouteDraft,
@@ -63,17 +68,25 @@ function shortRouteId(id: string): string {
   return s.length <= 16 ? s : `${s.slice(0, 12)}…`
 }
 
-export function ShinyLabPage() {
+export function ShinyLabPage({
+  embedded = false,
+}: {
+  embedded?: boolean
+  onStartRecording?: () => void
+} = {}) {
   const mid = useUi((s) => s.mapId)
   const shinyLabTab = useUi((s) => s.shinyLabTab)
   const setShinyLabTab = useUi((s) => s.setShinyLabTab)
+  const effectiveTab = embedded ? 'editor' : shinyLabTab
   const routesQ = useRoutes(mid)
   const health = useHealth()
   const geometry = useGeometry(mid)
   const write = useRouteWrite(mid)
   const importer = useRouteImport(mid)
   const [moreOpen, setMoreOpen] = useState(false)
+  const [newMenuOpen, setNewMenuOpen] = useState(false)
   const importInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
   const folderManage = useRouteFolderManage(mid)
   const draft = useRouteDraft()
   const snapshot = useEngine((s) => s.snapshot)
@@ -130,6 +143,8 @@ export function ShinyLabPage() {
   useEffect(() => {
     if (useRouteDraft.getState().workspace !== 'shiny') {
       useRouteDraft.getState().switchWorkspace('shiny')
+    } else if (!useRouteDraft.getState().route) {
+      useRouteDraft.getState().setNewLegMode(true)
     }
     return () => {
       useRouteDraft.getState().setFenceEditMode('none')
@@ -257,8 +272,26 @@ export function ShinyLabPage() {
     draft.setNewLegMode(true)
     draft.setMapTool('edit')
     draft.setFenceEditMode('none')
+    setNewMenuOpen(false)
     setMessageTone('info')
     setMessage('已新建空白刷闪线路：先设第 1 点为 TP，后续点勾选多边形软围栏即可拖拽编辑。')
+  }
+
+  const duplicateCurrentShiny = async () => {
+    if (busy) return
+    const original = useRouteDraft.getState().route
+    if (!original) return
+    if (!(await confirmRouteLeave())) return
+    const next: Route = {
+      ...copyRoute(original),
+      id: newId('shiny'),
+      name: `${original.name} · 副本`,
+    }
+    draft.install(next, true)
+    draft.setFenceEditMode('none')
+    setNewMenuOpen(false)
+    setMessageTone('info')
+    setMessage('已复制当前刷闪线路草稿，尚未保存。')
   }
 
   const routeDocVersion = (r: Route) =>
@@ -368,16 +401,123 @@ export function ShinyLabPage() {
     }
   }
 
+  const importShinyFolderFiles = async (selectedList: FileList | null) => {
+    if (!selectedList || selectedList.length === 0 || busy || readonly) return
+    const jsonFiles = Array.from(selectedList).filter((f) => f.name.toLowerCase().endsWith('.json'))
+    if (jsonFiles.length === 0) {
+      setMessageTone('error')
+      setMessage('所选文件夹中没有找到 .json 路线文件。')
+      if (folderInputRef.current) folderInputRef.current.value = ''
+      return
+    }
+    draft.setSaving(true)
+    setMessageTone('info')
+    setMessage(`正在导入文件夹（${jsonFiles.length} 个 JSON 文件）…`)
+    try {
+      const firstRel = (jsonFiles[0] as File & { webkitRelativePath?: string }).webkitRelativePath || ''
+      const rawDirName = firstRel.includes('/') ? firstRel.split('/')[0] : '导入文件夹'
+      const baseFolder = rawDirName.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 52) || '导入文件夹'
+      const usedIds = new Set(allRoutes.map((r) => r.id))
+      const existingFolders = new Set(folders)
+      let folderName = baseFolder
+      let idx = 2
+      while (existingFolders.has(folderName)) {
+        folderName = `${baseFolder} (${idx})`.slice(0, 60)
+        idx += 1
+      }
+      let importedCount = 0
+      let failedCount = 0
+      let lastImported: Route | null = null
+      for (const f of jsonFiles) {
+        try {
+          if (f.size > 4 * 1024 * 1024) {
+            failedCount += 1
+            continue
+          }
+          const raw = JSON.parse(await f.text())
+          const normalizedDoc = raw && typeof raw === 'object' && 'route' in raw ? raw : { schema_version: 2, map_id: mid, route: raw }
+          const checked = await importer.mutateAsync(normalizedDoc)
+          const baseRoute: Route = checked.route.farm_profile
+            ? checked.route
+            : { ...checked.route, farm_profile: { ...defaultFarmProfileWithPrefs(), purpose: 'shiny' } }
+          let rid = baseRoute.id
+          if (!rid || usedIds.has(rid)) rid = newId('shiny')
+          usedIds.add(rid)
+          const toSave: Route = { ...baseRoute, id: rid, folder: folderName }
+          delete toSave.is_default
+          await write.mutateAsync({ action: 'save', route: toSave })
+          importedCount += 1
+          lastImported = toSave
+        } catch {
+          failedCount += 1
+        }
+      }
+      const refreshed = await routesQ.refetch()
+      if (importedCount > 0) {
+        setFolderFilter(folderName)
+        const saved = lastImported
+          ? refreshed.data?.route_store?.routes?.find((r) => r.id === lastImported!.id)
+          : undefined
+        if (saved) draft.install(saved, false)
+        setMessageTone('info')
+        setMessage(
+          failedCount > 0
+            ? `已导入 ${importedCount} 条刷闪线路到「${folderName}」（${failedCount} 个文件跳过）。`
+            : `已导入 ${importedCount} 条刷闪线路到「${folderName}」。`,
+        )
+        setMoreOpen(false)
+      } else {
+        setMessageTone('error')
+        setMessage('文件夹中的 JSON 文件均无法导入，请检查格式。')
+      }
+    } catch (error) {
+      setMessageTone('error')
+      setMessage(`导入文件夹失败：${error instanceof Error ? error.message : '未知错误'}`)
+    } finally {
+      draft.setSaving(false)
+      if (folderInputRef.current) folderInputRef.current.value = ''
+    }
+  }
+
+  const resetShinyRoute = async (rid: string | null) => {
+    if (busy || readonly) return
+    const msg = rid
+      ? '确认重置当前默认刷闪线路为出厂状态？当前工作台草稿将被替换。'
+      : '确认恢复当前地图的全部出厂线路（含默认刷闪与巡航线路）？自定义线路会保留。'
+    if (!(await confirmAction(msg))) return
+    draft.setSaving(true)
+    setMessage('')
+    try {
+      const res = await write.mutateAsync({ action: 'reset', rid })
+      const refreshed = await routesQ.refetch()
+      const routes = refreshed.data?.route_store?.routes ?? res.route_store?.routes ?? []
+      const next = (rid ? routes.find((r) => r.id === rid) : null) ?? routes.find((r) => Boolean(r.farm_profile))
+      if (next) draft.install(next, false)
+      else draft.clear()
+      setMessageTone('info')
+      setMessage(rid ? '已重置该默认刷闪线路。' : '已恢复当前地图全部出厂线路。')
+      setMoreOpen(false)
+    } catch (err) {
+      setMessageTone('error')
+      setMessage(err instanceof Error ? err.message : '恢复失败')
+    } finally {
+      draft.setSaving(false)
+    }
+  }
+
   const deleteRoute = async () => {
-    if (busy || !route || route.is_default) return
-    if (!(await confirmAction(`确认删除刷闪线路「${route.name}」？`))) return
+    if (busy || readonly || !route) return
+    const deleteMsg = route.is_default
+      ? `确定删除默认刷闪线路「${route.name}」？删除后可在「更多 → 恢复全部出厂线路」中一键找回。`
+      : `确认删除刷闪线路「${route.name}」？`
+    if (!(await confirmAction(deleteMsg))) return
     draft.setSaving(true)
     try {
       await write.mutateAsync({ action: 'delete', rid: route.id })
       draft.clear()
       await routesQ.refetch()
       setMessageTone('info')
-      setMessage('已删除该刷闪线路。')
+      setMessage(route.is_default ? '已删除该默认刷闪线路（可在「更多 → 恢复全部出厂线路」找回）。' : '已删除该刷闪线路。')
     } catch (err) {
       setMessageTone('error')
       setMessage(err instanceof Error ? err.message : '删除失败')
@@ -753,59 +893,63 @@ export function ShinyLabPage() {
 
   return (
     <div data-shiny-workshop className="flex h-full min-w-0 flex-col overflow-hidden">
-      {/* 顶部切换栏：与线路页同款居中滑块 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2">
-        <Segmented
-          aria-label="刷闪工坊视图切换"
-          className="w-full"
-          value={shinyLabTab}
-          onValueChange={(v) => setShinyLabTab(v === 'editor' ? 'editor' : 'history')}
-          options={[
-            { value: 'history', label: '历史记录' },
-            { value: 'editor', label: '线路编辑' },
-          ]}
-        />
-      </div>
+      {!embedded && (
+        <>
+          {/* 顶部切换栏：与线路页同款居中滑块 */}
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2">
+            <Segmented
+              aria-label="刷闪工坊视图切换"
+              className="w-full"
+              value={shinyLabTab}
+              onValueChange={(v) => setShinyLabTab(v === 'editor' ? 'editor' : 'history')}
+              options={[
+                { value: 'history', label: '历史记录' },
+                { value: 'editor', label: '线路编辑' },
+              ]}
+            />
+          </div>
 
-      {/* 全局运行时条：战斗排轴与强制实时 A* 独立于单条线路，运行所有刷闪线路均直接沿用 */}
-      <div className="flex shrink-0 items-center gap-1.5 border-b bg-muted/10 px-3 py-1.5 text-xs">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={readonly || saveGlobalPrefsMut.isPending}
-          title={`全局排轴（对所有刷闪线路生效）：${globalRotationSummary}（${globalRotationProfile.scan_switch_enabled !== false ? '1/2/3切人扫闪开' : '切人扫闪关'}）`}
-          className="h-7 min-w-0 flex-1 justify-between gap-1.5 px-2 text-[11px]"
-          onClick={() => setRotationModalOpen(true)}
-        >
-          <span className="inline-flex min-w-0 items-center gap-1 truncate">
-            <SlidersHorizontal className="size-3 shrink-0 text-primary" />
-            <span className="truncate font-medium">全局排轴</span>
-          </span>
-          <span className="max-w-[58%] truncate text-[10px] font-normal text-muted-foreground">
-            {globalRotationProfile.smart_mash
-              ? `${globalSmartChars.length === 1 ? `${globalSmartChars[0]}号` : globalSmartChars.join('/')}·${globalSkillTag}`
-              : `${globalRotationProfile.actions.length}步·${globalSkillTag}`}
-          </span>
-        </Button>
-        <label
-          title="全局运行时强制所有刷闪线路的所有途经节点启用实时 A* 绕障；关闭后按各线路单节点勾选执行"
-          className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border bg-background/70 px-2 text-[11px]"
-        >
-          <RouteIcon className="size-3 text-emerald-500" />
-          <span className="whitespace-nowrap font-medium text-foreground">强制实时 A*</span>
-          <Checkbox
-            disabled={readonly || saveGlobalPrefsMut.isPending}
-            checked={globalForceAstar}
-            onCheckedChange={(checked) => {
-              const on = checked === true
-              saveGlobalPrefsMut.mutate({ force_realtime_astar: on })
-            }}
-          />
-        </label>
-      </div>
+          {/* 全局运行时条：独立模式下保留；嵌入统一线路页时已迁往刷闪任务页 */}
+          <div className="flex shrink-0 items-center gap-1.5 border-b bg-muted/10 px-3 py-1.5 text-xs">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={readonly || saveGlobalPrefsMut.isPending}
+              title={`全局排轴（对所有刷闪线路生效）：${globalRotationSummary}（${globalRotationProfile.scan_switch_enabled !== false ? '1/2/3切人扫闪开' : '切人扫闪关'}）`}
+              className="h-7 min-w-0 flex-1 justify-between gap-1.5 px-2 text-[11px]"
+              onClick={() => setRotationModalOpen(true)}
+            >
+              <span className="inline-flex min-w-0 items-center gap-1 truncate">
+                <SlidersHorizontal className="size-3 shrink-0 text-primary" />
+                <span className="truncate font-medium">全局排轴</span>
+              </span>
+              <span className="max-w-[58%] truncate text-[10px] font-normal text-muted-foreground">
+                {globalRotationProfile.smart_mash
+                  ? `${globalSmartChars.length === 1 ? `${globalSmartChars[0]}号` : globalSmartChars.join('/')}·${globalSkillTag}`
+                  : `${globalRotationProfile.actions.length}步·${globalSkillTag}`}
+              </span>
+            </Button>
+            <label
+              title="全局运行时强制所有刷闪线路的所有途经节点启用实时 A* 绕障；关闭后按各线路单节点勾选执行"
+              className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border bg-background/70 px-2 text-[11px]"
+            >
+              <RouteIcon className="size-3 text-emerald-500" />
+              <span className="whitespace-nowrap font-medium text-foreground">强制实时 A*</span>
+              <Checkbox
+                disabled={readonly || saveGlobalPrefsMut.isPending}
+                checked={globalForceAstar}
+                onCheckedChange={(checked) => {
+                  const on = checked === true
+                  saveGlobalPrefsMut.mutate({ force_realtime_astar: on })
+                }}
+              />
+            </label>
+          </div>
+        </>
+      )}
 
-      {shinyLabTab === 'editor' && (
+      {effectiveTab === 'editor' && (
         <div className="flex shrink-0 items-center gap-1.5 border-b px-3 py-1.5">
           {route && (
             <span
@@ -822,41 +966,50 @@ export function ShinyLabPage() {
           <div className="ml-auto flex items-center gap-1">
             <Button
               size="sm"
-              variant="outline"
-              className="h-7 px-2 text-xs"
+              className="h-7 gap-1 px-2.5 text-xs"
               disabled={busy || !route || route.waypoints.length < 2 || !draft.dirty}
               onClick={() => void saveRoute()}
             >
               <Save className="size-3.5" />
               保存
             </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 px-2 text-xs"
-              title="免导出文件，直接将当前刷闪线路带入线路库发布"
-              disabled={busy || !route || route.waypoints.length < 2}
-              onClick={() => void uploadToRouteHub()}
-            >
-              <CloudUpload className="size-3.5" />
-              上传线路库
-            </Button>
-            <Button
-              size="icon-sm"
-              variant="outline"
-              className="size-7"
-              title="新建空白刷闪线路"
-              disabled={busy}
-              onClick={() => void createBlankShiny()}
-            >
-              <Plus className="size-3.5" />
-            </Button>
+            <Popover open={newMenuOpen} onOpenChange={setNewMenuOpen}>
+              <PopoverTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="outline"
+                  className="size-7"
+                  aria-label="新建刷闪线路"
+                  title="新建或复制刷闪线路"
+                  disabled={busy}
+                >
+                  <Plus className="size-3.5" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" aria-label="新建刷闪线路菜单" className="w-48 space-y-1 p-1.5">
+                <Button size="sm" variant="ghost" className="w-full justify-start gap-2 text-xs" onClick={() => void createBlankShiny()}>
+                  <RouteIcon className="size-3.5" />新建刷闪线路
+                </Button>
+                <Button size="sm" variant="ghost" className="w-full justify-start gap-2 text-xs" disabled={!route} onClick={() => void duplicateCurrentShiny()}>
+                  <Copy className="size-3.5" />复制当前线路
+                </Button>
+              </PopoverContent>
+            </Popover>
             <Button
               size="icon-sm"
               variant="ghost"
               className="size-7 text-destructive hover:bg-destructive/10 hover:text-destructive"
-              title="删除当前刷闪线路"
-              disabled={busy || !route || route.is_default || !shinyLibrary.some((r) => r.id === route.id)}
+              aria-label="删除当前刷闪线路"
+              title={
+                !route
+                  ? '未选择刷闪线路'
+                  : !shinyLibrary.some((r) => r.id === route.id)
+                    ? '未保存草稿无需删除'
+                    : route.is_default
+                      ? '删除当前默认刷闪线路（可通过「更多 → 恢复全部出厂线路」找回）'
+                      : '删除当前刷闪线路'
+              }
+              disabled={busy || readonly || !route || !shinyLibrary.some((r) => r.id === route.id)}
               onClick={() => void deleteRoute()}
             >
               <Trash2 className="size-3.5" />
@@ -868,13 +1021,13 @@ export function ShinyLabPage() {
                   variant="ghost"
                   className="size-7"
                   aria-label="刷闪线路更多操作"
-                  title="上传线路库与本地导入导出"
+                  title="线路管理、导入导出与分享"
                   disabled={busy}
                 >
                   <Ellipsis className="size-3.5" />
                 </Button>
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-60 space-y-2 p-2">
+              <PopoverContent align="end" aria-label="刷闪线路管理" className="w-64 space-y-2 p-2">
                 <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">分享到社区</div>
                 <Button
                   size="sm"
@@ -885,6 +1038,10 @@ export function ShinyLabPage() {
                   <CloudUpload className="size-3.5" />
                   上传到线路库
                 </Button>
+                <p className="px-2 text-[11px] leading-snug text-muted-foreground">
+                  免导出文件，直接将当前刷闪线路带入线路库发布。
+                </p>
+
                 <div className="border-t pt-2">
                   <div className="mb-1.5 px-2 text-[11px] font-medium text-muted-foreground">本地文件</div>
                   <div className="grid grid-cols-2 gap-1.5 px-1">
@@ -902,6 +1059,16 @@ export function ShinyLabPage() {
                       <Download className="size-3.5" />
                       导出
                     </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="col-span-2 h-8 gap-1.5 text-xs"
+                      disabled={busy || readonly}
+                      onClick={() => folderInputRef.current?.click()}
+                    >
+                      <FolderUp className="size-3.5" />
+                      导入路线文件夹（自动新建文件夹）
+                    </Button>
                     <input
                       ref={importInputRef}
                       type="file"
@@ -910,6 +1077,57 @@ export function ShinyLabPage() {
                       className="hidden"
                       onChange={(e) => void importShinyFile(e.target.files?.[0])}
                     />
+                    <input
+                      ref={folderInputRef}
+                      type="file"
+                      multiple
+                      // @ts-expect-error webkitdirectory is a non-standard directory picker supported by Chromium/WebView2
+                      webkitdirectory=""
+                      aria-label="导入刷闪路线文件夹"
+                      className="hidden"
+                      onChange={(e) => void importShinyFolderFiles(e.target.files)}
+                    />
+                  </div>
+                </div>
+
+                <div className="border-t pt-2">
+                  <div className="mb-1 px-2 text-[11px] font-medium text-muted-foreground">维护与重置</div>
+                  <div className="flex flex-col gap-0.5">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 w-full justify-start gap-2 px-2 text-xs"
+                      disabled={busy || !route?.waypoints.length}
+                      onClick={async () => {
+                        if (await confirmAction('清空当前草稿航点？可撤销，保存前不影响线路库。')) {
+                          draft.clearPoints()
+                          setMoreOpen(false)
+                        }
+                      }}
+                    >
+                      <Eraser className="size-3.5 text-muted-foreground" />
+                      清空当前航点
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 w-full justify-start gap-2 px-2 text-xs"
+                      disabled={busy || readonly || !route?.is_default}
+                      onClick={() => route && void resetShinyRoute(route.id)}
+                    >
+                      <RotateCcw className="size-3.5 text-muted-foreground" />
+                      重置本条为默认
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 w-full justify-start gap-2 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      disabled={busy || readonly}
+                      onClick={() => void resetShinyRoute(null)}
+                    >
+                      <RotateCcw className="size-3.5" />
+                      恢复全部出厂线路
+                    </Button>
                   </div>
                 </div>
               </PopoverContent>
@@ -918,7 +1136,7 @@ export function ShinyLabPage() {
         </div>
       )}
 
-      {shinyLabTab === 'history' ? (
+      {effectiveTab === 'history' ? (
         <ShinyHistoryPanel />
       ) : (
         <>
@@ -944,190 +1162,6 @@ export function ShinyLabPage() {
           )}
         </div>
       )}
-
-      {/* 奇波自动生线区：支持「地图选点」与「搜索物种」两种方式，默认基于 2D 5状态导航图 */}
-      <div className="shrink-0 space-y-1.5 border-b px-3 py-1.5">
-        <div className="flex items-center justify-between gap-1.5">
-          <button
-            type="button"
-            className="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left text-xs font-medium text-foreground"
-            onClick={() => setPlannerOpen((v) => !v)}
-          >
-            <span className="inline-flex min-w-0 items-center gap-1 truncate">
-              <Wand2 className="size-3.5 shrink-0 text-amber-500" />
-              <span className="truncate">自动生线</span>
-              {plannerOpen ? (
-                <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-              ) : (
-                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-              )}
-              {selectedSpecies.length > 0 && (
-                <span className="rounded-full bg-amber-500/15 px-1.5 py-px text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                  已选 {selectedSpecies.length}
-                </span>
-              )}
-            </span>
-            <span className="shrink-0 text-[10px] text-muted-foreground">
-              {nav2dAvailable
-                ? meshAvailable
-                  ? '2D 导航图 · Mesh 增强'
-                  : '2D 导航图'
-                : meshAvailable
-                  ? '3D Mesh'
-                  : '2D 路网'}
-            </span>
-          </button>
-          <Button
-            size="sm"
-            variant={draft.spawnPickMode ? 'default' : 'outline'}
-            className={`h-6 shrink-0 gap-1 px-2 text-[11px] ${
-              draft.spawnPickMode ? 'bg-amber-500 text-white hover:bg-amber-600' : ''
-            }`}
-            disabled={busy || planBusy}
-            title={
-              draft.spawnPickMode
-                ? '点击确认按当前选中的奇波刷新点自动生成刷闪线路'
-                : '在地图上直接点选若干奇波刷新点，再点此按钮确认生线'
-            }
-            onClick={() => void handleSpawnPickButton()}
-          >
-            <MapPin className="size-3" />
-            {draft.spawnPickMode
-              ? planBusy
-                ? '生成中…'
-                : draft.pickedSpawns.length > 0
-                  ? `确认生成 (${draft.pickedSpawns.length})`
-                  : '退出选点'
-              : '地图选点'}
-          </Button>
-          {draft.spawnPickMode && (
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              className="size-6 shrink-0"
-              title="取消地图选点"
-              disabled={planBusy}
-              onClick={() => {
-                draft.setSpawnPickMode(false)
-                setMessage('')
-              }}
-            >
-              <X className="size-3.5" />
-            </Button>
-          )}
-        </div>
-
-        {draft.spawnPickMode && (
-          <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-800 dark:text-amber-200">
-            <span className="min-w-0 truncate">
-              {draft.pickedSpawns.length > 0
-                ? `已点选 ${draft.pickedSpawns.length} 个刷新点，继续点选或点右上角「确认生成」`
-                : '请点击地图上的奇波刷新点进行多选'}
-            </span>
-            {draft.pickedSpawns.length > 0 && (
-              <button
-                type="button"
-                className="shrink-0 text-[10px] underline hover:opacity-80"
-                onClick={() => draft.clearPickedSpawns()}
-              >
-                清空
-              </button>
-            )}
-          </div>
-        )}
-
-        {plannerOpen && (
-          <div className="mt-1 space-y-2 rounded-lg border bg-muted/20 p-2">
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                className="h-7 pl-7 text-xs"
-                placeholder="搜索要刷的奇波名称…"
-                value={speciesSearch}
-                onChange={(e) => setSpeciesSearch(e.target.value)}
-              />
-            </div>
-
-            {selectedSpecies.length > 0 && (
-              <div className="flex flex-wrap gap-1">
-                {selectedSpecies.map((name) => (
-                  <span
-                    key={name}
-                    className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
-                  >
-                    {name}
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSpecies((prev) => prev.filter((x) => x !== name))}
-                    >
-                      <X className="size-2.5" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-
-            <div className="max-h-32 space-y-0.5 overflow-y-auto rounded border bg-background p-1">
-              {catalogQ.isLoading ? (
-                <div className="py-3 text-center text-[11px] text-muted-foreground">加载地图奇波目录…</div>
-              ) : speciesList.length === 0 ? (
-                <div className="py-3 text-center text-[11px] text-muted-foreground">未找到匹配的奇波</div>
-              ) : (
-                speciesList.slice(0, 60).map((sp) => {
-                  const checked = selectedSpecies.includes(sp.name)
-                  return (
-                    <button
-                      key={sp.species_id}
-                      type="button"
-                      className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs hover:bg-muted"
-                      onClick={() =>
-                        setSelectedSpecies((prev) =>
-                          prev.includes(sp.name) ? prev.filter((x) => x !== sp.name) : [...prev, sp.name],
-                        )
-                      }
-                    >
-                      <span className="inline-flex items-center gap-1.5 truncate">
-                        <span
-                          className={`grid size-3.5 place-items-center rounded border ${
-                            checked ? 'border-amber-500 bg-amber-500 text-white' : 'border-muted-foreground/40'
-                          }`}
-                        >
-                          {checked && <Check className="size-2.5" />}
-                        </span>
-                        <span className="truncate">{sp.name}</span>
-                      </span>
-                      <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{sp.count}点</span>
-                    </button>
-                  )
-                })
-              )}
-            </div>
-
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <label className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                巡逻圈数
-                <Input
-                  type="number"
-                  min={0}
-                  max={10}
-                  className="h-6 w-12 px-1 text-center font-mono text-xs"
-                  value={planRepeats}
-                  onChange={(e) => setPlanRepeats(Math.max(0, Math.min(10, Math.round(Number(e.target.value) || 0))))}
-                />
-              </label>
-              <Button
-                size="sm"
-                className="h-7 gap-1 px-2.5 text-xs"
-                disabled={busy || planBusy || selectedSpecies.length === 0}
-                onClick={() => void runAutoPlan()}
-              >
-                <Wand2 className="size-3" />
-                {planBusy ? '生成中…' : 'A* 自动生线'}
-              </Button>
-            </div>
-          </div>
-        )}
-      </div>
 
       {/* 主编辑区（复用线路编辑面板结构，仅含刷闪线路） */}
       <fieldset disabled={busy} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -1320,6 +1354,188 @@ export function ShinyLabPage() {
               />
             </div>
           )}
+
+          {/* 奇波自动生线区：置于编辑线路名行底部，地图选点紧跟在「自动生线 >」右侧 */}
+          <div className="space-y-1.5 border-t pt-1.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className="inline-flex shrink-0 items-center gap-1 text-left text-xs font-medium text-foreground"
+                onClick={() => setPlannerOpen((v) => !v)}
+              >
+                <Wand2 className="size-3.5 shrink-0 text-amber-500" />
+                <span>自动生线</span>
+                {plannerOpen ? (
+                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                )}
+                {selectedSpecies.length > 0 && (
+                  <span className="rounded-full bg-amber-500/15 px-1.5 py-px text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                    已选 {selectedSpecies.length}
+                  </span>
+                )}
+              </button>
+              <Button
+                size="sm"
+                variant={draft.spawnPickMode ? 'default' : 'outline'}
+                className={`h-6 shrink-0 gap-1 px-2 text-[11px] ${
+                  draft.spawnPickMode ? 'bg-amber-500 text-white hover:bg-amber-600' : ''
+                }`}
+                disabled={busy || planBusy}
+                title={
+                  draft.spawnPickMode
+                    ? '点击确认按当前选中的奇波刷新点自动生成刷闪线路'
+                    : '在地图上直接点选若干奇波刷新点，再点此按钮确认生线'
+                }
+                onClick={() => void handleSpawnPickButton()}
+              >
+                <MapPin className="size-3" />
+                {draft.spawnPickMode
+                  ? planBusy
+                    ? '生成中…'
+                    : draft.pickedSpawns.length > 0
+                      ? `确认生成 (${draft.pickedSpawns.length})`
+                      : '退出选点'
+                  : '地图选点'}
+              </Button>
+              {draft.spawnPickMode && (
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  className="size-6 shrink-0"
+                  title="取消地图选点"
+                  disabled={planBusy}
+                  onClick={() => {
+                    draft.setSpawnPickMode(false)
+                    setMessage('')
+                  }}
+                >
+                  <X className="size-3.5" />
+                </Button>
+              )}
+              <span className="ml-auto shrink-0 truncate text-[10px] text-muted-foreground">
+                {nav2dAvailable
+                  ? meshAvailable
+                    ? '2D 导航图 · Mesh 增强'
+                    : '2D 导航图'
+                  : meshAvailable
+                    ? '3D Mesh'
+                    : '2D 路网'}
+              </span>
+            </div>
+
+            {draft.spawnPickMode && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-800 dark:text-amber-200">
+                <span className="min-w-0 truncate">
+                  {draft.pickedSpawns.length > 0
+                    ? `已点选 ${draft.pickedSpawns.length} 个刷新点，继续点选或点「确认生成」`
+                    : '请点击地图上的奇波刷新点进行多选'}
+                </span>
+                {draft.pickedSpawns.length > 0 && (
+                  <button
+                    type="button"
+                    className="shrink-0 text-[10px] underline hover:opacity-80"
+                    onClick={() => draft.clearPickedSpawns()}
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+            )}
+
+            {plannerOpen && (
+              <div className="mt-1 space-y-2 rounded-lg border bg-muted/20 p-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    className="h-7 pl-7 text-xs"
+                    placeholder="搜索要刷的奇波名称…"
+                    value={speciesSearch}
+                    onChange={(e) => setSpeciesSearch(e.target.value)}
+                  />
+                </div>
+
+                {selectedSpecies.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {selectedSpecies.map((name) => (
+                      <span
+                        key={name}
+                        className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] text-amber-700 dark:text-amber-300"
+                      >
+                        {name}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSpecies((prev) => prev.filter((x) => x !== name))}
+                        >
+                          <X className="size-2.5" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="max-h-32 space-y-0.5 overflow-y-auto rounded border bg-background p-1">
+                  {catalogQ.isLoading ? (
+                    <div className="py-3 text-center text-[11px] text-muted-foreground">加载地图奇波目录…</div>
+                  ) : speciesList.length === 0 ? (
+                    <div className="py-3 text-center text-[11px] text-muted-foreground">未找到匹配的奇波</div>
+                  ) : (
+                    speciesList.slice(0, 60).map((sp) => {
+                      const checked = selectedSpecies.includes(sp.name)
+                      return (
+                        <button
+                          key={sp.species_id}
+                          type="button"
+                          className="flex w-full items-center justify-between rounded px-2 py-1 text-left text-xs hover:bg-muted"
+                          onClick={() =>
+                            setSelectedSpecies((prev) =>
+                              prev.includes(sp.name) ? prev.filter((x) => x !== sp.name) : [...prev, sp.name],
+                            )
+                          }
+                        >
+                          <span className="inline-flex items-center gap-1.5 truncate">
+                            <span
+                              className={`grid size-3.5 place-items-center rounded border ${
+                                checked ? 'border-amber-500 bg-amber-500 text-white' : 'border-muted-foreground/40'
+                              }`}
+                            >
+                              {checked && <Check className="size-2.5" />}
+                            </span>
+                            <span className="truncate">{sp.name}</span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{sp.count}点</span>
+                        </button>
+                      )
+                    })
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <label className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    巡逻圈数
+                    <Input
+                      type="number"
+                      min={0}
+                      max={10}
+                      className="h-6 w-12 px-1 text-center font-mono text-xs"
+                      value={planRepeats}
+                      onChange={(e) => setPlanRepeats(Math.max(0, Math.min(10, Math.round(Number(e.target.value) || 0))))}
+                    />
+                  </label>
+                  <Button
+                    size="sm"
+                    className="h-7 gap-1 px-2.5 text-xs"
+                    disabled={busy || planBusy || selectedSpecies.length === 0}
+                    onClick={() => void runAutoPlan()}
+                  >
+                    <Wand2 className="size-3" />
+                    {planBusy ? '生成中…' : 'A* 自动生线'}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* 节点工具栏 + 3 种智能补点（无 Mesh 可用） */}
@@ -1440,7 +1656,7 @@ export function ShinyLabPage() {
               mapController.flyTo(x, y)
             }}
             hardFenceHeader={
-              <div className="flex min-w-0 items-center justify-between gap-1 rounded-lg border border-rose-500/25 bg-rose-500/5 px-1.5 py-1">
+              <div className="flex min-w-0 items-center justify-between gap-1 rounded-md border border-rose-500/25 bg-rose-500/5 px-1.5 py-0.5">
                 <button
                   type="button"
                   className="inline-flex min-w-0 items-center gap-1 text-xs font-medium text-foreground"
@@ -1462,7 +1678,7 @@ export function ShinyLabPage() {
                   <Button
                     size="sm"
                     variant={draft.fenceEditMode === 'hard_fence' ? 'default' : 'outline'}
-                    className="h-6 px-1.5 text-[10px]"
+                    className="h-5 px-1.5 text-[10px]"
                     title="在地图上手绘障碍硬围栏多边形"
                     onClick={() => setDockMode(draft.fenceEditMode === 'hard_fence' ? 'browse' : 'hard_fence')}
                   >
@@ -1471,7 +1687,7 @@ export function ShinyLabPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    className="h-6 gap-0.5 px-1.5 text-[10px]"
+                    className="h-5 gap-0.5 px-1.5 text-[10px]"
                     disabled={!canAutoGenerateHardFences || hardFenceBusy || route.waypoints.length === 0}
                     title={
                       canAutoGenerateHardFences
@@ -1611,21 +1827,49 @@ export function ShinyLabPage() {
         )}
       </fieldset>
 
-      {/* 底部地图交互模式切换栏：浏览 / 节点 / 软围栏 / 巡逻环 / 硬围栏 */}
+      {/* 底部地图交互模式切换栏：左侧 浏览/节点/软围栏/巡逻环/硬围栏，右侧 飞行/陆行 */}
       <fieldset disabled={busy} className="min-w-0 w-full shrink-0 space-y-1.5 overflow-hidden border-t bg-muted/15 px-3 py-2">
-        <Segmented
-          aria-label="刷闪地图编辑工具"
-          className="grid w-full grid-cols-5 [&_button]:h-6 [&_button]:min-w-0 [&_button]:px-1 [&_button]:text-[11px]"
-          value={activeDockMode}
-          onValueChange={setDockMode}
-          options={[
-            { value: 'browse', label: '浏览', disabled: !route },
-            { value: 'waypoint', label: '节点', disabled: !route },
-            { value: 'soft_fence', label: '软围栏', disabled: !route },
-            { value: 'patrol_loop', label: '巡逻环', disabled: !route },
-            { value: 'hard_fence', label: '硬围栏', disabled: !route },
-          ]}
-        />
+        <div className="flex items-center gap-1.5">
+          <Segmented
+            aria-label="刷闪地图编辑工具"
+            className="w-fit shrink-0 [&_button]:h-6 [&_button]:min-w-0 [&_button]:px-1.5 [&_button]:text-[11px]"
+            value={activeDockMode}
+            onValueChange={setDockMode}
+            options={[
+              { value: 'browse', label: '浏览', disabled: !route },
+              { value: 'waypoint', label: '节点', disabled: !route },
+              { value: 'soft_fence', label: '软围栏', disabled: !route },
+              { value: 'patrol_loop', label: '巡逻环', disabled: !route },
+              { value: 'hard_fence', label: '硬围栏', disabled: !route },
+            ]}
+          />
+          <Segmented
+            aria-label="新绘制默认移动方式"
+            className="ml-auto w-fit shrink-0 rounded-full p-0.5 [&_button]:h-6 [&_button]:rounded-full [&_button]:px-1.5 [&_button]:text-[11px]"
+            value={draft.newLegGround ? 'ground' : 'flight'}
+            options={[
+              {
+                value: 'flight',
+                label: (
+                  <span aria-label="飞机航线" className="inline-flex items-center gap-0.5">
+                    <Plane className="size-3 text-primary" />
+                    <span>飞行</span>
+                  </span>
+                ),
+              },
+              {
+                value: 'ground',
+                label: (
+                  <span aria-label="脚印路线" className="inline-flex items-center gap-0.5">
+                    <Footprints className="size-3 text-warning" />
+                    <span>陆行</span>
+                  </span>
+                ),
+              },
+            ]}
+            onValueChange={(value) => draft.setNewLegMode(value === 'ground')}
+          />
+        </div>
         {(() => {
           const oob = (route?.waypoints ?? [])
             .map((w, idx) => ({

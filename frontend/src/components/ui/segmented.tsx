@@ -6,6 +6,7 @@ import { cn } from '@/lib/utils'
 export function Segmented({
   value,
   onValueChange,
+  onSameValueClick,
   options,
   className,
   compact,
@@ -13,6 +14,7 @@ export function Segmented({
 }: {
   value: string
   onValueChange: (v: string) => void
+  onSameValueClick?: (v: string) => void
   options: { value: string; label: ReactNode; hint?: string; disabled?: boolean }[]
   className?: string
   compact?: boolean
@@ -33,6 +35,9 @@ export function Segmented({
           value={o.value}
           title={o.hint}
           disabled={o.disabled}
+          onClick={() => {
+            if (o.value === value && !o.disabled) onSameValueClick?.(o.value)
+          }}
           className={cn(
             'rounded-lg px-3 text-[13px] text-muted-foreground transition-all outline-none',
             compact ? 'h-7 px-1.5 text-[11px]' : 'h-8',

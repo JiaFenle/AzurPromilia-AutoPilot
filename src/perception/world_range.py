@@ -213,6 +213,86 @@ def read_world_ranges(frame, ocr, *, max_candidates=4, budget_seconds=.8, clock=
         return (), 'enhancement_error:' + type(exc).__name__
 
 
+def read_distance_below_buoy(frame, ocr, center, *, budget_seconds=.35, clock=time):
+    """复用巡航浮标正下方局部 OCR（2× 放大 + 白字反色增强），返回 (distance_m, confidence, status)。
+
+    相比全屏 OCR（~480ms），仅裁切刚命中的 3D 浮标正下方 84×42 / 108×56 局部框，
+    1080p 耗时约 25–45ms，且直接绑定到该浮标坐标，避免误借用远处其他距离标签。
+    """
+    started = clock.perf_counter()
+    if frame is None or getattr(frame, 'ndim', 0) != 3 or center is None:
+        return None, 0.0, 'invalid_frame'
+    if not callable(ocr):
+        return None, 0.0, 'ocr_unavailable'
+    try:
+        import cv2
+        import numpy as np
+        height, width = frame.shape[:2]
+        scale = height / 1080.0
+        cx, cy = float(center[0]), float(center[1])
+        roi_specs = ((42.0, 11.0, 84.0, 42.0), (54.0, 8.0, 108.0, 56.0))
+        for half_w, y_off, box_w, box_h in roi_specs:
+            if clock.perf_counter() - started > budget_seconds:
+                return None, 0.0, 'budget_exceeded'
+            x = max(0, int(round(cx - half_w * scale)))
+            y = max(0, int(round(cy + y_off * scale)))
+            w = min(width - x, round(box_w * scale))
+            h = min(height - y, round(box_h * scale))
+            if w <= 0 or h <= 0:
+                continue
+            roi_img = frame[y:y + h, x:x + w]
+            if roi_img.size == 0:
+                continue
+            up = 2.0
+            uw, uh = max(1, int(round(w * up))), max(1, int(round(h * up)))
+            up_img = cv2.resize(roi_img, (uw, uh), interpolation=cv2.INTER_CUBIC)
+
+            def _parse(raw_boxes, pad_px: float = 0.0):
+                best = None
+                for box in raw_boxes or ():
+                    text = str(getattr(box, 'name', '')).strip()
+                    match = _DISTANCE.fullmatch(text)
+                    conf = float(getattr(box, 'confidence', 0.0))
+                    values = tuple(float(getattr(box, k, 0.0)) for k in ('x', 'y', 'width', 'height'))
+                    if (match is None or not math.isfinite(conf) or not .65 <= conf <= 1.0
+                            or not all(math.isfinite(v) for v in values)):
+                        continue
+                    dm = int(match[1])
+                    if not 1 <= dm <= 250:
+                        continue
+                    rbx, rby, rbw, rbh = values
+                    in_abs = (pad_px == 0.0 and x <= rbx < rbx + rbw <= x + w and y <= rby < rby + rbh <= y + h)
+                    in_up = (0 <= rbx < rbx + rbw <= uw + 2 * pad_px + 1.5 and 0 <= rby < rby + rbh <= uh + 2 * pad_px + 1.5)
+                    if in_up and not in_abs:
+                        bx, by = x + (rbx - pad_px) / up, y + (rby - pad_px) / up
+                        bw, bh = rbw / up, rbh / up
+                    else:
+                        bx, by, bw, bh = rbx, rby, rbw, rbh
+                    if (not 6 * scale <= bh <= 42 * scale or not 0 < bw <= 112 * scale
+                            or abs(bx + bw / 2 - cx) > 46 * scale):
+                        continue
+                    if best is None or conf > best[1]:
+                        best = (dm, conf)
+                return best
+
+            hit = _parse(ocr(frame=up_img, box=None, threshold=.65, log=False), pad_px=0.0)
+            if hit is not None:
+                return hit[0], hit[1], 'verified'
+            if clock.perf_counter() - started <= budget_seconds:
+                hsv_u = cv2.cvtColor(up_img, cv2.COLOR_BGR2HSV)
+                wmask = ((hsv_u[:, :, 2] >= 195) & (hsv_u[:, :, 1] <= 75)).astype(np.uint8) * 255
+                if int(np.count_nonzero(wmask)) >= 18:
+                    pad = 16
+                    bw_img = cv2.cvtColor(255 - wmask, cv2.COLOR_GRAY2BGR)
+                    bw_pad = cv2.copyMakeBorder(bw_img, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+                    hit = _parse(ocr(frame=bw_pad, box=None, threshold=.65, log=False), pad_px=float(pad))
+                    if hit is not None:
+                        return hit[0], hit[1], 'verified'
+        return None, 0.0, 'no_label'
+    except Exception as exc:
+        return None, 0.0, 'ocr_unavailable:' + type(exc).__name__
+
+
 def unique_range_evidence(result, *, label, frame_id, captured_at, context, same_category_count):
     """先只采用同帧同类唯一对唯一；多浮标不猜配对，不影响无OCR方位关联。"""
     if (result is None or result.status != 'ok' or result.frame_id != frame_id

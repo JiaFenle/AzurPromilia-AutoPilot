@@ -290,8 +290,6 @@ class ChildSessionDiagnosticsTests(unittest.TestCase):
         token = 'connect-command-secret'
 
         def request(cmd, **fields):
-            if cmd == 'check_env':
-                return {'is_ready': True}
             if cmd == 'connect':
                 return {'session_id': 7}
             if cmd == 'launch':
@@ -314,8 +312,6 @@ class ChildSessionDiagnosticsTests(unittest.TestCase):
         cleanup_tokens = []
 
         def request(cmd, **fields):
-            if cmd == 'check_env':
-                return {'is_ready': True}
             if cmd == 'connect':
                 return {'session_id': 7}
             if cmd == 'launch':
@@ -333,8 +329,7 @@ class ChildSessionDiagnosticsTests(unittest.TestCase):
                 self.manager.connect()
         self.assertNotIsInstance(ctx.exception, sessions.HostCommandError)
         self.assertEqual(cleanup_tokens, [token])
-        # Keep the private endpoint available for retry until exit is confirmed.
-        self.assertEqual(self.manager.worker_token, token)
+        self.assertIsNone(self.manager.worker_token)
         self.assertEqual(self.manager.state, 'error')
         self.assertIn('exit code: 5', self.manager.last_error)
         self.assertNotIn(token, str(ctx.exception) + self.manager.last_error + self.log_output.getvalue())

@@ -11,7 +11,9 @@ import { eggThiefResultCross, eggThiefResultForDiscovery } from '@/lib/egg-thief
 import { Panel } from '@/components/shell/Panel'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Segmented } from '@/components/ui/segmented'
 import { Select } from '@/components/ui/select'
+import { ShinyHistoryPanel } from '@/features/shiny-lab/ShinyHistoryPanel'
 import { isFresh, located } from '@/features/map/data'
 import { mapController } from '@/features/map/controller'
 import { SpeciesPortrait } from '@/features/map/portraits'
@@ -89,6 +91,8 @@ const estimatedPoint = (item: Discovery): [number, number] | null =>
 
 export function DiscoveriesPanel() {
   const mid = useUi((s) => s.mapId)
+  const discoveryTab = useUi((s) => s.discoveryTab)
+  const setDiscoveryTab = useUi((s) => s.setDiscoveryTab)
   const experimentalUnlocked = useUi((s) => s.experimentalUnlocked)
   const mapContext = useMapReadiness(mid)
   const refreshCycle = useRefreshCycle()
@@ -104,6 +108,7 @@ export function DiscoveriesPanel() {
   const reviews = reviewsQuery.data?.reviews ?? {}
   const reviewLocked = health.data?.readonly !== false || setReview.isPending
   const selected = useUi((state) => state.discoverySelection)
+  const expanded = useUi((state) => state.discoveryExpanded)
   const setSelected = useUi((state) => state.selectDiscovery)
   const [message, setMessage] = useState('')
   const [exportMode, setExportMode] = useState(false)
@@ -377,7 +382,42 @@ export function DiscoveriesPanel() {
       useUi.getState().setRunId(runId)
   }
 
-  if (!mapContext.ready) return <MapReadinessPanel title="发现" context={mapContext} />
+  const tabBar = (
+    <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2">
+      <Segmented
+        aria-label="发现类型切换"
+        className="w-full"
+        value={discoveryTab}
+        onValueChange={(v) => setDiscoveryTab(v === 'shiny' ? 'shiny' : 'patrol')}
+        options={[
+          { value: 'patrol', label: '巡航发现' },
+          { value: 'shiny', label: '刷闪发现' },
+        ]}
+      />
+    </div>
+  )
+
+  if (discoveryTab === 'shiny') {
+    return (
+      <div className="flex h-full min-w-0 flex-col overflow-hidden">
+        {tabBar}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <ShinyHistoryPanel />
+        </div>
+      </div>
+    )
+  }
+
+  if (!mapContext.ready) {
+    return (
+      <div className="flex h-full min-w-0 flex-col overflow-hidden">
+        {tabBar}
+        <div className="min-h-0 flex-1">
+          <MapReadinessPanel title="发现" context={mapContext} />
+        </div>
+      </div>
+    )
+  }
 
   type DiscoveryStatus = 'active' | 'vanished' | 'captured' | 'false_positive'
   const getDiscoveryStatus = (item: Discovery, kind: 'sightings' | 'eggs'): DiscoveryStatus => {
@@ -513,14 +553,17 @@ export function DiscoveriesPanel() {
   ).size
   const allExportSelected = exportableKeys.length > 0 && exportableKeys.every((k) => selectedExportKeys.includes(k))
   return (
-    <Panel
-      title="发现"
-      subtitle="北京时间 04:00 刷新周期"
+    <div className="flex h-full min-w-0 flex-col overflow-hidden">
+      {tabBar}
+      <div className="min-h-0 flex-1">
+        <Panel
+          title="巡航发现"
+          subtitle="每日 04:00 刷新"
       actions={
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <Select
             aria-label="按范围筛选发现"
-            className="h-8 w-[124px] text-xs"
+            className="h-8 w-[112px] text-xs"
             value={effectiveScope}
             onValueChange={(value) => {
               setScopeFilter(value)
@@ -535,7 +578,7 @@ export function DiscoveriesPanel() {
           <Button
             size="sm"
             variant={exportMode ? 'secondary' : 'outline'}
-            className="h-8 gap-1.5 px-2.5 text-xs"
+            className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
             disabled={!exportableKeys.length || Boolean(exportingProgress)}
             title="勾选一条或多条发现记录，可导出到本地或直接上传到线路库供核实误报与 CNN 训练"
             onClick={() => {
@@ -720,13 +763,14 @@ export function DiscoveriesPanel() {
             const runTag = String(item.evidence_run_id ?? item.run_id ?? '').trim()
             const isChecked = selectedExportKeys.includes(key)
             const isSelected = selected === key
+            const isExpanded = isSelected && expanded
             const isSus = isSuspectedDiscovery(item)
             const focusPoint = () => {
               if (exportMode && runTag) {
                 toggleExportKey(key)
                 return
               }
-              setSelected(isSelected ? null : key)
+              setSelected(isExpanded ? null : key, { expand: !isExpanded })
               if (pos) mapController.flyTo(pos[0], pos[1])
             }
             return (
@@ -742,14 +786,14 @@ export function DiscoveriesPanel() {
                     focusPoint()
                   }
                 }}
-                title={exportMode ? '勾选/取消勾选以批量导出' : '点击定位到地图并展开详情'}
+                title={exportMode ? '勾选/取消勾选以批量导出' : isExpanded ? '点击收起详情' : '点击定位到地图并展开详情'}
                 className={cn(
                   'flex cursor-pointer flex-col gap-2 rounded-xl border p-2.5 transition-all outline-none focus-visible:ring-[3px] focus-visible:ring-ring',
                   isSus && 'border-dashed',
                   exportMode && isChecked
                     ? 'border-primary/65 bg-primary/[0.08] shadow-xs'
                     : isSelected
-                      ? 'border-primary/60 bg-primary/[0.05] shadow-xs'
+                      ? 'border-primary bg-primary/[0.08] ring-2 ring-primary/35 shadow-sm'
                       : isSus
                         ? 'border-warning/60 bg-card/55 hover:border-primary/60 hover:bg-muted/35'
                         : kind === 'sightings'
@@ -946,7 +990,7 @@ export function DiscoveriesPanel() {
                 )}
 
                 {/* 点击卡片展开内联详情 */}
-                {isSelected && active && (
+                {isExpanded && active && (
                   <div className="mt-1 border-t border-border/50 pt-2" onClick={(e) => e.stopPropagation()}>
                     <DiscoveryEvidence
                       key={`${mid}:${selected}`}
@@ -1042,7 +1086,7 @@ export function DiscoveriesPanel() {
                     size="sm"
                     variant="ghost"
                     className="h-5 shrink-0 px-1.5 text-[10.5px]"
-                    onClick={() => setSelected(discoveryKey(kind, item, true))}
+                    onClick={() => setSelected(discoveryKey(kind, item, true), { expand: true })}
                   >
                     查看
                   </Button>
@@ -1168,6 +1212,8 @@ export function DiscoveriesPanel() {
           )}
         </details>
       )}
-    </Panel>
+        </Panel>
+      </div>
+    </div>
   )
 }

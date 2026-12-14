@@ -21,6 +21,18 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    rollupOptions: { output: { manualChunks: { map: ['leaflet'], ui: ['radix-ui'] } } },
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) return 'react'
+          if (/[\\/]node_modules[\\/](@tanstack[\\/]react-query|zustand)[\\/]/.test(id)) return 'query'
+          if (/[\\/]node_modules[\\/]lucide-react[\\/]/.test(id)) return 'icons'
+          if (/[\\/]node_modules[\\/]leaflet[\\/]/.test(id)) return 'map'
+          if (/[\\/]node_modules[\\/](radix-ui|@radix-ui|class-variance-authority|clsx|tailwind-merge)[\\/]/.test(id)) return 'ui'
+          return undefined
+        },
+      },
+    },
   },
 })

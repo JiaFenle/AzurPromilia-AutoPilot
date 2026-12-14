@@ -66,6 +66,9 @@ class _Session:
         self.stop_tail = None
         self.last_gather_key_at = -math.inf
         self.wall_offset = time.time() - time.perf_counter()
+        self.observer = None
+        self._prev_keys: set[str] = set()
+        self._stop_hotkey_down: bool = False
 
     def guide(self, now):
         # 只从已采到的时钟/状态派生 UI 提示；不读设备，不改变录制或回放准入。
@@ -320,6 +323,47 @@ class RecordingService:
                 self._require(session_id)
             return map_id, result
 
+    def compile_preview(self, session_id, *, purpose='auto', smoothing=50, trim_idle=True,
+                        route_name=None, farm_overrides=None):
+        from skibo.recording_compiler import compile_replayable_route
+        strength = 50 if smoothing is None else int(smoothing)
+        if not 0 <= strength <= 100:
+            raise RecordingError('平滑与精简强度须为 0～100 的整数')
+        with self.lock:
+            s = self._require(session_id)
+            if not s.done.is_set():
+                raise RecordingError('请先结束录制')
+            map_id = s.trace.map_id
+        with s.preview_lock:
+            with self.lock:
+                self._require(session_id)
+            result = compile_replayable_route(
+                s.trace, s.world, purpose=purpose, smoothing=strength,
+                trim_idle=bool(trim_idle), route_name=route_name,
+                farm_overrides=farm_overrides,
+            )
+            with self.lock:
+                self._require(session_id)
+            return map_id, result
+
+    def compile_macro(self, session_id, *, smoothing=50, route_name=None):
+        from skibo.recording_compiler import compile_macro_route
+        strength = 50 if smoothing is None else int(smoothing)
+        if not 0 <= strength <= 100:
+            raise RecordingError('平滑与精简强度须为 0～100 的整数')
+        with self.lock:
+            s = self._require(session_id)
+            if not s.done.is_set():
+                raise RecordingError('请先结束录制')
+            map_id = s.trace.map_id
+        with s.preview_lock:
+            with self.lock:
+                self._require(session_id)
+            result = compile_macro_route(s.trace, s.world, smoothing=strength, route_name=route_name)
+            with self.lock:
+                self._require(session_id)
+            return map_id, result
+
     def close(self):
         with self.lock:
             self.closed = True
@@ -475,6 +519,18 @@ class RecordingService:
                     pause_relative()
                 return
             s.checkpoint()
+            stop_hot = getattr(source, 'stop_hotkey_pressed', None)
+            hotkey_down = bool(stop_hot(window)) if callable(stop_hot) else False
+            if hotkey_down and not s._stop_hotkey_down:
+                s._stop_hotkey_down = True
+                if s.stop_tail is None:
+                    try:
+                        self.end(s.trace.id)
+                    except Exception:
+                        pass
+                return
+            if not hotkey_down:
+                s._stop_hotkey_down = False
             keys = source.keys(window)
             key_stamp = time.perf_counter()
             s.checkpoint()
@@ -514,6 +570,15 @@ class RecordingService:
                     s.turn_queue.extend(p for p in packets if p[0] >= s.mouse_after)
                 if 'F' in keys:
                     s.last_gather_key_at = key_stamp
+                # 上/下坐骑键（T）上升沿 & 战斗键即时同步给视觉观测器的三态状态机，驱动方案 D / 方案 F 切换。
+                obs = s.observer
+                prev_k = s._prev_keys
+                if obs is not None:
+                    if 'T' in keys and 'T' not in prev_k and hasattr(obs, 'note_mount_toggle'):
+                        obs.note_mount_toggle(key_stamp)
+                    if any(ck in keys for ck in ('1', '2', '3', 'Q', 'E', 'R', 'LMB')) and hasattr(obs, 'note_combat_key'):
+                        obs.note_combat_key(key_stamp)
+                s._prev_keys = set(keys)
                 previous_sample, s.last_sample = s.last_sample, key_stamp
                 s.pending.append((key_stamp, keys, packets is not None))
                 tail = s.stop_tail  # 请求可能在本轮读取期间到达；首次静止仍以本轮完成时间为准。
@@ -532,6 +597,8 @@ class RecordingService:
         try:
             s.checkpoint()
             observer = observer_factory(s.checkpoint)
+            with self.lock:
+                s.observer = observer
             previous_epoch = -1
             while not s.done.is_set():
                 with self.lock:
@@ -631,7 +698,9 @@ class RecordingService:
                         trace.segment_issues[trace.segment].add('相对转向时序不连续。')
             else:
                 s.discard_pending()
-            trace.frame(stamp, result.position, result.heading, result.flight, anchor=result.anchor)
+            trace.frame(stamp, result.position, result.heading, result.flight, anchor=result.anchor,
+                        locomotion=getattr(result, 'locomotion', ''),
+                        localizer_backend=getattr(result, 'localizer_backend', ''))
             if getattr(result, 'interact_text', ''):
                 trace.note_interact(stamp, result.interact_text)
             now = time.perf_counter()
@@ -646,7 +715,10 @@ class RecordingService:
                 s.current = dict(source='recording_bigmap' if result.anchor else 'recording_sift',
                     map_id=trace.map_id, session_id=trace.id, frame_seq=trace.seq,
                     x=float(result.position[0]), y=float(result.position[1]),
-                    heading=trace.heading if not result.anchor else None, captured_at=stamp,
+                    heading=trace.heading if not result.anchor else None,
+                    locomotion=trace.locomotion,
+                    localizer_backend=trace.localizer_backend,
+                    captured_at=stamp,
                     expires=stamp + POSITION_TTL,
                     expires_at_ms=int((s.wall_offset + stamp + POSITION_TTL) * 1000))
             else:

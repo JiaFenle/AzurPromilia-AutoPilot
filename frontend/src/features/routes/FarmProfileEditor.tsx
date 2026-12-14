@@ -122,11 +122,11 @@ export function FarmProfileEditor({
   const softEditing = draft.fenceEditMode === 'soft_fence'
 
   return (
-    <div className="shrink-0 space-y-1.5 border-b bg-muted/15 px-3 py-2 text-xs">
-        <fieldset disabled={disabled} className="space-y-1.5">
+    <div className="shrink-0 space-y-1 bg-background px-3 py-1 text-xs">
+        <fieldset disabled={disabled} className="space-y-1">
           {/* 软围栏（左）与硬围栏（右）统一并排单行；硬围栏按钮较多，略向右分配更宽比例防文字省略 */}
           <div className="grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)] gap-1.5">
-            <div className="flex min-w-0 items-center justify-between gap-1 rounded-lg border border-amber-500/25 bg-amber-500/5 px-1.5 py-1">
+            <div className="flex min-w-0 items-center justify-between gap-1 rounded-md border border-amber-500/25 bg-amber-500/5 px-1.5 py-0.5">
               <button
                 type="button"
                 className="inline-flex min-w-0 items-center gap-1 text-xs font-medium text-foreground"
@@ -149,7 +149,7 @@ export function FarmProfileEditor({
                   type="button"
                   size="sm"
                   variant={softEditing ? 'default' : 'outline'}
-                  className="h-6 shrink-0 px-1.5 text-[10px]"
+                  className="h-5 shrink-0 px-1.5 text-[10px]"
                   onClick={onToggleSoftFenceEdit}
                 >
                   {softEditing ? '编辑中' : '编辑'}

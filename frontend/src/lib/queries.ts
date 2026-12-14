@@ -125,8 +125,14 @@ export const useSpecialKiboAlarm = () => useQuery({
 export function useSpecialKiboAlarmSet() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (value: boolean | File | 'default') => typeof value === 'boolean' ? api.setSpecialKiboAlarm(value)
-      : value === 'default' ? api.resetSpecialKiboAlarmSound() : api.setSpecialKiboAlarmSound(value),
+    mutationFn: (value: boolean | { enabled?: boolean; repeat_count?: number } | File | 'default') =>
+      typeof value === 'boolean'
+        ? api.setSpecialKiboAlarm(value)
+        : value === 'default'
+          ? api.resetSpecialKiboAlarmSound()
+          : value instanceof File
+            ? api.setSpecialKiboAlarmSound(value)
+            : api.setSpecialKiboAlarm(value),
     onSuccess: result => qc.setQueryData(specialKiboAlarmKey, result),
   })
 }
@@ -253,6 +259,88 @@ export function useRecordingDraft(state: ManualRecording | undefined, mid: strin
   }
 }
 
+export interface RecordingCompileConfig {
+  session: string | null
+  purpose: 'auto' | 'patrol' | 'shiny' | 'farm'
+  smoothing: number
+  trimIdle: boolean
+  routeName: string
+  showRaw: boolean
+  fenceRadiusM: string
+  dwellSeconds: string
+  actionsText: string
+  loopMode: 'respawn_wait' | 'tp_reset'
+}
+
+const defaultCompileConfig = (session: string | null): RecordingCompileConfig => ({
+  session,
+  purpose: 'auto',
+  smoothing: defaultSmoothing,
+  trimIdle: true,
+  routeName: '',
+  showRaw: false,
+  fenceRadiusM: '',
+  dwellSeconds: '',
+  actionsText: '',
+  loopMode: 'respawn_wait',
+})
+
+const useRecordingCompileStore = create<RecordingCompileConfig>(() => defaultCompileConfig(null))
+
+export function useRecordingCompilePreview(state: ManualRecording | undefined, mid: string, enabled = true) {
+  const saved = useRecordingCompileStore()
+  const session = state?.status === 'stopped' && state.map_id === mid ? state.session_id : null
+  const cfg = saved.session === session ? saved : defaultCompileConfig(session)
+  const fenceNum = Number(cfg.fenceRadiusM)
+  const dwellNum = Number(cfg.dwellSeconds)
+  const parsedActions = cfg.actionsText
+    .split(/[\s,，、>+]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  const farmOverrides =
+    (cfg.fenceRadiusM.trim() && Number.isFinite(fenceNum) && fenceNum > 0) ||
+    (cfg.dwellSeconds.trim() && Number.isFinite(dwellNum) && dwellNum > 0) ||
+    parsedActions.length > 0 ||
+    cfg.loopMode !== 'respawn_wait'
+      ? {
+          ...(cfg.fenceRadiusM.trim() && Number.isFinite(fenceNum) && fenceNum > 0 ? { fence_radius_m: fenceNum } : {}),
+          ...(cfg.dwellSeconds.trim() && Number.isFinite(dwellNum) && dwellNum > 0 ? { dwell_seconds: dwellNum } : {}),
+          ...(parsedActions.length > 0 ? { actions: parsedActions } : {}),
+          loop_mode: cfg.loopMode,
+        }
+      : null
+  const payload = session
+    ? {
+        session_id: session,
+        purpose: cfg.purpose,
+        smoothing: cfg.smoothing,
+        trim_idle: cfg.trimIdle,
+        route_name: cfg.routeName.trim() || null,
+        farm_overrides: farmOverrides,
+      }
+    : null
+  const canQuery = enabled && !!payload && (state?.points.length ?? 0) >= 2
+  const query = useQuery({
+    queryKey: ['recording-compile-preview', mid, session, session ? state?.seq : null, payload] as const,
+    enabled: canQuery,
+    retry: false,
+    staleTime: 10_000,
+    queryFn: ({ signal }) => api.recordingCompilePreview(payload!, signal),
+  })
+  return {
+    query,
+    preview: canQuery ? query.data : undefined,
+    config: cfg,
+    payload,
+    configure: (patch: Partial<Omit<RecordingCompileConfig, 'session'>>) =>
+      useRecordingCompileStore.setState(
+        prev => ({ ...(prev.session === session ? prev : defaultCompileConfig(session)), session, ...patch }),
+        true,
+      ),
+    reset: () => useRecordingCompileStore.setState(defaultCompileConfig(null), true),
+  }
+}
+
 export const useEnvironment = () =>
   useQuery({ queryKey: ['environment'], queryFn: api.environment, retry: false, staleTime: 0 })
 
@@ -355,6 +443,7 @@ export const useChildSessionConnect = () => useChildSessionMutation('connect', a
 export const useChildSessionDisconnect = () => useChildSessionMutation('disconnect', api.childSessionDisconnect, true)
 export const useChildSessionPreview = () => useChildSessionMutation('preview', api.childSessionPreview)
 export const useChildSessionLaunchGame = () => useChildSessionMutation('launch-game', api.childSessionLaunchGame)
+export const useChildSessionClearAlert = () => useChildSessionMutation('clear-alert', api.childSessionClearAlert)
 export const useChildSessionPending = () => useIsMutating({ mutationKey: childSessionMutationKey }) > 0
 
 export const useMaps = () => useQuery({ queryKey: ['maps'], queryFn: api.maps, staleTime: Infinity })
@@ -437,6 +526,7 @@ export function useMapWrite() {
         mapPoint: null,
         mapSearchOpen: false,
         discoverySelection: null,
+        discoveryExpanded: false,
         hoverRoute: null,
       })
       qc.setQueryData(['maps'], result.maps)
@@ -479,7 +569,7 @@ export function useObservations(mid: string, enabled = true) {
   const key = ['observations', mid] as const
   return useQuery({
     queryKey: key, enabled: enabled && context.ready, retry: false, staleTime: 0, gcTime: 30_000,
-    refetchOnMount: 'always', refetchIntervalInBackground: false,
+    refetchOnMount: 'always', refetchIntervalInBackground: true,
     queryFn: ({ signal }) => readObservationWindow(qc.getQueryData<ObservationView>(key),
       (stream, after) => api.observations(mid, stream, after, signal), signal),
     refetchInterval: enabled && context.ready ? OBSERVATION_POLL_MS : false,
@@ -678,7 +768,7 @@ interface RecordedFollowTarget {
 }
 
 /** 确认后才取票；一次预检只允许发出一次启动，失败不重试或回退到原始回放。 */
-export function useRecordedFollow(source: 'patrol' | 'workflow' = 'patrol') {
+export function useRecordedFollow(source: 'patrol' | 'workflows' = 'patrol') {
   const qc = useQueryClient()
   return useMutation({ mutationKey: recordedFollowKey, retry: false,
     mutationFn: async ({ mid, route, stillSelected }: RecordedFollowTarget) => {

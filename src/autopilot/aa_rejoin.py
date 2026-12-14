@@ -291,7 +291,11 @@ def perform(r, base, reason, *, started_at=None):
     report = r.auto_report.setdefault('stopped_recovery', dict(attempts=[],spent_seconds=0.,last_resume=None))
     last = report['last_resume']
     require(report['spent_seconds'] < MAX_TOTAL_SECONDS, 'rejoin_budget_exhausted')
-    require(last is None or last[0] != r.brain.cursor or plan.distance-last[1] >= MIN_RETRY_PROGRESS_M*r.units,
+    is_final_wp = bool(getattr(getattr(r.brain, 'target', None), 'final', False)) or (
+        bool(getattr(r, 'route', None)) and r.brain.cursor >= len(r.route) - 1
+    )
+    require(is_final_wp or last is None or last[0] != r.brain.cursor
+            or plan.distance - last[1] >= MIN_RETRY_PROGRESS_M * r.units,
             'rejoin_progress_insufficient')
     can_bigmap_anchor = (getattr(r, 'strategy', '') != '仅小地图'
                          and getattr(r, '_reanchors', 0) < getattr(r, 'MAX_REANCHORS', 0))

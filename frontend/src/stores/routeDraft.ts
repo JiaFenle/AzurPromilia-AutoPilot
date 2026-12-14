@@ -229,15 +229,25 @@ export const useRouteDraft = create<RouteDraftState>((set, get) => ({
     const stored = slotOf(state)
     stored.activeEdit = null
     stored.historyGroup = null
-    set({ ...emptySlot(), ...state.workspaces[workspace], workspace,
-      workspaces: { ...state.workspaces, [state.workspace]: stored }, adding: false, inserting: false, spawnPickMode: false, pickedSpawns: [] })
+    const nextSlot = state.workspaces[workspace]
+    set({
+      ...emptySlot(),
+      newLegGround: workspace === 'shiny',
+      ...nextSlot,
+      workspace,
+      workspaces: { ...state.workspaces, [state.workspace]: stored },
+      adding: false,
+      inserting: false,
+      spawnPickMode: false,
+      pickedSpawns: [],
+    })
     return true
   },
   anyDirty: () => {
     const state = get()
     return state.dirty || Object.entries(state.workspaces).some(([name, slot]) => name !== state.workspace && slot?.dirty)
   },
-  clearAll: () => set({ ...emptySlot(), workspaces: {}, adding: false, inserting: false, spawnPickMode: false, pickedSpawns: [] }),
+  clearAll: () => set((state) => ({ ...emptySlot(), newLegGround: state.workspace === 'shiny', workspaces: {}, adding: false, inserting: false, spawnPickMode: false, pickedSpawns: [] })),
   setNewLegMode: newLegGround => { if (!get().saving && !taskLocked()) set({ newLegGround }) },
   setSourceDigest: (route, sourceDigest) => {
     const current = get().route
@@ -340,10 +350,11 @@ export const useRouteDraft = create<RouteDraftState>((set, get) => ({
   selectionHistory: [],
   install: (route, dirty = false) => {
     if (taskLocked()) return
+    const isShiny = Boolean(route.farm_profile) || get().workspace === 'shiny'
     set({
       route: structuredClone(route),
       sourceDigest: route.recorded_edit?.source_digest ?? null,
-      newLegGround: route.waypoints.length > 1 && route.waypoints.slice(1).every(p => p.ground_arrival),
+      newLegGround: isShiny ? true : (route.waypoints.length > 1 && route.waypoints.slice(1).every(p => p.ground_arrival)),
       ...(isRecordedRoute(route) ? { adding:false, inserting:false, mapEditing:false } : {}),
       baseline: dirty ? '' : JSON.stringify(route),
       dirty,
@@ -670,7 +681,7 @@ export const useRouteDraft = create<RouteDraftState>((set, get) => ({
       inserting: state.inserting && points.length >= 2,
     })
   },
-  clear: () => set({ ...emptySlot(), adding: false, inserting: false }),
+  clear: () => set((state) => ({ ...emptySlot(), newLegGround: state.workspace === 'shiny', adding: false, inserting: false })),
 }))
 
 export async function confirmAllRouteLeave(discard = true) {

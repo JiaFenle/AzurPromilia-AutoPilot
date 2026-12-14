@@ -693,3 +693,218 @@ body:has(> #root > .game-map-overlay) { background: transparent; }
   transform-origin: 50% 50%;
   filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.8));
 }
+
+/* 2D 地图初始加载与切图：纯 GPU 合成焦点锐化显影 + 顶部非阻塞微光进度条 */
+@keyframes map-focus-reveal {
+  0% {
+    opacity: 0.08;
+    transform: scale(1.014);
+    filter: blur(5px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: blur(0px);
+  }
+}
+
+@keyframes map-shimmer-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.map-stage {
+  transform-origin: center center;
+}
+
+.map-stage[data-base-state='loading'] .leaflet-base-image-pane {
+  opacity: 0;
+  will-change: opacity, filter;
+}
+
+.map-stage[data-base-state='ready'] {
+  animation: map-focus-reveal 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.map-stage .leaflet-base-image-pane .leaflet-tile {
+  transition: opacity 160ms ease-out;
+}
+
+.map-shimmer-track {
+  position: absolute;
+  inset: 0 0 auto 0;
+  z-index: 500;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  background: color-mix(in oklab, var(--primary) 16%, transparent);
+}
+
+.map-shimmer-bar {
+  height: 100%;
+  width: 38%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in oklab, var(--primary) 88%, white 12%) 50%,
+    transparent 100%
+  );
+  will-change: transform;
+  animation: map-shimmer-sweep 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .map-stage[data-base-state='ready'] {
+    animation: none;
+  }
+  .map-stage .leaflet-base-image-pane .leaflet-tile {
+    transition: none;
+  }
+  .map-shimmer-bar {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
+  }
+}
+
+/* 桌面端微交互与浮层动效：纯 GPU 合成、短时长、结束后零常驻开销 */
+@keyframes ui-popover-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(var(--popover-ox, 0px), var(--popover-oy, -4px), 0) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ui-popover-out {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(0.98);
+  }
+}
+
+@keyframes ui-page-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ui-panel-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(6px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ui-rail-indicator-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-50%) scaleY(0.35);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(-50%) scaleY(1);
+  }
+}
+
+@keyframes ui-task-breathe {
+  0%, 100% {
+    opacity: 0.95;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.78);
+  }
+}
+
+.ui-popover-motion[data-side='bottom'] {
+  --popover-ox: 0px;
+  --popover-oy: -4px;
+  transform-origin: top center;
+}
+.ui-popover-motion[data-side='top'] {
+  --popover-ox: 0px;
+  --popover-oy: 4px;
+  transform-origin: bottom center;
+}
+.ui-popover-motion[data-side='left'] {
+  --popover-ox: 4px;
+  --popover-oy: 0px;
+  transform-origin: center right;
+}
+.ui-popover-motion[data-side='right'] {
+  --popover-ox: -4px;
+  --popover-oy: 0px;
+  transform-origin: center left;
+}
+.ui-popover-motion[data-state='open'] {
+  animation: ui-popover-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.ui-popover-motion[data-state='closed'] {
+  animation: ui-popover-out 100ms ease-in both;
+}
+
+.ui-page-enter {
+  animation: ui-page-enter 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ui-panel-enter {
+  animation: ui-panel-enter 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ui-rail-indicator {
+  animation: ui-rail-indicator-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ui-task-dot-running {
+  animation: ui-task-breathe 2s ease-in-out infinite;
+}
+
+.map-glass-surface {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.52),
+    0 2px 12px -2px rgb(0 0 0 / 0.16);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.dark .map-glass-surface {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 3px 14px -2px rgb(0 0 0 / 0.34);
+}
+
+.map-glass-surface:hover {
+  border-color: color-mix(in oklab, var(--foreground) 18%, var(--border));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-popover-motion[data-state='open'],
+  .ui-popover-motion[data-state='closed'],
+  .ui-page-enter,
+  .ui-panel-enter,
+  .ui-rail-indicator,
+  .ui-task-dot-running {
+    animation: none;
+  }
+}

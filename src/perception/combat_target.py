@@ -826,7 +826,7 @@ class ComboObservation:
     box: tuple[int, int, int, int] | None = None
 
 
-_COMBO_TPL_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+_COMBO_TPL_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
 
 
 def detect_combo_label(frame: np.ndarray) -> tuple[bool, float, tuple[int, int, int, int] | None]:
@@ -852,7 +852,7 @@ def detect_combo_label(frame: np.ndarray) -> tuple[bool, float, tuple[int, int, 
         raw = None
         for p in cands:
             if p.is_file():
-                raw = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
+                raw = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
                 if raw is not None:
                     break
         if raw is None:
@@ -860,17 +860,28 @@ def detect_combo_label(frame: np.ndarray) -> tuple[bool, float, tuple[int, int, 
         tw = max(24, int(round(raw.shape[1] * sx)))
         th = max(10, int(round(raw.shape[0] * sy)))
         rs = cv2.resize(raw, (tw, th), interpolation=cv2.INTER_AREA if sx < 1.0 else cv2.INTER_LINEAR)
-        t_gray = cv2.cvtColor(rs, cv2.COLOR_BGR2GRAY)
+        mask_f: np.ndarray | None = None
+        if rs.ndim == 3 and rs.shape[2] == 4:
+            m = (rs[:, :, 3] >= 128).astype(np.float32)
+            if float(m.sum()) >= 16.0:
+                mask_f = m
+            rs_bgr = rs[:, :, :3]
+        else:
+            rs_bgr = rs[:, :, :3] if rs.ndim == 3 else cv2.cvtColor(rs, cv2.COLOR_GRAY2BGR)
+        t_gray = cv2.cvtColor(rs_bgr, cv2.COLOR_BGR2GRAY)
         t_edge = cv2.magnitude(cv2.Sobel(t_gray, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(t_gray, cv2.CV_32F, 0, 1, ksize=3))
-        t_hsv = cv2.cvtColor(rs, cv2.COLOR_BGR2HSV)
+        t_hsv = cv2.cvtColor(rs_bgr, cv2.COLOR_BGR2HSV)
         t_bin = (
             (t_hsv[:, :, 0] >= 10) & (t_hsv[:, :, 0] <= 36)
             & (t_hsv[:, :, 1] >= 50) & (t_hsv[:, :, 1] <= 210)
             & (t_hsv[:, :, 2] >= 195)
         ).astype(np.float32)
-        tpl_pair = (t_edge, t_bin)
+        if mask_f is not None:
+            t_edge = t_edge * mask_f
+            t_bin = t_bin * mask_f
+        tpl_pair = (t_edge, t_bin, mask_f)
         _COMBO_TPL_CACHE[key] = tpl_pair
-    t_edge, t_bin = tpl_pair
+    t_edge, t_bin, mask_f = tpl_pair
     th, tw = t_edge.shape[:2]
     rx0, ry0 = int(fw * 0.19), int(fh * 0.28)
     rx1, ry1 = int(fw * 0.33), int(fh * 0.40)
@@ -885,8 +896,13 @@ def detect_combo_label(frame: np.ndarray) -> tuple[bool, float, tuple[int, int, 
         & (p_hsv[:, :, 1] >= 50) & (p_hsv[:, :, 1] <= 210)
         & (p_hsv[:, :, 2] >= 195)
     ).astype(np.float32)
-    re = cv2.matchTemplate(p_edge, t_edge, cv2.TM_CCOEFF_NORMED)
+    if mask_f is not None:
+        re = cv2.matchTemplate(p_edge, t_edge, cv2.TM_CCOEFF_NORMED, mask=mask_f)
+    else:
+        re = cv2.matchTemplate(p_edge, t_edge, cv2.TM_CCOEFF_NORMED)
     rb = cv2.matchTemplate(p_bin, t_bin, cv2.TM_CCOEFF_NORMED)
+    re = np.where(np.isfinite(re), re, -1.0)
+    rb = np.where(np.isfinite(rb), rb, -1.0)
     comb = 0.55 * re + 0.45 * rb
     _, mx, _, loc = cv2.minMaxLoc(comb)
     sc = float(mx)
@@ -959,7 +975,7 @@ class ComboHitTracker:
         return ComboObservation(True, hit_confirmed, glyph_px, round(diff_ratio, 3), box=box)
 
 
-_F_BREAK_TPL_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+_F_BREAK_TPL_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
 
 
 def detect_f_break_prompt(frame: np.ndarray) -> tuple[bool, float, tuple[int, int, int, int] | None]:
@@ -985,7 +1001,7 @@ def detect_f_break_prompt(frame: np.ndarray) -> tuple[bool, float, tuple[int, in
         raw = None
         for p in cands:
             if p.is_file():
-                raw = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
+                raw = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
                 if raw is not None:
                     break
         if raw is None:
@@ -993,19 +1009,30 @@ def detect_f_break_prompt(frame: np.ndarray) -> tuple[bool, float, tuple[int, in
         tw = max(24, int(round(raw.shape[1] * sx)))
         th = max(10, int(round(raw.shape[0] * sy)))
         rs = cv2.resize(raw, (tw, th), interpolation=cv2.INTER_AREA if sx < 1.0 else cv2.INTER_LINEAR)
-        t_gray = cv2.cvtColor(rs, cv2.COLOR_BGR2GRAY)
+        mask_f: np.ndarray | None = None
+        if rs.ndim == 3 and rs.shape[2] == 4:
+            m = (rs[:, :, 3] >= 128).astype(np.float32)
+            if float(m.sum()) >= 16.0:
+                mask_f = m
+            rs_bgr = rs[:, :, :3]
+        else:
+            rs_bgr = rs[:, :, :3] if rs.ndim == 3 else cv2.cvtColor(rs, cv2.COLOR_GRAY2BGR)
+        t_gray = cv2.cvtColor(rs_bgr, cv2.COLOR_BGR2GRAY)
         tgx = cv2.Sobel(t_gray, cv2.CV_32F, 1, 0, ksize=3)
         tgy = cv2.Sobel(t_gray, cv2.CV_32F, 0, 1, ksize=3)
         t_edge = cv2.magnitude(tgx, tgy)
-        t_hsv = cv2.cvtColor(rs, cv2.COLOR_BGR2HSV)
+        t_hsv = cv2.cvtColor(rs_bgr, cv2.COLOR_BGR2HSV)
         t_bin = ((t_hsv[:, :, 2] >= 190) & (t_hsv[:, :, 1] <= 95)).astype(np.float32)
-        tpl_pair = (t_edge, t_bin)
+        if mask_f is not None:
+            t_edge = t_edge * mask_f
+            t_bin = t_bin * mask_f
+        tpl_pair = (t_edge, t_bin, mask_f)
         _F_BREAK_TPL_CACHE[key] = tpl_pair
-    t_edge, t_bin = tpl_pair
+    t_edge, t_bin, mask_f = tpl_pair
     th, tw = t_edge.shape[:2]
-    # 实机 1080p 标定：「[F] 星鸣合击」独立固定在 x=1188..1352, y=554..586（与采集交互不共用位置，留 ±36px 缩放容差，<0.4ms）
-    rx0 = max(0, int(round(1150.0 * sx)))
-    ry0 = max(0, int(round(520.0 * sy)))
+    # 实机 1080p 标定：兼容角色中心偏右 [F] 图标位置 (1030,419) 与右侧交互列表 (1188..1352, 554..586)
+    rx0 = max(0, int(round(960.0 * sx)))
+    ry0 = max(0, int(round(380.0 * sy)))
     rx1 = min(fw, int(round(1410.0 * sx)))
     ry1 = min(fh, int(round(625.0 * sy)))
     roi = frame[ry0:ry1, rx0:rx1]
@@ -1015,7 +1042,7 @@ def detect_f_break_prompt(frame: np.ndarray) -> tuple[bool, float, tuple[int, in
     r_bin = ((r_hsv[:, :, 2] >= 190) & (r_hsv[:, :, 1] <= 95)).astype(np.float32)
     mx_b = 0.0
     if float(r_bin.sum()) >= 35.0 * sx * sy:
-        res_b = cv2.matchTemplate(r_bin, t_bin, cv2.TM_CCOEFF_NORMED)
+        res_b = cv2.matchTemplate(r_bin, t_bin, cv2.TM_CCOEFF_NORMED, mask=mask_f) if mask_f is not None else cv2.matchTemplate(r_bin, t_bin, cv2.TM_CCOEFF_NORMED)
         res_b = np.where(np.isfinite(res_b), res_b, -1.0)
         _, mx_b, _, loc_b = cv2.minMaxLoc(res_b)
         if mx_b >= 0.42:
@@ -1025,7 +1052,7 @@ def detect_f_break_prompt(frame: np.ndarray) -> tuple[bool, float, tuple[int, in
     rgx = cv2.Sobel(r_gray, cv2.CV_32F, 1, 0, ksize=3)
     rgy = cv2.Sobel(r_gray, cv2.CV_32F, 0, 1, ksize=3)
     r_edge = cv2.magnitude(rgx, rgy)
-    res_e = cv2.matchTemplate(r_edge, t_edge, cv2.TM_CCOEFF_NORMED)
+    res_e = cv2.matchTemplate(r_edge, t_edge, cv2.TM_CCOEFF_NORMED, mask=mask_f) if mask_f is not None else cv2.matchTemplate(r_edge, t_edge, cv2.TM_CCOEFF_NORMED)
     res_e = np.where(np.isfinite(res_e), res_e, -1.0)
     _, mx_e, _, loc_e = cv2.minMaxLoc(res_e)
     if mx_e >= 0.38:

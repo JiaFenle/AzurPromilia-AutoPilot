@@ -50,6 +50,12 @@ const samePlan = (a: ActivePatrolPlan, b?: ActivePatrolPlan) => b && a.run_id ==
   (a.scan_pulses?.length ?? 0) === (b.scan_pulses?.length ?? 0) &&
   a.waypoints.length === b.waypoints.length && a.waypoints.every((p, i) => p.x === b.waypoints[i].x && p.y === b.waypoints[i].y &&
     p.ground_arrival === b.waypoints[i].ground_arrival && p.recording_gap_before === b.waypoints[i].recording_gap_before)
+const samePausedOverview = (a: NonNullable<Snapshot['paused_overview']>, b?: Snapshot['paused_overview']) =>
+  Boolean(b) && a.run_id === b!.run_id && a.map_id === b!.map_id &&
+  a.coverage_radius_units === b!.coverage_radius_units &&
+  a.scan_pulses.length === b!.scan_pulses.length &&
+  a.planned_routes.length === b!.planned_routes.length &&
+  a.planned_routes.every((r, i) => r.route_id === b!.planned_routes[i].route_id && r.waypoints.length === b!.planned_routes[i].waypoints.length)
 
 export const useEngine = create<EngineState>((set, get) => {
   let expiry: ReturnType<typeof setTimeout> | undefined
@@ -90,7 +96,7 @@ export const useEngine = create<EngineState>((set, get) => {
       set((state) => ({
         connected,
         // 重连后必须等待新快照；不能用上一条 WebSocket 连接提供的恢复令牌或位姿。
-        ...(!connected ? { snapshot: { ...withoutTrackFix(state.snapshot), patrol: null, recovery: undefined, recovery_reason: undefined }, trackDisplay: null } : {}),
+        ...(!connected ? { snapshot: { ...withoutTrackFix(state.snapshot), patrol: null, paused_overview: null, recovery: undefined, recovery_reason: undefined }, trackDisplay: null } : {}),
       }))
     },
     setSnapshot: (incoming) => {
@@ -100,7 +106,12 @@ export const useEngine = create<EngineState>((set, get) => {
       const previousPlan = previous.snapshot.patrol?.active_plan
       // WS 重复携带同一冻结路线；保留引用，定位更新时不重建计划图层。
       if (plan && previousPlan && samePlan(plan, previousPlan)) {
-        snapshot = { ...incoming, patrol: { ...incoming.patrol!, active_plan: previousPlan } }
+        snapshot = { ...snapshot, patrol: { ...snapshot.patrol!, active_plan: previousPlan } }
+      }
+      const pausedOverview = incoming.paused_overview
+      const previousPausedOverview = previous.snapshot.paused_overview
+      if (pausedOverview && previousPausedOverview && samePausedOverview(pausedOverview, previousPausedOverview)) {
+        snapshot = { ...snapshot, paused_overview: previousPausedOverview }
       }
       const scopePlan = 'patrol' in incoming ? plan ?? null : undefined
       let trackDisplay = previous.trackDisplay

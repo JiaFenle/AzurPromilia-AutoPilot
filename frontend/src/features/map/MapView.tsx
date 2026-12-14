@@ -6,7 +6,7 @@ import { api } from '@/lib/api'
 import { isTaskActive } from '@/lib/patrol-state'
 import { recordedMarkers, routePaths } from '@/lib/route-geometry'
 import L from 'leaflet'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import {
@@ -228,7 +228,11 @@ const COLLECTIBLE_CATEGORY: Record<string, string> = {
   colChallenge: '探索挑战',
 }
 
+// 会话级去重：已预热的 z0 粗底 URL 不重复拉取，避免切换大地图或重渲染产生额外开销
+const prewarmedOverviews = new Set<string>()
+
 export function MapView() {
+  const qc = useQueryClient()
   const mapId = useUi((s) => s.mapId)
   const preferencesReady = useUi(s => s.preferencesReady)
   const maps = useMaps()
@@ -239,6 +243,57 @@ export function MapView() {
   useEffect(() => {
     if (preferencesReady && maps.isSuccess && maps.data?.length && !maps.data.some((m) => m.id === mapId)) setMapId(maps.data[0].id)
   }, [maps.data, maps.isSuccess, mapId, setMapId, preferencesReady])
+
+  // 空闲预热：当前地图几何与瓦片就绪后，利用浏览器空闲帧静默预热其余大地图的几何、瓦片元数据与 z0 粗底
+  useEffect(() => {
+    if (!geometry.data || !tiles.data?.available || !maps.data?.length) return
+    const others = maps.data.filter((m) => m.id && m.id !== mapId)
+    if (!others.length) return
+    let cancelled = false
+    const runPrewarm = () => {
+      if (cancelled) return
+      for (const m of others) {
+        const rev = m.revision ?? ''
+        void qc.prefetchQuery({
+          queryKey: ['geometry', m.id, rev],
+          queryFn: () => api.geometry(m.id, rev),
+          staleTime: Infinity,
+        }).catch(() => {})
+        void qc.prefetchQuery({
+          queryKey: ['tiles', m.id, rev],
+          queryFn: () => api.tiles(m.id, rev),
+          staleTime: Infinity,
+        }).then(() => {
+          if (cancelled) return
+          const meta = qc.getQueryData<TilesMeta>(['tiles', m.id, rev])
+          if (!meta?.available || (meta.min_z ?? 0) !== 0) return
+          const gen = (meta.display_revision ?? meta.revision ?? '').split(':')[0]
+          const url = api.tileUrl(m.id, gen).replace('{z}', '0').replace('{x}', '0').replace('{y}', '0')
+          if (prewarmedOverviews.has(url)) return
+          prewarmedOverviews.add(url)
+          const img = new Image()
+          img.decoding = 'async'
+          img.src = url
+        }).catch(() => {})
+      }
+    }
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number
+      cancelIdleCallback?: (id: number) => void
+    }
+    if (typeof win.requestIdleCallback === 'function') {
+      const id = win.requestIdleCallback(runPrewarm, { timeout: 1500 })
+      return () => {
+        cancelled = true
+        win.cancelIdleCallback?.(id)
+      }
+    }
+    const timer = window.setTimeout(runPrewarm, 600)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [geometry.data, tiles.data?.available, maps.data, mapId, qc])
   if (maps.error)
     return (
       <div role="alert" className="grid h-full place-items-center p-8 text-sm">
@@ -282,7 +337,14 @@ export function MapView() {
       </div>
     )
   if (!geometry.data) {
-    return <div className="grid h-full place-items-center text-sm text-muted-foreground">加载地图…</div>
+    return (
+      <div className="relative grid h-full place-items-center overflow-hidden text-sm text-muted-foreground">
+        <div aria-hidden="true" className="map-shimmer-track">
+          <div className="map-shimmer-bar" />
+        </div>
+        <span>加载地图…</span>
+      </div>
+    )
   }
   // 只在地图/几何变化时重建视口；底图元数据独立就绪，不能挡住几何。
   const { world_size: [width, height] } = geometry.data
@@ -303,6 +365,14 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
   const coverageRef = useRef<CoverageLayer | null>(null)
   const trajectoryLayers = useRef<{ layer: L.Polyline | L.CircleMarker; kind: string; points: WorldPoint[]; color: string }[]>([])
   const pulseDotLayers = useRef<L.CircleMarker[]>([])
+  // 多航线切换空窗期保留上一条航线的实际轨迹、实际覆盖与切人红点，直到下一条航线产出首帧实测点再卸载
+  const heldLiveRouteRef = useRef<{
+    runId: string
+    mapId: string
+    paths: ReturnType<typeof trajectoryShape>
+    pulses: { x: number; y: number; radius: number }[]
+    sweepRadius: number
+  } | null>(null)
   const guideRef = useRef<CoordinateGuideLayer | null>(null)
   const groups = useRef<Record<string, L.LayerGroup>>({})
   const followZoomSet = useRef(false)
@@ -586,23 +656,46 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
         e.tooltip.options.offset = [0, 0]
       }
     })
-    // 用户手动拖动地图 = 想自己看别处 → 自动关闭"跟随玩家"。
-    // dragstart 只由指针拖动触发，跟随用的 setView/panTo 不会触发。
+    let fitted = false
+    let userMoved = false
+    let autoFitting = false
+    // 用户手动拖动或缩放地图后不再在容器尺寸变化时强行重置视角；
+    // dragstart 只由指针拖动触发，程序 setView/panTo 不会触发。
     map.on('dragstart', () => {
+      userMoved = true
       const ui = useUi.getState()
       if (ui.followPlayer) ui.setFollowPlayer(false)
     })
+    map.on('zoomstart', () => {
+      if (!autoFitting) userMoved = true
+    })
 
-    // 容器尺寸变化（导航切换、面板开合）时重新量尺寸；首次拿到非零尺寸时适配全图
-    let fitted = false
+    // 容器尺寸变化（导航切换、面板开合、打开游戏后窗口布局稳定）时重新量尺寸；
+    // 用户尚未手动操作前持续保持上下贴边居中适配全图，避免在过渡尺寸锁死后缩小或偏右。
     const fitIfSized = () => {
       map.invalidateSize({ pan: false })
       const size = map.getSize()
-      if (fitted || size.x <= 0 || size.y <= 0) return
-      fitted = true
-      fitWorldToHeight(map, bounds, false)
-      mapController.attach(map, bounds)
-      setViewportReady(true)
+      if (size.x <= 0 || size.y <= 0) return
+      if (!fitted) {
+        fitted = true
+        autoFitting = true
+        try {
+          fitWorldToHeight(map, bounds, false)
+        } finally {
+          autoFitting = false
+        }
+        mapController.attach(map, bounds)
+        setViewportReady(true)
+        return
+      }
+      if (!userMoved && !followZoomSet.current) {
+        autoFitting = true
+        try {
+          fitWorldToHeight(map, bounds, false)
+        } finally {
+          autoFitting = false
+        }
+      }
     }
     const ro = new ResizeObserver(fitIfSized)
     ro.observe(el.current)
@@ -620,13 +713,15 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
       coverageRef.current = null
       trajectoryLayers.current = []
       pulseDotLayers.current = []
+      heldLiveRouteRef.current = null
       guideRef.current = null
       groups.current = {}
     }
   }, [geometry.id, geometry.revision, W, H, tile])
 
   useEffect(() => {
-    if (viewportReady && tiles) displayRef.current?.update(tiles)
+    // 瓦片元数据一就绪立刻加载 z0 粗底，不阻塞等 ResizeObserver / viewportReady
+    if (tiles) displayRef.current?.update(tiles)
   }, [tiles, viewportReady])
 
   const refreshCycle = useRefreshCycle()
@@ -637,14 +732,15 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
   const eggThiefPreview = eggThiefPlanForDisplay(eggThiefDisplayPlan, eggThiefDisplayConsumed, geometry.id, refreshCycle)
   const onPatrolPage = useUi((s) => s.page === 'patrol')
   const historic = useUi((s) => s.page === 'history')
-  const onShinyLab = useUi((s) => s.page === 'shinylab')
-  const shinyLabTab = useUi((s) => s.shinyLabTab)
+  const discoveryTab = useUi((s) => s.discoveryTab)
+  const routesTab = useUi((s) => s.routesTab)
+  const onShinyLab = useUi((s) => s.page === 'shinylab' || (s.page === 'routes' && s.routesTab === 'shiny'))
   const selectedShinyRecordId = useUi((s) => s.selectedShinyRecordId)
   const setSelectedShinyRecordId = useUi((s) => s.setSelectedShinyRecordId)
   const taskLocked = useEngine(s => isTaskActive(s.snapshot) || s.snapshot.recording_active === true)
   const draftRoute = useRouteDraft((s) => s.route)
-  const editing = useUi(s => s.page === 'routes' && !s.recordingGuide) || (onShinyLab && shinyLabTab === 'editor' && Boolean(draftRoute) && !taskLocked)
   const recording = useUi(s => s.page === 'routes' && s.recordingGuide)
+  const editing = (page === 'routes' && routesTab === 'patrol' && !recording) || (onShinyLab && !recording && Boolean(draftRoute) && !taskLocked)
   const derivedEdit = useRecordedEdit(geometry.id)
   const deriveRequest = useRef(derivedEdit.mutateAsync)
   deriveRequest.current = derivedEdit.mutateAsync
@@ -699,18 +795,21 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
   const snapshot = useEngine((s) => s.snapshot)
   const active = isTaskActive(snapshot) || snapshot.phase === '正在停止…'
   const activePlan = activePatrolPlan(snapshot, geometry.id)
+  const pausedPatrol = Boolean(snapshot.paused && !snapshot.recording_active && !historic && !editing && !recording)
+  const pausedOverview = pausedPatrol && snapshot.paused_overview?.map_id === geometry.id ? snapshot.paused_overview : null
   const observationView = observations.data?.stream_id && observations.data.map_id === geometry.id ? observations.data : null
   const liveTrajectory = useMemo(() => historic ? null : active
-    ? currentPatrolObservations(observationView, activePlan) : observationView,
-  [historic, active, observationView, activePlan])
+    ? currentPatrolObservations(observationView, activePlan, { includeAllRoutes: pausedPatrol }) : observationView,
+  [historic, active, observationView, activePlan, pausedPatrol])
   // 同一run从内存切归档时保留已提交线，等归档返回再替换，不能先清空一帧。
   const historyFallback = historic && runId === observationView?.run_id ? observationView : null
-  // 启动/换线等身份空窗，不把上一轮落盘轨迹或查询缓存当成本轮轨迹。
+  // 启动/换线等身份空窗，不把上一轮落盘轨迹或查询缓存当成本轮轨迹；但非运行态下空数组不应截断已落盘轨迹。
+  const hasLivePoints = Boolean(liveTrajectory?.points && liveTrajectory.points.length > 0)
   const trajectory = useMemo(() => historic ? viewer.data?.trajectory ?? historyFallback?.points ?? []
-    : liveTrajectory?.points ?? (active ? [] : viewer.data?.trajectory ?? []),
-  [historic, viewer.data?.trajectory, historyFallback?.points, liveTrajectory?.points, active])
+    : hasLivePoints ? liveTrajectory!.points : (active ? [] : viewer.data?.trajectory ?? []),
+  [historic, viewer.data?.trajectory, historyFallback?.points, liveTrajectory, hasLivePoints, active])
   const sweep = historic ? viewer.data?.trajectory_sweep ?? historyFallback?.sweep
-    : liveTrajectory?.sweep ?? (active || liveTrajectory ? null : viewer.data?.trajectory_sweep)
+    : hasLivePoints ? liveTrajectory!.sweep : (active ? null : viewer.data?.trajectory_sweep)
   const trajectoryPaths = useMemo(() => trajectoryShape(trajectory), [trajectory])
   // 与航线库共用缓存：保存回执即为新版本，不等待下一轮 viewer 聚合刷新。
   const savedStore = useRoutes(geometry.id).data?.route_store
@@ -1199,8 +1298,9 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
     const upmPlan = geometry.units_per_meter || 3.2768
     const idleBaseRadius = viewer.data?.coverage.radius_units ?? 0
     const idleRadius = idleBaseRadius > 0 ? idleBaseRadius * (78 / 45) : 78 * upmPlan
+    const pausedPlannedRoutes = pausedOverview && pausedOverview.planned_routes.length > 0 ? pausedOverview.planned_routes : null
     const radius = historic ? (viewer.data?.report_coverage?.radius_units ?? 0)
-      : live ? (activePlan?.coverage_radius_units ?? 0) : idleRadius
+      : live ? (activePlan?.coverage_radius_units ?? pausedOverview?.coverage_radius_units ?? 0) : idleRadius
     // 计划覆盖默认按 78m 半径，仅转弯角度 > 90° 的急弯处平滑收窄至 55m
     const cornerRadius = !historic && radius > 0 ? radius * (55 / 78) : undefined
     const allSaved = savedStore?.routes ?? []
@@ -1229,10 +1329,13 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
     const displayedRoutes = recording ? [] : historic
       ? (viewer.data?.planned_routes.map(r => ({ ...r, id: r.route_id })) ?? [])
       : editing ? (draftRoute ? [draftRoute] : [])
-        : live ? (activePlan ? [{ id: activePlan.route_id, name: activePlan.name, waypoints: activePlan.waypoints }] : [])
+        : live
+          ? (pausedPlannedRoutes
+            ? pausedPlannedRoutes.map(r => ({ ...r, id: r.route_id }))
+            : activePlan ? [{ id: activePlan.route_id, name: activePlan.name, waypoints: activePlan.waypoints }] : [])
           : idleRoutes
     for (const [i, r] of displayedRoutes.entries()) {
-      const rawPaths: PlannedWaypoint[][] = live && activePlan ? activePatrolPaths(activePlan)
+      const rawPaths: PlannedWaypoint[][] = live && activePlan && !pausedPlannedRoutes ? activePatrolPaths(activePlan)
         : r === draftRoute && draftPaths ? draftPaths : routePaths<PlannedWaypoint>(r)
       const wp0 = !isRecordedRoute(r) && rawPaths[0]?.length ? rawPaths[0][0] : undefined
       const tpLanding = wp0 ? findTpLanding(wp0, geometry.tp_landings) : null
@@ -1855,7 +1958,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
               }
               return
             }
-            useUi.getState().selectDiscovery(`${key}:${item.group_id ?? item.ref}`)
+            useUi.getState().selectDiscovery(`${key}:${item.group_id ?? item.ref}`, { expand: false })
           })
         const setHovered = (hovered: boolean) => {
           marker.getElement()?.classList.toggle('is-hovered', hovered)
@@ -2047,6 +2150,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
     viewer.data?.estimation_errors,
     active,
     activePlan,
+    pausedOverview,
     selected,
     quickScanOn,
     hoverRoute,
@@ -2077,17 +2181,52 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
   useEffect(() => {
     const g = groups.current
     if (!mapRef.current || !g.estimated) return
-    const paths = editing || recording ? [] : trajectoryPaths
+    const rawPaths = editing || recording ? [] : trajectoryPaths
     const upm = geometry.units_per_meter || 3.2768
-    const liveSweptRadius = active && !historic && activePlan?.coverage_radius_units ? activePlan.coverage_radius_units : 0
-    const baseSweepRadius = sweep?.radius_units ?? (historic ? viewer.data?.report_coverage?.radius_units : 0) ?? 0
+    const liveSweptRadius = active && !historic
+      ? (activePlan?.coverage_radius_units ?? pausedOverview?.coverage_radius_units ?? 0)
+      : 0
+    const rawSweepRadius = sweep?.radius_units ?? (historic ? viewer.data?.report_coverage?.radius_units : 0) ?? 0
     // 实际覆盖：基础底带 + 每次 1/2/3 切人处 95m 半径圆形实际覆盖面积（画布异步并集，不阻塞飞控）
     const pulseRadiusUnits = 95 * upm
     const reportPulses = (viewer.data?.report_coverage?.scan_pulses ?? [])
       .map((p) => ({ x: p.x, y: p.y, radius: pulseRadiusUnits }))
-    const livePulses = active && !historic
-      ? (paths.length > 0 ? (activePlan?.scan_pulses ?? []).map((p) => ({ x: p.x, y: p.y, radius: pulseRadiusUnits })) : [])
+    const activePulses = pausedOverview ? pausedOverview.scan_pulses : (activePlan?.scan_pulses ?? [])
+    const rawLivePulses = active && !historic
+      ? (pausedOverview || rawPaths.length > 0 ? activePulses.map((p) => ({ x: p.x, y: p.y, radius: pulseRadiusUnits })) : [])
       : reportPulses
+    let paths = rawPaths
+    let livePulses = rawLivePulses
+    let baseSweepRadius = rawSweepRadius
+    if (active && !historic && !editing && !recording) {
+      const currentRunId = activePlan?.run_id ?? pausedOverview?.run_id ?? observationView?.run_id ?? null
+      if (rawPaths.length > 0 && currentRunId) {
+        if (!pausedPatrol) {
+          heldLiveRouteRef.current = {
+            runId: currentRunId,
+            mapId: geometry.id,
+            paths: rawPaths,
+            pulses: rawLivePulses,
+            sweepRadius: rawSweepRadius,
+          }
+        }
+      } else if (
+        rawPaths.length === 0 &&
+        heldLiveRouteRef.current &&
+        heldLiveRouteRef.current.mapId === geometry.id &&
+        (!currentRunId || heldLiveRouteRef.current.runId === currentRunId)
+      ) {
+        // 换线空窗期（上条航线刚结束、下条航线正在 TP / 起飞准备、尚未产生首帧实测点）：
+        // 保留上条航线的实际航线、实际覆盖与切人红点，直到下条航线就位并自动聚焦后统一卸载。
+        paths = heldLiveRouteRef.current.paths
+        livePulses = heldLiveRouteRef.current.pulses
+        baseSweepRadius = heldLiveRouteRef.current.sweepRadius
+      } else if (currentRunId && heldLiveRouteRef.current && heldLiveRouteRef.current.runId !== currentRunId) {
+        heldLiveRouteRef.current = null
+      }
+    } else {
+      heldLiveRouteRef.current = null
+    }
     const mountedRadius = !historic
       ? (quickScanOn ? 78 * upm : 55 * upm)
       : (liveSweptRadius > 0 ? liveSweptRadius : (reportPulses.length > 0 ? Math.max(baseSweepRadius, 55 * upm) : baseSweepRadius))
@@ -2217,7 +2356,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
     }
     for (const old of previous.slice(next.length)) g.estimated.removeLayer(old.layer)
     trajectoryLayers.current = next
-  }, [trajectoryPaths, sweep?.radius_units, viewer.data?.report_coverage?.radius_units, viewer.data?.report_coverage?.scan_pulses, colors, historic, editing, recording, quickScanOn, active, activePlan?.coverage_radius_units, activePlan?.scan_pulses, geometry.units_per_meter])
+  }, [trajectoryPaths, sweep?.radius_units, viewer.data?.report_coverage?.radius_units, viewer.data?.report_coverage?.scan_pulses, colors, historic, editing, recording, quickScanOn, active, pausedPatrol, pausedOverview, activePlan?.coverage_radius_units, activePlan?.scan_pulses, geometry.units_per_meter])
 
   useEffect(() => {
     const group = groups.current.trajectoryRaw
@@ -3123,7 +3262,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
     }
   }, [x, y, heading, headingConfirmed, playerLabel, poseToken, poseScope, followPlayer, viewportReady, W, H, tile, persistentScan, persistentCoverage, quickScanOn, isFarmFollow, playerCursor])
   const onPatrol = useUi((s) => s.page === 'patrol')
-  const showShinyHistory = (onShinyLab && shinyLabTab === 'history') || onPatrol
+  const showShinyHistory = (page === 'discoveries' && discoveryTab === 'shiny') || onPatrol
   const shinyHistoryQuery = useQuery({
     queryKey: ['shiny-workshop-history', geometry.id],
     queryFn: () => api.shinyWorkshopHistory(geometry.id),
@@ -3174,6 +3313,9 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
           .bindTooltip(label, { direction: 'top', offset: [0, -Math.round(size / 2)] })
           .on('click', () => {
             setSelectedShinyRecordId(rec.id)
+            const ui = useUi.getState()
+            ui.setDiscoveryTab('shiny')
+            if (ui.page !== 'discoveries') ui.setPage('discoveries')
           })
           .addTo(group)
       }
@@ -3188,11 +3330,17 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
 
   const baseFailed = baseState === 'failed' || (!tiles?.available &&
     (tilesError || tiles?.state === 'failed' || tiles?.state === 'cancelled' || tiles?.state === 'changed'))
+  const baseLoading = baseState === 'loading' && !baseFailed && tiles?.state !== 'unavailable'
   const baseMessage = baseState === 'ready' ? null : tiles?.state === 'unavailable' ? '此地图尚无底图'
     : baseFailed ? '底图未能加载，可在地图管理中重新扫描' : '正在加载底图…'
   return (
-    <div className="relative h-full w-full">
-      <div ref={el} className="h-full w-full" />
+    <div className="relative h-full w-full overflow-hidden">
+      <div ref={el} className="map-stage h-full w-full" data-base-state={baseState} />
+      {baseLoading && (
+        <div aria-hidden="true" className="map-shimmer-track">
+          <div className="map-shimmer-bar" />
+        </div>
+      )}
       {viewportReady && recording && <RecordingOverlay mapRef={mapRef} mid={geometry.id} />}
       {editing && draftRoute && trackPreview?.route === draftRoute && (
         <p aria-label="地图对比图例" className="pointer-events-none absolute bottom-16 left-3 z-[500] rounded-lg border bg-card px-3 py-2 text-xs">
@@ -3203,7 +3351,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
       )}
       {editing && editError && <p role="alert" className="absolute bottom-20 left-3 z-[500] max-w-sm rounded-lg border bg-card px-3 py-2 text-xs text-destructive">{editError}</p>}
       {baseMessage && (
-        <p role="status" className="pointer-events-none absolute bottom-4 left-4 z-[500] rounded-lg border bg-card px-3 py-2 text-xs text-muted-foreground">
+        <p role="status" className="pointer-events-none absolute bottom-4 left-4 z-[500] rounded-lg border bg-card/85 px-3 py-2 text-xs text-muted-foreground backdrop-blur-sm">
           {baseMessage}
         </p>
       )}

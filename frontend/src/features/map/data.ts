@@ -66,7 +66,7 @@ export function trajectorySegments(points: TrajectoryPoint[]) {
       current[0].segment_id !== point.segment_id ||
       current[0].run_id !== point.run_id || current[0].map_id !== point.map_id ||
       current[0].route_id !== point.route_id || current[0].source !== point.source ||
-      current[0].phase !== point.phase || current[0].pause_epoch !== point.pause_epoch ||
+      current[0].pause_epoch !== point.pause_epoch ||
       current[0].anchor_epoch !== point.anchor_epoch || current[0].resume_epoch !== point.resume_epoch ||
       previous && previous.action_epoch !== point.action_epoch && !nativeConnection ||
       native && (current[0].capture_clock !== point.capture_clock || current[0].frame_clock !== point.frame_clock)
@@ -341,20 +341,33 @@ export function samePatrol(plan: ActivePatrolPlan, value?: Partial<PatrolIdentit
   return value?.run_id === plan.run_id && value.map_id === plan.map_id && value.route_id === plan.route_id
 }
 
-/** 增量查询缓存可能还留着上轮或同轮上一条路线，不能把它当当前路段。 */
-export function currentPatrolObservations(view: ObservationView | null, plan: ActivePatrolPlan | null): ObservationView | null {
+/** 增量查询缓存可能还留着上轮或同轮上一条路线，运行态只留当前航线；暂停态可放行同轮全部航线并在跨航线处断段。 */
+export function currentPatrolObservations(
+  view: ObservationView | null,
+  plan: ActivePatrolPlan | null,
+  options?: { includeAllRoutes?: boolean },
+): ObservationView | null {
   if (!view || view.state === 'unavailable') return null
   if (!plan) {
     return view.state === 'running' || view.state === 'paused' || view.state === 'stale' ? view : null
   }
   if (view.run_id !== plan.run_id || view.map_id !== plan.map_id) return null
+  const includeAllRoutes = Boolean(options?.includeAllRoutes)
   const points: TrajectoryPoint[] = []
-  let gap = false, native = false, estimated = false
+  let gap = false, native = false, estimated = false, mutated = false
+  let prevRouteId: string | undefined
   for (const point of view.points) {
     const sameRunAndMap = point.run_id === plan.run_id && point.map_id === plan.map_id
-    const routeMismatch = typeof point.route_id === 'string' && point.route_id !== '' && point.route_id !== plan.route_id
+    const routeMismatch = !includeAllRoutes && typeof point.route_id === 'string' && point.route_id !== '' && point.route_id !== plan.route_id
     if (!sameRunAndMap || routeMismatch) { gap = true; continue }
-    points.push(gap && !point.break_before ? { ...point, break_before: true } : point)
+    const crossRoute = includeAllRoutes && points.length > 0 && point.route_id !== prevRouteId
+    if ((gap || crossRoute) && !point.break_before) {
+      points.push({ ...point, break_before: true })
+      mutated = true
+    } else {
+      points.push(point)
+    }
+    prevRouteId = point.route_id
     gap = false
     native ||= point.kind === 'input_track_fix'
     estimated ||= point.kind === 'estimated'
@@ -365,7 +378,7 @@ export function currentPatrolObservations(view: ObservationView | null, plan: Ac
     note: native && estimated ? '融合估计与输入轨观测分别扫掠；输入轨不计实际覆盖或今日访问'
       : native ? '输入轨观测扫掠示意；不计实际覆盖或今日访问' : '融合估计轨迹的扫掠示意；显示去齿不改变覆盖记录',
   } : null
-  return { ...view, points: points.length === view.points.length ? view.points : points, sweep }
+  return { ...view, points: !mutated && points.length === view.points.length ? view.points : points, sweep }
 }
 
 /** 使用已冻结航点；明确缺口不接线，也不重读航线库的时间轴。 */

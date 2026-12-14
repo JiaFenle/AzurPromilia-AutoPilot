@@ -15,6 +15,8 @@ import time
 from src.interaction.flight import game_input_allowed
 
 
+_NATIVE_HOST_KEYS = frozenset(('W', 'A', 'S', 'D', 'Space', 'Ctrl', 'Shift', 'T', 'F'))
+
 _KEY_MAP = {
     'W': 'w',
     'A': 'a',
@@ -25,6 +27,13 @@ _KEY_MAP = {
     'Shift': 'shift',
     'T': 't',
     'F': 'f',
+    '1': '1',
+    '2': '2',
+    '3': '3',
+    'Q': 'q',
+    'E': 'e',
+    'R': 'r',
+    'LMB': 'lbutton',
 }
 
 _MOUSE_EVENT_CAP = 360
@@ -519,7 +528,10 @@ def run_macro_route(task, route, macro_track: dict, report: dict) -> dict:
     def _release_local():
         for k in list(held_now):
             try:
-                interaction.send_key_up(k)
+                if k == 'lbutton':
+                    ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
+                else:
+                    interaction.send_key_up(k)
             except Exception:
                 pass
         held_now.clear()
@@ -546,7 +558,11 @@ def run_macro_route(task, route, macro_track: dict, report: dict) -> dict:
                 game_hwnd = 0
 
         from src.interaction.native_input import find_native_input_host, run_native_macro_playback
-        if game_hwnd and find_native_input_host() is not None:
+        has_extended_keys = any(
+            ev.get('kind') in ('key_down', 'key_up') and str(ev.get('key') or '') not in _NATIVE_HOST_KEYS
+            for ev in events
+        )
+        if game_hwnd and not has_extended_keys and find_native_input_host() is not None:
             scaled_rows = []
             st_prev = 0.0
             for ev in events:
@@ -635,7 +651,10 @@ def run_macro_route(task, route, macro_track: dict, report: dict) -> dict:
                         raise RuntimeError('游戏窗口已切出前台或任务已停止，按键宏已安全松键退出')
                     if not guard.alive():
                         raise RuntimeError('按键宏回放失去游戏世界画面，已安全松键停止')
-                    if interaction.send_key_down(mapped, activate=False) is not False:
+                    if mapped == 'lbutton':
+                        ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)
+                        held_now.add(mapped)
+                    elif interaction.send_key_down(mapped, activate=False) is not False:
                         held_now.add(mapped)
                         if mapped == 'f':
                             f_down_at = ev_t
@@ -644,7 +663,10 @@ def run_macro_route(task, route, macro_track: dict, report: dict) -> dict:
                 raw_k = str(ev.get('key') or '')
                 mapped = _KEY_MAP.get(raw_k)
                 if mapped and mapped in held_now:
-                    interaction.send_key_up(mapped)
+                    if mapped == 'lbutton':
+                        ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
+                    else:
+                        interaction.send_key_up(mapped)
                     held_now.discard(mapped)
                     executed += 1
                     if mapped == 'f':

@@ -1,6 +1,7 @@
 import { LAYER_GROUPS, PAGE_TITLES } from '@/lib/layer-profiles'
 import { ChevronDown, ChevronRight, Crosshair, Layers, LocateFixed, Maximize, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -61,12 +62,8 @@ export function MapOverlay() {
       </div>
       <div data-map-name-occluder className="absolute top-3 right-3 flex items-center gap-2 whitespace-nowrap">
         <LayersButton />
-        {(page === 'patrol' || page === 'farm') && panelOpen && (
-          <>
-            <FocusRoutesButton />
-            <CollapsePanelButton />
-          </>
-        )}
+        {(page === 'patrol' || page === 'farm') && panelOpen && <FocusRoutesButton />}
+        {panelOpen && <CollapsePanelButton />}
         {!panelOpen && <ExpandPanelButton />}
       </div>
       <CursorReadout />
@@ -81,7 +78,7 @@ export function MapOverlay() {
         </Tip>
         <FollowButton />
         <div className="mx-1.5 my-0.5 h-px bg-border" />
-        <GameMapOverlayToggle />
+        <ExploreOverlayPopover />
         <div className="mx-1.5 my-0.5 h-px bg-border" />
         <PlayerCursorButton />
       </div>
@@ -447,32 +444,213 @@ const ITEMIZED_LAYER_KEYS = new Set([...COLLECTIBLE_LAYER_KEYS, ...EXPLORATION_L
 
 const POINT_LAYER_KEYS = new Set(['spawns', 'visited', 'officialEggs', 'visitedEggs', ...ITEMIZED_LAYER_KEYS])
 
-/** 巡航页浮层：聚焦已选线路。 */
-/** 游戏内大地图发现叠加开关（默认开启）；点击即时切换并持久化到界面偏好。 */
-function GameMapOverlayToggle() {
+/** 地图右下角可展开探索辅助小面板：收纳常驻HUD、常驻扫描（含覆盖范围）、自动刷新与大地图叠加。 */
+function ExploreOverlayPopover() {
+  const qc = useQueryClient()
   const query = useUiPreferences()
   const write = useUiPreferencesSet()
   const health = useHealth()
+  const mid = useUi((s) => s.mapId)
+  const manual = useManualObservation(mid)
   const connected = useEngine((s) => s.connected)
-  const enabled = useUi((s) => s.gameMapOverlayEnabled)
-  const disabled = write.isPending || !connected || !health.data || !query.data
-  const tip = enabled
-    ? '游戏大地图叠加（已开启）：游戏内打开大地图时叠加显示发现图标，点击关闭'
-    : '游戏大地图叠加（已关闭）：点击开启，游戏内打开大地图时叠加显示发现图标'
+  const taskActive = useEngine((s) => isTaskActive(s.snapshot) || s.snapshot.recording_active === true)
+
+  const overlayEnabled = useUi((s) => s.gameMapOverlayEnabled)
+  const hudChecked = useUi((s) => s.persistentCoordinates)
+  const scanChecked = useUi((s) => s.persistentScan)
+  const autoRefreshChecked = useUi((s) => s.persistentAutoRefresh)
+  const persistentCoverage = useUi((s) => s.persistentCoverage)
+  const setPersistentCoverage = useUi((s) => s.setPersistentCoverage)
+  const setFollowPlayer = useUi((s) => s.setFollowPlayer)
+
+  // 巡航/刷闪启停时后端会自动互斥关闭并恢复三项高开销功能，这里同步刷新前端偏好状态。
+  const prevTaskActiveRef = useRef(taskActive)
+  useEffect(() => {
+    if (prevTaskActiveRef.current === taskActive) return
+    prevTaskActiveRef.current = taskActive
+    qc.invalidateQueries({ queryKey: ['ui-preferences'] })
+    if (!taskActive) {
+      const timer = window.setTimeout(() => {
+        qc.invalidateQueries({ queryKey: ['ui-preferences'] })
+      }, 650)
+      return () => window.clearTimeout(timer)
+    }
+  }, [taskActive, qc])
+
+  const refreshIntervalItem = useConfigItem('快速扫描间隔(秒)')
+  const refreshInterval = (() => {
+    const raw = Number(refreshIntervalItem?.value)
+    return Number.isFinite(raw) && raw >= 1.8 ? raw : 4.5
+  })()
+
+  const baseDisabled = write.isPending || !connected || !health.data || !query.data
+  const observeDisabled = baseDisabled || taskActive
+  const activeCount = [hudChecked, scanChecked, autoRefreshChecked, overlayEnabled].filter(Boolean).length
+  const anyObserveOn = hudChecked || scanChecked
+
+  const handleToggleHud = (next: boolean) => {
+    if (next) setFollowPlayer(true)
+    write.mutate({ persistent_coordinates: next })
+  }
+  const handleToggleScan = (next: boolean) => {
+    if (next) setFollowPlayer(true)
+    write.mutate({ persistent_scan: next })
+  }
+  const handleCoverageChange = (val: 'off' | '60m' | '90m') => {
+    setPersistentCoverage(val)
+    if (!observeDisabled) write.mutate({ persistent_coverage: val })
+  }
+
   return (
-    <Tip content={tip} side="left">
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        aria-label="游戏大地图叠加"
-        aria-pressed={enabled}
-        disabled={disabled}
-        className={enabled ? 'bg-primary/15 text-primary hover:bg-primary/20' : 'text-muted-foreground'}
-        onClick={() => write.mutate({ game_map_overlay_enabled: !enabled })}
+    <Popover>
+      <Tip
+        content={activeCount > 0 ? `探索与叠加（已开启 ${activeCount} 项）` : '探索与叠加：常驻HUD / 常驻扫描 / 自动刷新 / 大地图叠加'}
+        side="left"
       >
-        <Layers />
-      </Button>
-    </Tip>
+        <PopoverTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="探索与叠加面板"
+            aria-pressed={activeCount > 0}
+            className={
+              activeCount > 0
+                ? 'relative overflow-visible bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-400'
+                : 'relative overflow-visible text-muted-foreground'
+            }
+          >
+            <Layers />
+            {activeCount > 0 && (
+              <span
+                aria-label={`已开启 ${activeCount} 项`}
+                className="pointer-events-none absolute -top-0.5 -right-0.5 z-10 flex size-3.5 min-w-3.5 items-center justify-center rounded-full bg-emerald-500 text-[9px] leading-none font-semibold text-white shadow-xs ring-[1.5px] ring-card tabular-nums"
+              >
+                {activeCount}
+              </span>
+            )}
+          </Button>
+        </PopoverTrigger>
+      </Tip>
+      <PopoverContent side="left" align="end" sideOffset={10} className="w-[316px] p-3.5">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Layers className="size-4 text-primary" />
+            <span className="text-xs font-semibold text-foreground">探索与叠加</span>
+          </div>
+          <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] text-muted-foreground tabular-nums">
+            {activeCount > 0 ? `已开 ${activeCount} 项` : '全部关闭'}
+          </span>
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="font-medium text-foreground">常驻 HUD</div>
+              <div className="text-[11px] text-muted-foreground">实时显示当前坐标并锁定地图跟随</div>
+            </div>
+            <Switch
+              aria-label="常驻HUD"
+              disabled={observeDisabled}
+              checked={hudChecked}
+              onCheckedChange={handleToggleHud}
+            />
+          </div>
+
+          <div className="space-y-2 border-t border-border/50 pt-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="font-medium text-foreground">常驻扫描</div>
+                <div className="text-[11px] text-muted-foreground">自由探索时静默记录特殊奇波与奇波蛋</div>
+              </div>
+              <Switch
+                aria-label="常驻扫描"
+                disabled={observeDisabled}
+                checked={scanChecked}
+                onCheckedChange={handleToggleScan}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 pl-1">
+              <span className="text-[11px] text-muted-foreground">覆盖范围</span>
+              <Segmented
+                compact
+                aria-label="常驻覆盖范围"
+                className="w-36 shrink-0"
+                value={persistentCoverage}
+                onValueChange={(val) => handleCoverageChange(val as 'off' | '60m' | '90m')}
+                options={[
+                  { value: 'off', label: '关', disabled: observeDisabled },
+                  { value: '60m', label: '60m', disabled: observeDisabled },
+                  { value: '90m', label: '90m', disabled: observeDisabled },
+                ]}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <div className="min-w-0">
+                <div className="font-medium text-foreground">自动刷新</div>
+                <div className="text-[11px] text-muted-foreground">每 {refreshInterval} 秒切人刷新扫描</div>
+              </div>
+              <Switch
+                aria-label="自动刷新"
+                disabled={observeDisabled}
+                checked={autoRefreshChecked}
+                onCheckedChange={(v) => write.mutate({ persistent_auto_refresh: v })}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 border-t border-border/50 pt-2.5">
+            <div className="min-w-0">
+              <div className="font-medium text-foreground">大地图叠加</div>
+              <div className="text-[11px] text-muted-foreground">游戏内打开大地图时叠加发现图标</div>
+            </div>
+            <Switch
+              aria-label="大地图叠加"
+              disabled={observeDisabled}
+              checked={overlayEnabled}
+              onCheckedChange={(v) => write.mutate({ game_map_overlay_enabled: v })}
+            />
+          </div>
+        </div>
+
+        {anyObserveOn && (
+          <div className="mt-3 flex items-center gap-1.5 rounded-lg bg-muted/50 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            <span
+              aria-hidden
+              className={
+                manual.current
+                  ? 'size-1.5 shrink-0 rounded-full bg-emerald-500'
+                  : 'size-1.5 shrink-0 animate-pulse rounded-full bg-warning'
+              }
+            />
+            <span className={manual.current ? 'truncate font-mono text-foreground tabular-nums' : 'truncate'}>
+              {manual.current
+                ? `X ${manual.current.x.toFixed(1)} · Y ${manual.current.y.toFixed(1)}${
+                    scanChecked && manual.scanStats && manual.scanStats.visited > 0
+                      ? ` · 今日已访 ${manual.scanStats.visited}`
+                      : ''
+                  }`
+                : manual.stage}
+            </span>
+          </div>
+        )}
+
+        {(write.error || query.error) && (
+          <p role="alert" className="mt-2 truncate text-[11px] text-destructive">
+            {write.error?.message ?? query.error?.message}
+          </p>
+        )}
+
+        <p className="mt-3 border-t border-border/50 pt-2 text-[10.5px] leading-relaxed text-muted-foreground">
+          巡航/刷闪启动时将自动
+          <strong className="font-semibold text-foreground">关闭</strong>
+          <strong className="font-semibold text-foreground">常驻扫描</strong>、
+          <strong className="font-semibold text-foreground">自动刷新</strong>和
+          <strong className="font-semibold text-foreground">大地图叠加</strong>
+          ，结束后自动恢复；以上功能开销较大，不需要时建议手动
+          <strong className="font-semibold text-foreground">关闭</strong>。
+        </p>
+      </PopoverContent>
+    </Popover>
   )
 }
 

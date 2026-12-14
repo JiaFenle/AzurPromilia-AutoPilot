@@ -5,6 +5,7 @@ import { Download, Upload } from 'lucide-react'
 import { confirmAction } from '@/lib/dialogs'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Segmented } from '@/components/ui/segmented'
 import { api } from '@/lib/api'
 import { useArchiveRuns, useReports, useHealth } from '@/lib/queries'
 import { useEngine } from '@/stores/engine'
@@ -123,7 +124,8 @@ function compressWaypointRanges(unreached: PlannedWaypoint[], allWaypoints: Plan
 /* 运行记录（DESIGN.md §5.4）。旧版把「记录」下拉塞在地图顶栏里，和实时巡航混在一起；
  * 这里单独成页：选中一条记录，地图显示那次的计划航线与实际轨迹（轨迹图层见 TASKS.md F2）。 */
 export function HistoryPanel() {
-  const { mapId, runId, setRunId, experimentalUnlocked } = useUi()
+  const { mapId, runId, setRunId, experimentalUnlocked, historyTab, setHistoryTab } = useUi()
+  const isShinyTab = historyTab === 'shiny'
   const mapContext = useMapReadiness(mapId)
   const geometry = useGeometry(mapId)
   const viewer = useViewer(mapId, runId)
@@ -138,10 +140,19 @@ export function HistoryPanel() {
   const [exportingState, setExportingState] = useState<'local' | 'hub' | null>(null)
   const [showArchive, setShowArchive] = useState(false)
 
-  const runs = viewer.data?.runs ?? []
-  const archivedRuns = reports.data?.archived_runs ?? viewer.data?.archived_runs ?? []
+  const matchesTab = (r: { run_kind?: 'patrol' | 'shiny' }) =>
+    isShinyTab ? r.run_kind === 'shiny' : r.run_kind !== 'shiny'
+
+  const allRuns = viewer.data?.runs ?? []
+  const allArchivedRuns = reports.data?.archived_runs ?? viewer.data?.archived_runs ?? []
+  const runs = allRuns.filter(matchesTab)
+  const archivedRuns = allArchivedRuns.filter(matchesTab)
   const selectableRunIds = runs.map((r) => r.id)
   const allRunsSelected = selectableRunIds.length > 0 && selectableRunIds.every((id) => selectedRunIds.includes(id))
+  const viewingCurrentTabRun = Boolean(
+    viewer.data?.run_id &&
+      (runs.some((r) => r.id === viewer.data?.run_id) || archivedRuns.some((r) => r.id === viewer.data?.run_id)),
+  )
 
   const toggleRunSelect = (id: string) => {
     setSelectedRunIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
@@ -224,14 +235,23 @@ export function HistoryPanel() {
     }
   }
 
-  const context = useRef({ mapId, runId })
-  if (context.current.mapId !== mapId || context.current.runId !== runId) context.current = { mapId, runId }
+  const context = useRef({ mapId, runId, historyTab })
+  if (context.current.mapId !== mapId || context.current.runId !== runId || context.current.historyTab !== historyTab) {
+    context.current = { mapId, runId, historyTab }
+  }
   useEffect(() => {
     setMessage('')
     setShowArchive(false)
     setExportMode(false)
     setSelectedRunIds([])
-  }, [mapId])
+  }, [mapId, historyTab])
+  useEffect(() => {
+    if (!viewer.data) return
+    if (viewingCurrentTabRun) return
+    if (runs.length > 0 && runId !== runs[0].id) {
+      setRunId(runs[0].id)
+    }
+  }, [historyTab, mapId, viewer.data, viewingCurrentTabRun, runs, runId, setRunId])
   const locked = busy || health.data?.readonly !== false || archive.isPending || confirming
   const manage = async (action: 'archive' | 'restore', requestedIds?: string[]) => {
     if (locked) return
@@ -241,16 +261,18 @@ export function HistoryPanel() {
       // 每次打开确认都从后端枚举全图报告，不用可能截断或陈旧的列表推断全部。
       const preview = await reports.refetch()
       if (preview.error || !preview.data) throw preview.error ?? new Error('报告预览失败')
-      const source = action === 'archive' ? preview.data.runs : preview.data.archived_runs
+      const rawSource = action === 'archive' ? preview.data.runs : preview.data.archived_runs
+      const source = requestedIds ? rawSource : rawSource.filter(matchesTab)
       const ids = requestedIds ?? source.map((r) => r.id)
       if (!ids.length) {
         setMessage('没有待操作的记录。')
         return
       }
-      if (ids.some((id) => !source.some((r) => r.id === id))) throw new Error('记录已变化，请重新选择')
+      if (ids.some((id) => !rawSource.some((r) => r.id === id))) throw new Error('记录已变化，请重新选择')
+      const tabLabel = isShinyTab ? '刷闪记录' : '巡航记录'
       if (
         !(await confirmAction(
-          `确认${action === 'archive' ? '清空当前地图记录列表（可恢复）' : '恢复归档记录'}，共 ${ids.length} 份报告？只修改归档索引，不删除或搬移原报告、截图，不影响发现、每日访问、配置或航线。确认期间新生成的报告不在本次集合内。`,
+          `确认${action === 'archive' ? `清空当前地图的${tabLabel}列表（可恢复）` : `恢复归档${tabLabel}`}，共 ${ids.length} 份报告？只修改归档索引，不删除或搬移原报告、截图，不影响发现、每日访问、配置或航线。确认期间新生成的报告不在本次集合内。`,
         ))
       )
         return
@@ -296,44 +318,84 @@ export function HistoryPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewer.data?.run_id, mapId])
 
-  if (!mapContext.ready) return <MapReadinessPanel title="记录" context={mapContext} />
+  const tabBar = (
+    <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2">
+      <Segmented
+        aria-label="记录类型切换"
+        className="w-full"
+        value={historyTab}
+        onValueChange={(v) => setHistoryTab(v === 'shiny' ? 'shiny' : 'patrol')}
+        options={[
+          { value: 'patrol', label: '巡航记录' },
+          { value: 'shiny', label: '刷闪记录' },
+        ]}
+      />
+    </div>
+  )
+
+  if (!mapContext.ready) {
+    return (
+      <div className="flex h-full min-w-0 flex-col overflow-hidden">
+        {tabBar}
+        <div className="min-h-0 flex-1">
+          <MapReadinessPanel title="记录" context={mapContext} />
+        </div>
+      </div>
+    )
+  }
 
   return (
-    <Panel title="记录" subtitle={`${runs.length} 次运行${archivedRuns.length ? ` · ${archivedRuns.length} 份归档` : ''}`}>
-      <div className="mb-4 flex flex-wrap items-center gap-2 border-b pb-3">
-        <Button
-          size="sm"
-          variant={exportMode ? 'secondary' : 'outline'}
-          className="h-7 gap-1.5 text-xs"
-          disabled={Boolean(exportingState)}
-          title="勾选一条或多条运行记录，可导出诊断包到本地或直接上传到线路库反馈排查"
-          onClick={() => {
-            if (!runs.length) {
-              void exportBundle([])
-              return
-            }
-            setExportMode((v) => {
-              const next = !v
-              if (next) {
-                const activeId = viewer.data?.run_id ?? runId ?? runs[0]?.id
-                setSelectedRunIds(activeId && selectableRunIds.includes(activeId) ? [activeId] : selectableRunIds.slice(0, 1))
-              } else {
-                setSelectedRunIds([])
+    <div className="flex h-full min-w-0 flex-col overflow-hidden">
+      {tabBar}
+      <div className="min-h-0 flex-1">
+    <Panel
+      title={isShinyTab ? '刷闪记录' : '巡航记录'}
+      subtitle={`${runs.length} 次运行${archivedRuns.length ? ` · ${archivedRuns.length} 份归档` : ''}`}
+      actions={
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8 shrink-0 px-2.5 text-xs"
+            disabled={locked || !runs.length}
+            onClick={() => void manage('archive')}
+          >
+            清空记录
+          </Button>
+          <Button
+            size="sm"
+            variant={exportMode ? 'secondary' : 'outline'}
+            className="h-8 shrink-0 gap-1.5 px-2.5 text-xs"
+            disabled={Boolean(exportingState)}
+            title="勾选一条或多条运行记录，可导出诊断包到本地或直接上传到线路库反馈排查"
+            onClick={() => {
+              if (!runs.length) {
+                void exportBundle([])
+                return
               }
-              return next
-            })
-          }}
-        >
-          <Download />
-          {exportingState ? '正在打包…' : !runs.length ? '导出日志包' : exportMode ? '退出选择' : '导出/上传'}
-        </Button>
-        <Button size="sm" variant="outline" className="h-7 text-xs" disabled={locked || !runs.length} onClick={() => void manage('archive')}>
-          清空记录
-        </Button>
-        <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setShowArchive(!showArchive)} aria-expanded={showArchive}>
+              setExportMode((v) => {
+                const next = !v
+                if (next) {
+                  const activeId = viewingCurrentTabRun ? (viewer.data?.run_id ?? runId ?? runs[0]?.id) : runs[0]?.id
+                  setSelectedRunIds(activeId && selectableRunIds.includes(activeId) ? [activeId] : selectableRunIds.slice(0, 1))
+                } else {
+                  setSelectedRunIds([])
+                }
+                return next
+              })
+            }}
+          >
+            <Download className="size-3.5" />
+            {exportingState ? '正在打包…' : !runs.length ? '导出日志包' : exportMode ? '退出选择' : '导出/上传'}
+          </Button>
+        </div>
+      }
+    >
+      <div className="mb-3 flex flex-wrap items-center gap-2 border-b pb-2.5">
+        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setShowArchive(!showArchive)} aria-expanded={showArchive}>
           归档 · {archivedRuns.length}
         </Button>
-        {viewer.data?.run_archived && <Badge tone="warning" className="ml-auto text-[10px]">归档记录</Badge>}
+        {viewingCurrentTabRun && viewer.data?.run_archived && <Badge tone="warning" className="ml-auto text-[10px]">归档记录</Badge>}
       </div>
       {exportMode && (
         <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-primary/35 bg-primary/[0.06] px-3 py-2 text-xs">
@@ -428,26 +490,37 @@ export function HistoryPanel() {
           ))}
         </div>
       )}
-      {viewer.data?.run_id && (() => {
+      {viewingCurrentTabRun && viewer.data?.run_id && (() => {
+        const farmWs = viewer.data.farm_workstation
         const statusFailed = /error|fail|失败|denied|skipped|deferred|abort|cancel|中断|中止|取消|异常|超时|未完成/i.test(viewer.data.status || '')
-        const runSucceeded = viewer.data.run_ok !== undefined
-          ? viewer.data.run_ok
-          : (Boolean(viewer.data.run_passed) && totalUnreachedWps === 0 && !statusFailed)
+        const runSucceeded = farmWs
+          ? !farmWs.route_failed
+          : viewer.data.run_ok !== undefined
+            ? viewer.data.run_ok
+            : (Boolean(viewer.data.run_passed) && totalUnreachedWps === 0 && !statusFailed)
         const parsed = formatPatrolError(viewer.data.status)
-        const elapsed = typeof viewer.data.elapsed_seconds === 'number' ? formatDuration(viewer.data.elapsed_seconds) : ''
+        const elapsedSec = typeof viewer.data.elapsed_seconds === 'number'
+          ? viewer.data.elapsed_seconds
+          : typeof farmWs?.elapsed_seconds === 'number'
+            ? farmWs.elapsed_seconds
+            : null
+        const elapsed = elapsedSec !== null ? formatDuration(elapsedSec) : ''
         const shortId = viewer.data.run_id ? `#${viewer.data.run_id.slice(0, 8)}` : ''
         const metaLine = [elapsed, shortId].filter(Boolean).join(' · ')
+        const successTitle = isShinyTab
+          ? (farmWs?.shiny_stopped ? '发现特殊奇波 · 已停止' : '刷闪已完成')
+          : '巡航已完成'
         return (
         <div className="mb-4 rounded-xl border border-border/60 bg-card p-3 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-1.5">
             <div className="flex min-w-0 items-center gap-1.5">
-              {(viewer.data.run_ok !== undefined || (viewer.data.run_passed !== undefined && viewer.data.run_passed !== null)) && (
+              {(farmWs || viewer.data.run_ok !== undefined || (viewer.data.run_passed !== undefined && viewer.data.run_passed !== null)) && (
                 <Badge tone={runSucceeded ? 'success' : 'danger'} className="shrink-0 text-[10px]">
-                  {runSucceeded ? '已完成' : '未完成'}
+                  {farmWs?.shiny_stopped ? '遇闪停机' : runSucceeded ? '已完成' : '未完成'}
                 </Badge>
               )}
               <span className={`font-medium break-words ${runSucceeded ? 'text-foreground' : 'text-destructive'}`}>
-                {runSucceeded ? '巡航已完成' : parsed.title}
+                {runSucceeded ? successTitle : parsed.title}
               </span>
             </div>
             {metaLine && (
@@ -456,10 +529,28 @@ export function HistoryPanel() {
               </span>
             )}
           </div>
-          {!runSucceeded && parsed.cause && (
+          {farmWs && (
+            <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-lg bg-muted/40 px-2.5 py-2 text-center">
+              <div>
+                <div className="text-[10px] text-muted-foreground">完成轮次</div>
+                <div className="font-mono text-xs font-semibold text-foreground tabular-nums">{farmWs.rounds_done ?? 0}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground">战斗次数</div>
+                <div className="font-mono text-xs font-semibold text-foreground tabular-nums">{farmWs.fights ?? 0}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-muted-foreground">{farmWs.rotation_name ? '使用排轴' : '执行动作'}</div>
+                <div className="truncate font-mono text-xs font-semibold text-foreground tabular-nums" title={farmWs.rotation_name || undefined}>
+                  {farmWs.rotation_name || farmWs.actions_executed || 0}
+                </div>
+              </div>
+            </div>
+          )}
+          {!runSucceeded && (farmWs?.route_fail_reason || parsed.cause) && (
             <p className="mt-1.5 text-[11px] leading-relaxed text-foreground/90 break-words">
               <span className="text-muted-foreground">原因：</span>
-              {parsed.cause}
+              {farmWs?.route_fail_reason || parsed.cause}
             </p>
           )}
           {!runSucceeded && parsed.tip && (
@@ -469,7 +560,7 @@ export function HistoryPanel() {
             </p>
           )}
           {viewer.data.recorded_follow && <FollowCloseout data={viewer.data.recorded_follow} experimental={experimentalUnlocked} />}
-          {totalPlannedWps > 0 && (
+          {totalPlannedWps > 0 && !farmWs && (
             <div className="mt-2.5 flex items-center justify-between rounded-lg bg-muted/40 px-2.5 py-2">
               <span className="font-medium tabular-nums">
                 已到达 {totalReachedWps} / {totalPlannedWps} 点
@@ -483,7 +574,7 @@ export function HistoryPanel() {
         </div>
         )
       })()}
-      {viewer.data?.run_id && viewer.data.planned_routes && viewer.data.planned_routes.length > 0 && (
+      {viewingCurrentTabRun && viewer.data?.run_id && viewer.data.planned_routes && viewer.data.planned_routes.length > 0 && (
         <div className="mb-4 border-b pb-4 text-xs">
           <div className="mb-2 flex items-center justify-between font-medium text-muted-foreground">
             <span>线路执行明细</span>
@@ -576,7 +667,7 @@ export function HistoryPanel() {
           </div>
         </div>
       )}
-      {experimentalUnlocked && viewer.data?.run_id && (
+      {experimentalUnlocked && viewingCurrentTabRun && viewer.data?.run_id && (
         <details className="mb-4 rounded-xl border border-border/60 bg-muted/15 px-3 py-2 text-xs">
           <summary className="cursor-pointer font-medium text-muted-foreground">开发者诊断数据</summary>
           {Array.isArray(viewer.data.missing_route_ids) && viewer.data.missing_route_ids.length > 0 && (
@@ -595,8 +686,8 @@ export function HistoryPanel() {
         </details>
       )}
       <div className="flex flex-col gap-1.5">
-        {runs.map((r, i) => {
-          const active = viewer.data?.run_id === r.id
+        {runs.map((r) => {
+          const active = viewingCurrentTabRun && viewer.data?.run_id === r.id
           const checked = selectedRunIds.includes(r.id)
           const failed = r.ok === false || /error|fail|失败|denied|skipped|deferred|abort|cancel|中断|中止|取消|异常|超时|未完成/i.test(r.status)
           return (
@@ -610,7 +701,7 @@ export function HistoryPanel() {
                   toggleRunSelect(r.id)
                   return
                 }
-                setRunId(i === 0 ? null : r.id)
+                setRunId(r.id)
               }}
               className={cn(
                 'flex flex-col gap-1 rounded-xl border px-3 py-2.5 text-left transition-all',
@@ -644,11 +735,11 @@ export function HistoryPanel() {
         })}
         {runs.length === 0 && (
           <div className="rounded-xl border border-dashed border-border/70 bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
-            暂无运行记录
+            {isShinyTab ? '暂无刷闪记录' : '暂无巡航记录'}
           </div>
         )}
       </div>
-      {history.length > 0 && (
+      {!isShinyTab && history.length > 0 && (
         <div className="mt-6">
           <div className="mb-2 text-xs font-medium text-muted-foreground">每日访问点位</div>
           <div className="flex flex-col gap-1">
@@ -668,5 +759,7 @@ export function HistoryPanel() {
         </div>
       )}
     </Panel>
+      </div>
+    </div>
   )
 }

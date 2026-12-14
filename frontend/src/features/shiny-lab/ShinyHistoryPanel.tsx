@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Clock, Crosshair, Image as ImageIcon, MapPin, RefreshCw, Sparkles, Swords, Trash2, X } from 'lucide-react'
+import { Check, Clock, Crosshair, Image as ImageIcon, MapPin, RefreshCw, Sparkles, Swords, Trash2, X, XCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { api, type ShinyHistoryRecord } from '@/lib/api'
 import { confirmAction } from '@/lib/dialogs'
@@ -18,9 +18,18 @@ function formatTime(iso: string): string {
 }
 
 function levelLabel(lvl: string): string {
-  if (lvl === 'high') return '高档'
-  if (lvl === 'low') return '低档'
-  return '中档'
+  const s = String(lvl || '').trim().toLowerCase()
+  if (/^[1-6]$/.test(s)) return `${s}档`
+  if (s === 'high') return '高档'
+  if (s === 'low') return '低档'
+  return '标准'
+}
+
+function channelLabel(ch?: string): string {
+  if (ch === 'dual') return '双通道互证'
+  if (ch === 'minimap') return '小地图'
+  if (ch === 'yolo') return 'YOLO复核'
+  return '3D浮标'
 }
 
 export function ShinyHistoryPanel() {
@@ -41,6 +50,14 @@ export function ShinyHistoryPanel() {
   })
   const records = historyQ.data?.records ?? []
 
+  useEffect(() => {
+    if (!selectedId || records.length === 0) return
+    const el = document.querySelector(`[data-shiny-record-id="${CSS.escape(selectedId)}"]`)
+    if (el && 'scrollIntoView' in el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [selectedId, records.length])
+
   const locate = (rec: ShinyHistoryRecord) => {
     setSelectedId(rec.id)
     if (rec.map_id && rec.map_id !== mapId) {
@@ -56,6 +73,17 @@ export function ShinyHistoryPanel() {
     try {
       await api.shinyWorkshopHistoryDelete(rec.id, onlyCurrentMap ? mapId : undefined)
       if (selectedId === rec.id) setSelectedId(null)
+      await qc.invalidateQueries({ queryKey: ['shiny-workshop-history'] })
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const markReview = async (rec: ShinyHistoryRecord, next: '' | 'captured' | 'false_positive') => {
+    setBusyId(rec.id)
+    try {
+      const target = rec.review_status === next ? '' : next
+      await api.shinyWorkshopHistoryReview(rec.id, target, onlyCurrentMap ? mapId : undefined)
       await qc.invalidateQueries({ queryKey: ['shiny-workshop-history'] })
     } finally {
       setBusyId(null)
@@ -150,6 +178,7 @@ export function ShinyHistoryPanel() {
             return (
               <div
                 key={rec.id}
+                data-shiny-record-id={rec.id}
                 className={`group rounded-xl border p-2.5 transition ${
                   active
                     ? 'border-amber-500/70 bg-amber-500/10 shadow-sm'
@@ -178,8 +207,13 @@ export function ShinyHistoryPanel() {
                       </div>
                     )}
                     <span className="absolute bottom-1 left-1 rounded bg-black/65 px-1 py-px text-[9px] font-medium text-amber-300">
-                      {levelLabel(rec.buoy_level)}
+                      {levelLabel(rec.buoy_level)} · {channelLabel(rec.channel)}
                     </span>
+                    {typeof rec.ocr_distance_m === 'number' && (
+                      <span className="absolute right-1 top-1 rounded bg-black/65 px-1 py-px font-mono text-[9px] text-sky-300">
+                        {rec.ocr_distance_m}m
+                      </span>
+                    )}
                   </button>
 
                   {/* 概要信息 */}
@@ -190,8 +224,20 @@ export function ShinyHistoryPanel() {
                         className="min-w-0 flex-1 text-left"
                         onClick={() => locate(rec)}
                       >
-                        <div className="truncate text-xs font-semibold text-foreground">
-                          {rec.route_name || rec.route_id || '刷闪线路'}
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-foreground">
+                            {rec.route_name || rec.route_id || '刷闪线路'}
+                          </span>
+                          {rec.review_status === 'captured' && (
+                            <span className="shrink-0 rounded bg-emerald-500/15 px-1 py-px text-[9px] font-medium text-emerald-600 dark:text-emerald-400">
+                              已捕获
+                            </span>
+                          )}
+                          {rec.review_status === 'false_positive' && (
+                            <span className="shrink-0 rounded bg-rose-500/15 px-1 py-px text-[9px] font-medium text-rose-600 dark:text-rose-400">
+                              误报
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 text-[10px] text-muted-foreground">
                           {formatTime(rec.timestamp)}
@@ -226,32 +272,60 @@ export function ShinyHistoryPanel() {
                       </span>
                       <span
                         className={
-                          rec.tp_return_ok
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-amber-600 dark:text-amber-400'
+                          rec.action === 'avoid_route'
+                            ? 'text-sky-600 dark:text-sky-400'
+                            : rec.tp_return_ok
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-600 dark:text-amber-400'
                         }
                       >
-                        {rec.tp_return_ok ? `已传回${rec.tp_name ? `「${rec.tp_name}」` : '起点'}` : '已停机（未自动回城）'}
+                        {rec.action === 'avoid_route'
+                          ? '已回避本线切下一线'
+                          : rec.tp_return_ok
+                            ? `已传回${rec.tp_name ? `「${rec.tp_name}」` : '起点'}`
+                            : '已停机（未自动回城）'}
                       </span>
                     </div>
                   </div>
                 </div>
 
-                {/* 底部位置定位栏 */}
-                <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/50 pt-1.5 text-[11px]">
+                {/* 底部位置定位与人工复核栏 */}
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 border-t border-border/50 pt-1.5 text-[11px]">
                   <span className="inline-flex items-center gap-1 font-mono text-[10px] text-muted-foreground">
                     <MapPin className="size-3 text-amber-500" />
-                    遇闪时角色位置 ({rec.position?.[0]?.toFixed?.(1) ?? '—'}, {rec.position?.[1]?.toFixed?.(1) ?? '—'})
+                    ({rec.position?.[0]?.toFixed?.(1) ?? '—'}, {rec.position?.[1]?.toFixed?.(1) ?? '—'})
                   </span>
-                  <Button
-                    size="sm"
-                    variant={active ? 'default' : 'outline'}
-                    className="h-6 gap-1 px-2 text-[10px]"
-                    onClick={() => locate(rec)}
-                  >
-                    <Crosshair className="size-3" />
-                    地图定位
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      size="sm"
+                      variant={rec.review_status === 'captured' ? 'default' : 'outline'}
+                      className="h-6 gap-0.5 px-1.5 text-[10px]"
+                      disabled={busyId === rec.id}
+                      onClick={() => void markReview(rec, 'captured')}
+                    >
+                      <Check className="size-2.5" />
+                      已捕获
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={rec.review_status === 'false_positive' ? 'destructive' : 'outline'}
+                      className="h-6 gap-0.5 px-1.5 text-[10px]"
+                      disabled={busyId === rec.id}
+                      onClick={() => void markReview(rec, 'false_positive')}
+                    >
+                      <XCircle className="size-2.5" />
+                      误报
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant={active ? 'default' : 'outline'}
+                      className="h-6 gap-1 px-2 text-[10px]"
+                      onClick={() => locate(rec)}
+                    >
+                      <Crosshair className="size-3" />
+                      定位
+                    </Button>
+                  </div>
                 </div>
               </div>
             )

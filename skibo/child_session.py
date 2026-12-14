@@ -30,6 +30,8 @@ DEFAULT_CONFIG = {
     'height': 1080,
     'suppress_startup_apps': True,
     'logoff_on_exit': True,
+    'gamepad_guard': True,
+    'hidden_error_guard': True,
 }
 GAME_CANDIDATE = Path(r'E:\AzurPromilia\1.0.2.2\launcher.exe')
 TOKEN_HEADER = 'X-Kibo-Token'
@@ -419,19 +421,24 @@ class EngineLease:
         self.file = None
         self.path = Path(root) / 'configs' / '.apap-engine.lock'
 
-    def acquire(self):
+    def acquire(self, timeout: float = 5.0):
         if sys.platform != 'win32':
             return
         import msvcrt
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = self.path.open('a+b')
-        handle.seek(0)
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            handle.close()
-            raise SessionConflict('同一数据目录已有引擎运行，请先停止旧实例') from exc
-        self.file = handle
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            handle = self.path.open('a+b')
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                self.file = handle
+                return
+            except OSError as exc:
+                handle.close()
+                if time.monotonic() >= deadline:
+                    raise SessionConflict('同一数据目录已有引擎运行，请先停止旧实例') from exc
+                time.sleep(0.15)
 
     def release(self):
         if self.file:
@@ -547,6 +554,8 @@ class ChildSessionManager:
         self.lock = threading.Lock()
         self.host = NativeHost(self.repo_root / 'native' / 'apap_child_session_host.exe', self._event)
         self.cancel_connect = threading.Event()
+        from skibo.child_session_guard import ChildSessionSafetyMonitor
+        self.safety_guard = ChildSessionSafetyMonitor(self)
 
     def _diagnostic(self, message):
         return _safe_diagnostic(message, (self.worker_token,))
@@ -688,6 +697,7 @@ class ChildSessionManager:
                 self.state = 'error'
                 self.last_error = '子会话工作进程已退出'
                 exited = True
+            guard_fields = self.safety_guard.status_fields(probe_when_idle=(self.mode == 'child'))
             snapshot = dict(ok=True, mode=self.mode, state=self.state, session_id=self.session_id,
                         preview_visible=self.preview_visible, preview_read_only=self.preview_read_only,
                         worker_port=self.worker_port,
@@ -695,6 +705,7 @@ class ChildSessionManager:
                         local_engine_loaded=local_engine_loaded, game_in_main_session=console in sessions,
                         game_in_child_session=self.session_id in sessions,
                         detected_game_path=str(GAME_CANDIDATE) if GAME_CANDIDATE.is_file() else '',
+                        **guard_fields,
                         config=self.config.values.copy(), env=self.env.copy(),
                         last_error=self.last_error, logs=list(self.logs))
 
@@ -845,6 +856,8 @@ class ChildSessionManager:
                 if self.abort.is_set() or self.cancel_connect.is_set() or self.session_id is None:
                     raise SessionError(self.failure or '启动已取消')
                 self.state = 'ready'
+            self.safety_guard.clear_alert()
+            self.safety_guard.start()
             self._log('info', f'ready elapsed={time.monotonic()-started:.2f}s')
         except (SessionError, OSError) as exc:
             failed_session = self.session_id
@@ -867,6 +880,7 @@ class ChildSessionManager:
             self.launch_game()
 
     def disconnect(self, logoff=None, *, require_idle=False, force_cleanup=False):
+        self.safety_guard.stop()
         logoff = self.config.values['logoff_on_exit'] if logoff is None else logoff
         prior_state = self.state
         self.state = 'disconnecting'
@@ -927,6 +941,7 @@ class ChildSessionManager:
         self.identity_error = False
 
     def shutdown(self):
+        self.safety_guard.stop()
         self.cancel_connect.set()
         self.cancel_start()
         try:

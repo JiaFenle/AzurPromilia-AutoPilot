@@ -1,18 +1,19 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { hasDialog } from '@/lib/dialogs'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Download, Play, ScrollText, Square, X } from 'lucide-react'
+import { Download, Pause, Play, ScrollText, Settings, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tip } from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
 import { useEngineCommand, useHealth, useLogs, useOpenOutput } from '@/lib/queries'
 import { displayRuntimeInfo, isTaskActive, runtimePresentation } from '@/lib/patrol-state'
-import { formatElapsed } from '@/lib/utils'
+import { cn, formatElapsed } from '@/lib/utils'
 import { useEngine } from '@/stores/engine'
 import { useUi } from '@/stores/ui'
 
 /** 全局操作与非模态诊断抽屉；不会因为切页或停止任务丢失最近运行快照。 */
-export function RuntimeTools() {
+export function RuntimeTools({ mini = false }: { mini?: boolean }) {
   const [open, setOpen] = useState(false)
   const [onlyErrors, setOnlyErrors] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -34,8 +35,21 @@ export function RuntimeTools() {
   const badgeCount = alertTotal > 0 ? alertTotal : errLines.length
   const output = useOpenOutput()
   const info = displayRuntimeInfo((active ? snapshot : lastRun)?.info ?? snapshot.info, simulate)
+  const qc = useQueryClient()
+  const { page, setPage } = useUi()
   const start = useCallback(() => mutate('start', { onError: () => setOpen(true) }), [mutate])
-  const stop = useCallback(() => mutate('stop', { onError: () => setOpen(true) }), [mutate])
+  const pause = useCallback(() => mutate('pause', { onError: () => setOpen(true) }), [mutate])
+  const resume = useCallback(() => mutate('resume', { onError: () => setOpen(true) }), [mutate])
+  const stop = useCallback(
+    () =>
+      mutate('stop', {
+        onError: () => setOpen(true),
+        onSettled: () => {
+          void qc.invalidateQueries({ queryKey: ['mill-status'] })
+        },
+      }),
+    [mutate, qc],
+  )
   const copySummary = useCallback(async () => {
     const text = diag?.summary_text || errLines.slice(-25).join('\n') || logs.data?.text?.slice(-3000) || ''
     if (!text) return
@@ -92,56 +106,180 @@ export function RuntimeTools() {
     window.addEventListener('keydown', handle)
     return () => window.removeEventListener('keydown', handle)
   }, [active, connected, stop])
+  const running = snapshot.running === true
+  const paused = snapshot.paused === true
+  const settingsActive = page === 'settings'
+
   return (
     <>
-      {active || !connected ? (
-        <Tip content="停止任务（Esc），通过受保护的后端命令执行" side="right">
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="全局停止"
-            className="text-destructive"
-            disabled={command.isPending}
-            onClick={stop}
-          >
-            <Square />
-          </Button>
-        </Tip>
-      ) : (
-        <Tip content={snapshot.recording_active ? '录制中，请先结束录制' : '快速开始任务'} side="right">
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="快速开始"
-            className="text-primary"
-            disabled={command.isPending || snapshot.recording_active === true}
-            onClick={start}
-          >
-            <Play />
-          </Button>
-        </Tip>
-      )}
-      <Tip content={badgeCount > 0 ? `运行日志与诊断（检测到 ${badgeCount} 条异常/警告）` : '运行日志与诊断'} side="right">
-        <Button
-          ref={triggerRef}
-          size="icon-sm"
-          variant="ghost"
-          aria-label="运行日志与诊断"
-          className="relative"
-          onClick={() => setOpen(!open)}
-        >
-          <ScrollText />
-          {badgeCount > 0 && (
-            <span
-              className={`absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold text-white ${
-                hasError ? 'bg-destructive' : 'bg-amber-500'
-              }`}
+      <div
+        className={cn(
+          'flex w-full items-center',
+          mini
+            ? 'flex-col gap-1.5'
+            : 'gap-1 rounded-xl border border-border/60 bg-card/80 p-1 shadow-2xs',
+        )}
+      >
+        {/* 主控制区：启动 / 暂停 / 继续 +（运行或异常时）停止 */}
+        {!connected ? (
+          <Tip content="后端未连接；点击尝试停止" side="right">
+            <Button
+              size={mini ? 'icon-sm' : 'sm'}
+              variant="ghost"
+              aria-label="全局停止"
+              className={cn(
+                'text-destructive hover:bg-destructive/10 hover:text-destructive',
+                !mini && 'h-8 flex-1 justify-center gap-1.5 rounded-lg px-2 text-xs font-medium',
+              )}
+              disabled={command.isPending}
+              onClick={stop}
             >
-              {badgeCount > 99 ? '99+' : badgeCount}
-            </span>
-          )}
-        </Button>
-      </Tip>
+              <Square className="size-3.5" />
+              {!mini && <span>未连接</span>}
+            </Button>
+          </Tip>
+        ) : running ? (
+          <>
+            <Tip content="暂停任务" side="right">
+              <Button
+                size={mini ? 'icon-sm' : 'sm'}
+                variant="ghost"
+                aria-label="暂停任务"
+                className={cn(
+                  'text-amber-600 hover:bg-amber-500/10 hover:text-amber-600 dark:text-amber-400',
+                  !mini && 'h-8 flex-1 justify-center gap-1.5 rounded-lg px-2 text-xs font-medium',
+                )}
+                disabled={command.isPending}
+                onClick={pause}
+              >
+                <Pause className="size-3.5" />
+                {!mini && <span>暂停</span>}
+              </Button>
+            </Tip>
+            <Tip content="停止任务（Esc）" side="right">
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="全局停止"
+                className="h-8 w-8 shrink-0 rounded-lg text-destructive hover:bg-destructive/10 hover:text-destructive"
+                disabled={command.isPending}
+                onClick={stop}
+              >
+                <Square className="size-3.5" />
+              </Button>
+            </Tip>
+          </>
+        ) : paused ? (
+          <>
+            <Tip content="继续运行" side="right">
+              <Button
+                size={mini ? 'icon-sm' : 'sm'}
+                variant="ghost"
+                aria-label="继续运行"
+                className={cn(
+                  'text-primary hover:bg-primary/10 hover:text-primary',
+                  !mini && 'h-8 flex-1 justify-center gap-1.5 rounded-lg px-2 text-xs font-medium',
+                )}
+                disabled={command.isPending}
+                onClick={resume}
+              >
+                <Play className="size-3.5" />
+                {!mini && <span>继续</span>}
+              </Button>
+            </Tip>
+            <Tip content="停止任务（Esc）" side="right">
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="全局停止"
+                className="h-8 w-8 shrink-0 rounded-lg text-destructive hover:bg-destructive/10 hover:text-destructive"
+                disabled={command.isPending}
+                onClick={stop}
+              >
+                <Square className="size-3.5" />
+              </Button>
+            </Tip>
+          </>
+        ) : active ? (
+          <Tip content="停止任务（Esc），通过受保护的后端命令执行" side="right">
+            <Button
+              size={mini ? 'icon-sm' : 'sm'}
+              variant="ghost"
+              aria-label="全局停止"
+              className={cn(
+                'text-destructive hover:bg-destructive/10 hover:text-destructive',
+                !mini && 'h-8 flex-1 justify-center gap-1.5 rounded-lg px-2 text-xs font-medium',
+              )}
+              disabled={command.isPending}
+              onClick={stop}
+            >
+              <Square className="size-3.5" />
+              {!mini && <span>停止</span>}
+            </Button>
+          </Tip>
+        ) : (
+          <Tip content={snapshot.recording_active ? '录制中，请先结束录制' : '快速开始任务'} side="right">
+            <Button
+              size={mini ? 'icon-sm' : 'sm'}
+              variant="ghost"
+              aria-label="快速开始"
+              className={cn(
+                'text-primary hover:bg-primary/10 hover:text-primary',
+                !mini && 'h-8 flex-1 justify-center gap-1.5 rounded-lg px-2 text-xs font-medium',
+              )}
+              disabled={command.isPending || snapshot.recording_active === true}
+              onClick={start}
+            >
+              <Play className="size-3.5" />
+              {!mini && <span>启动</span>}
+            </Button>
+          </Tip>
+        )}
+
+        {!mini && <div className="h-4 w-px shrink-0 bg-border/70" />}
+
+        {/* 日志按钮 */}
+        <Tip content={badgeCount > 0 ? `运行日志与诊断（检测到 ${badgeCount} 条异常/警告）` : '运行日志与诊断'} side="right">
+          <Button
+            ref={triggerRef}
+            size="icon-sm"
+            variant="ghost"
+            aria-label="运行日志与诊断"
+            className={cn('relative h-8 w-8 shrink-0 rounded-lg', open && 'bg-accent text-foreground')}
+            onClick={() => setOpen(!open)}
+          >
+            <ScrollText className="size-4" />
+            {badgeCount > 0 && (
+              <span
+                className={`absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold text-white ${
+                  hasError ? 'bg-destructive' : 'bg-amber-500'
+                }`}
+              >
+                {badgeCount > 99 ? '99+' : badgeCount}
+              </span>
+            )}
+          </Button>
+        </Tip>
+
+        {/* 设置齿轮按钮 */}
+        <Tip content="设置" side="right">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="设置"
+            aria-current={settingsActive ? 'page' : undefined}
+            className={cn(
+              'h-8 w-8 shrink-0 rounded-lg',
+              settingsActive
+                ? 'bg-accent text-primary'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+            onClick={() => void setPage('settings')}
+          >
+            <Settings className="size-4" />
+          </Button>
+        </Tip>
+      </div>
       {open &&
         createPortal(
           <section

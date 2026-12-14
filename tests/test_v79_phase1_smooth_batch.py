@@ -941,10 +941,38 @@ class Phase1RealProductionBatchLoopTests(unittest.TestCase):
             })
             raise NavigationError('航点升降后飞行状态未确认；请调整升降动作后再继续')
 
-        with self.assertRaisesRegex(NavigationError, '禁止自动重传'):
-            self._run_batch(task, tp_side_effect=_tp, follow_side_effect=_follow, world_confirmed=True)
-        # Must NOT re-TP and re-dispatch Space 7s on route 206
-        self.assertEqual(tp_calls, ['tp-206'])
+        self._run_batch(task, tp_side_effect=_tp, follow_side_effect=_follow, world_confirmed=True)
+        # Must NOT re-TP and re-dispatch Space 7s on route 206, and should skip cleanly to route 207
+        self.assertEqual(tp_calls, ['tp-206', 'tp-207'])
+        self.assertEqual([r['route_id'] for r in task._first_report.get('skipped_routes', [])], ['206', '207'])
+
+    def test_real_batch_loop_route_execution_failure_confirmed_cleanup_skips_to_next_route(self):
+        from src.map.patrol_recovery import RouteExecutionFailure
+
+        routes = [self._make_route('206', 'r206'), self._make_route('207', 'r207')]
+        task = self._build_batch_task(routes)
+        tp_calls = []
+
+        def _tp(tp, *_):
+            tp_calls.append(tp['name'])
+            task._first_report['teleport'] = {
+                'target': tp, 'status': 'arrival marker verified',
+                'arrival_visual_verified': True, 'arrival_source': 'minimap', 'landing_frame_id': 'f1',
+                'arrival_wait': {'loading_seen': True},
+            }
+            return State(position=Point(0.0, 0.0), source='minimap', verified=True, frame_id='f1'), 1.0
+
+        def _follow(*_, **__):
+            if len(tp_calls) == 1:
+                rep = {'pipeline_stopped': True, 'world_range_stopped': True}
+                task._first_report['autopilot'] = rep
+                raise RouteExecutionFailure(
+                    '小地图连续定位失败', code='lost', cursor=1, confirmed=True, pulses=5, report=rep)
+            return {'status': 'complete', 'pulses': 2, 'waypoints': 2, 'passed': []}
+
+        self._run_batch(task, tp_side_effect=_tp, follow_side_effect=_follow, world_confirmed=True)
+        self.assertIn('tp-207', tp_calls)
+        self.assertEqual([r['route_id'] for r in task._first_report.get('routes_completed', [])], ['207'])
 
     def test_real_batch_loop_single_frame_hud_miss_blocks_while_real_loading_recovers(self):
         # 1) Even TWO consecutive normal world frames with missed HUD at the same position must NOT pass as TP!

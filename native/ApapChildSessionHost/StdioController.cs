@@ -16,31 +16,6 @@ internal sealed class StdioController(CancellationToken lifetime)
     private int _width;
     private int _height;
 
-    // The stdin reader must remain able to cancel while the command loop awaits RDP.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> _requests = new();
-    internal bool RouteCancellation(string line)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(line);
-            var cmd = doc.RootElement;
-            string action = Required(cmd, "cmd");
-            if (action == "cancel")
-            {
-                if (_requests.TryGetValue(Required(cmd, "target"), out var pending))
-                    try { pending.Cancel(); } catch (ObjectDisposedException) { }
-                return true;
-            }
-            if (action is "connect" or "launch")
-            {
-                var source = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-                if (!_requests.TryAdd(Required(cmd, "id"), source)) source.Dispose();
-            }
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException) { }
-        return false;
-    }
-
     internal async Task<bool> HandleAsync(string line)
     {
         await _commands.WaitAsync(lifetime);
@@ -51,9 +26,6 @@ internal sealed class StdioController(CancellationToken lifetime)
             var command = document.RootElement;
             if (command.TryGetProperty("id", out var requestId)) id = requestId.Clone();
             string action = Required(command, "cmd");
-            var operation = id is { ValueKind: JsonValueKind.String } key &&
-                _requests.TryGetValue(key.GetString()!, out var request) ? request.Token : lifetime;
-            operation.ThrowIfCancellationRequested();
             object? data;
             switch (action)
             {
@@ -67,7 +39,7 @@ internal sealed class StdioController(CancellationToken lifetime)
                     if (repair.Ok) Program.Log("info", repair.Message);
                     return false;
                 case "connect":
-                    data = await ConnectAsync(command, operation);
+                    data = await ConnectAsync(command);
                     break;
                 case "disconnect":
                     data = await DisconnectAsync(Flag(command, "logoff"), "Disconnected.");
@@ -79,7 +51,7 @@ internal sealed class StdioController(CancellationToken lifetime)
                     var launch = await SessionProcessLauncher.LaunchAsync(new(
                         command.GetProperty("session_id").GetUInt32(), Required(command, "exe"),
                         String(command, "args") ?? "", String(command, "cwd"), Flag(command, "no_window"),
-                        Flag(command, "elevated")), operation);
+                        Flag(command, "elevated")), lifetime);
                     if (!launch.Ok) Program.Log("error", $"Launch failed: {launch.Message}");
                     Respond(id, launch.Ok, new { launch.Pid, launch.Message }, launch.Ok ? null : launch.Message);
                     return false;
@@ -113,57 +85,11 @@ internal sealed class StdioController(CancellationToken lifetime)
             Respond(id, false, null, ex.Message);
             Program.Log("error", ex.Message);
         }
-        finally
-        {
-            if (id is { ValueKind: JsonValueKind.String } key && _requests.TryRemove(key.GetString()!, out var source))
-                source.Dispose();
-            _commands.Release();
-        }
+        finally { _commands.Release(); }
         return false;
     }
 
-    private RdpHostForm.Profile? _preferredProfile;
-
-    // Stored values can only change the ordering of built-in profiles.
-    private static class ProfileCache
-    {
-        private static string CachePath => Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "APAP", "rdp-profile.json");
-        private static string Fingerprint => Environment.OSVersion.Version + "/" +
-            FileVersionInfo.GetVersionInfo(Path.Combine(Environment.SystemDirectory, "mstscax.dll")).FileVersion;
-        internal static RdpHostForm.Profile? Load()
-        {
-            try
-            {
-                if (!File.Exists(CachePath) || new FileInfo(CachePath).Length > 2048) return null;
-                using var doc = JsonDocument.Parse(File.ReadAllBytes(CachePath));
-                var value = doc.RootElement;
-                if (value.GetProperty("system").GetString() == Fingerprint)
-                    return new(value.GetProperty("clsid").GetString()!, value.GetProperty("late").GetBoolean());
-            }
-            catch (Exception ex) { Program.Log("warning", $"RDP profile ignored: {ex.GetType().Name}"); }
-            return null;
-        }
-        internal static void Save(RdpHostForm.Profile profile)
-        {
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(CachePath)!);
-                string tmp = CachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                try
-                {
-                    File.WriteAllBytes(tmp, JsonSerializer.SerializeToUtf8Bytes(new {
-                        system = Fingerprint, clsid = profile.Clsid, late = profile.LateChildMode }));
-                    File.Move(tmp, CachePath, true);
-                }
-                finally { File.Delete(tmp); }
-            }
-            catch (Exception ex) { Program.Log("warning", $"RDP profile not saved: {ex.GetType().Name}"); }
-        }
-    }
-
-    private async Task<SessionState> ConnectAsync(JsonElement command, CancellationToken operation)
+    private async Task<SessionState> ConnectAsync(JsonElement command)
     {
         WorkerProcess.EnsureLaunchHostIntegrity();
         int width = Dimension(command, "width", 1920);
@@ -194,89 +120,25 @@ internal sealed class StdioController(CancellationToken lifetime)
         SetState(new("connecting", null, false, false), "Connecting to the Windows child session.");
         try
         {
-            var login = await _rdp.InvokeAsync(form => form.EnsureCredentials(), operation)
+            var login = await _rdp.InvokeAsync(form => form.EnsureCredentials(), lifetime)
                 ?? throw new InvalidOperationException("Windows credential prompt was canceled.");
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(operation);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
             deadline.CancelAfter(TimeSpan.FromSeconds(60));
             try
             {
                 if (suppress)
                     _guard = await StartupGuardLease.BeginAsync(message => Program.Log("warning", message), deadline.Token);
-                var profiles = RdpHostForm.AvailableProfiles(_preferredProfile ?? ProfileCache.Load());
-                Program.Log("info", $"RDP OS={Environment.OSVersion.Version} runtime={Environment.Version} admin={EnvironmentService.IsAdministrator()}");
-                foreach (string dll in new[] { "mstscax.dll", "termsrv.dll" })
-                {
-                    try
-                    {
-                        var version = FileVersionInfo.GetVersionInfo(Path.Combine(Environment.SystemDirectory, dll));
-                        Program.Log("info", $"{dll}={version.FileMajorPart}.{version.FileMinorPart}.{version.FileBuildPart}.{version.FilePrivatePart}");
-                    }
-                    catch (Exception ex) { Program.Log("warning", $"{dll} version unavailable: {ex.GetType().Name}"); }
-                }
-                int attempt = 0;
-                bool checkUu = UuConsole.EnabledForNewSession();
-                uint? resumeSession = null;
-                async Task StartAttempt()
-                {
-                    var profile = profiles[attempt];
-                    Program.Log("info", $"RDP attempt={attempt+1}/{profiles.Length} clsid={profile.Clsid} lateChildMode={profile.LateChildMode}");
-                    await _rdp.InvokeAsync(form =>
-                    {
-                        deadline.Token.ThrowIfCancellationRequested();
-                        form.Connect(width, height, preview, login, readOnly, profile, attempt > 0);
-                        return true;
-                    }, deadline.Token);
-                }
-                await StartAttempt();
+                await _rdp.InvokeAsync(form => { form.Connect(width, height, preview, login, readOnly); return true; }, deadline.Token);
                 bool waitingDesktopLogged = false;
                 while (true)
                 {
                     var (connected, loginComplete, failure, visible, actualReadOnly) = await _rdp.InvokeAsync(
                         form => (form.RdpConnected, form.RdpLoginComplete, form.ConnectionFailure, form.PreviewVisible, form.PreviewReadOnly), deadline.Token);
-                    if (failure is not null)
-                    {
-                        bool initial = await _rdp.InvokeAsync(form => form.InitialSocketFailure, deadline.Token);
-                        if (initial)
-                        {
-                            var env = EnvironmentService.CheckEnvironment();
-                            failure += $" WTS listeners={EnvironmentService.ListenerStatus()}";
-                            Program.Log("info", $"{failure} attempt={attempt+1}, TermService={env.IsTermServiceRunning}, childEnabled={env.IsChildSessionsEnabled}, childExists={env.ActiveChildSessionId.HasValue}");
-                            if (attempt + 1 < profiles.Length && env.IsTermServiceRunning && env.IsChildSessionsEnabled && !env.ActiveChildSessionId.HasValue)
-                            {
-                                await Task.Delay(800, deadline.Token);
-                                if (!EnvironmentService.TryGetChildSessionId().HasValue)
-                                {
-                                    attempt++;
-                                    await StartAttempt();
-                                    continue;
-                                }
-                            }
-                        }
-                        throw new InvalidOperationException(failure);
-                    }
+                    if (failure is not null) throw new InvalidOperationException(failure);
                     if (connected && EnvironmentService.TryGetChildSessionId() is uint session)
                     {
                         if (loginComplete || SessionProcessLauncher.HasInteractiveDesktop(session))
                         {
-                            if (resumeSession.HasValue && resumeSession != session)
-                                throw new InvalidOperationException("UU reconnect returned another child session.");
-                            if (checkUu)
-                            {
-                                checkUu = false;
-                                if (await UuConsole.MovedToChild(session, deadline.Token))
-                                {
-                                    resumeSession = session;
-                                    Program.Log("info", $"UU moved to child #{session}; temporarily detaching RDP.");
-                                    await _rdp.InvokeAsync(form => { form.Disconnect(keepPreview: true); return true; }, deadline.Token);
-                                    await UuConsole.Restore(session, deadline.Token);
-                                    deadline.Token.ThrowIfCancellationRequested();
-                                    await StartAttempt();
-                                    continue;
-                                }
-                            }
-                            if (resumeSession.HasValue) UuConsole.Report();
-                            _preferredProfile = profiles[attempt];
-                            ProfileCache.Save(_preferredProfile);
                             SetState(new("connected", session, visible, actualReadOnly), "Windows child session connected.");
                             return _state;
                         }
@@ -289,7 +151,7 @@ internal sealed class StdioController(CancellationToken lifetime)
                     await Task.Delay(150, deadline.Token);
                 }
             }
-            catch (OperationCanceledException) when (!operation.IsCancellationRequested)
+            catch (OperationCanceledException) when (!lifetime.IsCancellationRequested)
             {
                 throw new TimeoutException("The child session did not connect within 60 seconds.");
             }
@@ -355,8 +217,6 @@ internal sealed class StdioController(CancellationToken lifetime)
 
     private async Task OnDroppedAsync(string message)
     {
-        if (_state.State == "connected")
-            Program.Write(new { type = "event", @event = "transport_lost", message });
         await _commands.WaitAsync();
         try
         {

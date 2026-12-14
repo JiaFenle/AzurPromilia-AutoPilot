@@ -87,12 +87,25 @@ export function WaypointTimeline({
                       {point.x.toFixed(1)}, {point.y.toFixed(1)}
                       {point.must_reach ? ' · 必达' : ''}
                     </span>
+                    <span
+                      className={cn(
+                        'ml-auto shrink-0 text-[10px] font-bold',
+                        point.departure_ref
+                          ? 'text-primary'
+                          : index === 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : point.ground_arrival
+                              ? 'text-warning'
+                              : 'text-sky-600 dark:text-sky-400',
+                      )}
+                    >
+                      {point.departure_ref ? 'TP' : index === 0 ? '起点' : point.ground_arrival ? '陆行' : '飞行'}
+                    </span>
                     {(point.gather_seconds ?? 0) > 0 && (
                       <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
                         采集{point.gather_item ? `·${point.gather_item}` : ''} {point.gather_seconds}s
                       </span>
                     )}
-                    {!!point.sprint_intervals?.length && <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-1.5 text-[10px] font-medium text-sky-700 dark:text-sky-400" title="长直线中段自动触发 Shift 冲刺（时长与冷却在设置页统一配置）">Shift 冲刺</span>}
                     {selected !== point.id && !!point.actions?.length && <span className="mt-1 flex flex-wrap gap-1 text-[10px]">{point.actions.map(item => <span key={item.id} className="rounded-full bg-accent px-1.5 text-accent-foreground">{actionDescription(item)}</span>)}</span>}
                     {action && (
                       <span className="mt-1 flex flex-wrap gap-1 text-[10px]" data-altitude-badges>

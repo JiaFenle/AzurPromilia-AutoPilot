@@ -2,7 +2,7 @@
   "schema_version": 1,
   "maps": {
     "sprout_valley": {
-      "active_route_id": null,
+      "active_route_id": "qs-sv-001",
       "routes": {
         "qs-sv-001": {
           "id": "qs-sv-001",
@@ -1215,6 +1215,7 @@
         "qs-sv-008": {
           "id": "qs-sv-008",
           "name": "008 沐风小径",
+          "updatetime": "2026-12-13T04:08:51+08:00",
           "actions_version": 1,
           "waypoints": [
             {
@@ -1241,8 +1242,8 @@
             },
             {
               "id": "wp-a42fad35-d750-4883-8905-1e9219441e34",
-              "x": 837.9910899162078,
-              "y": -1228.8596835461467,
+              "x": 882.9323503043961,
+              "y": -1219.2895026576716,
               "name": "",
               "must_reach": false,
               "altitude_seconds": 0.0,
@@ -1252,8 +1253,8 @@
             },
             {
               "id": "qs-sv-008-w1",
-              "x": 1315.7071736030048,
-              "y": -1447.6332106810714,
+              "x": 1344.5693061847633,
+              "y": -1445.707514752081,
               "name": "快扫点 1",
               "must_reach": false,
               "altitude_seconds": 0.0,
@@ -1363,17 +1364,6 @@
               ]
             },
             {
-              "id": "qs-sv-008-w7",
-              "x": 1617.5,
-              "y": -1668.7,
-              "name": "快扫点 7",
-              "must_reach": false,
-              "altitude_seconds": 0.0,
-              "ground_arrival": false,
-              "landing_seconds": 0.0,
-              "actions": []
-            },
-            {
               "id": "qs-sv-008-w9",
               "x": 1751.1,
               "y": -1560.3,
@@ -1418,9 +1408,20 @@
               "altitude_seconds": 0.0,
               "ground_arrival": false,
               "landing_seconds": 0.0,
+              "actions": []
+            },
+            {
+              "id": "wp-7b7b1bb2-f54d-420d-8fc7-253b92ed3a9a",
+              "x": 1333.4774041877163,
+              "y": -929.7859425883579,
+              "name": "",
+              "must_reach": false,
+              "altitude_seconds": 0.0,
+              "ground_arrival": false,
+              "landing_seconds": 0.0,
               "actions": [
                 {
-                  "id": "action-f8b74339-efaa-432f-bb1e-518257684054",
+                  "id": "action-a7bdba8a-9922-44af-acc1-377207282586",
                   "kind": "ascend",
                   "seconds": 4.031,
                   "mode": "smooth"
@@ -1527,6 +1528,17 @@
                   "mode": "smooth"
                 }
               ]
+            },
+            {
+              "id": "wp-aebbc74e-2ca8-431d-b24f-f0dd8df35811",
+              "x": -71.53001512755827,
+              "y": -1357.6580249524004,
+              "name": "",
+              "must_reach": false,
+              "altitude_seconds": 0.0,
+              "ground_arrival": false,
+              "landing_seconds": 0.0,
+              "actions": []
             },
             {
               "id": "qs-sv-008-w15",
@@ -3193,7 +3205,7 @@
       }
     },
     "felis": {
-      "active_route_id": null,
+      "active_route_id": "qs-felis-001",
       "routes": {
         "qs-felis-001": {
           "id": "qs-felis-001",

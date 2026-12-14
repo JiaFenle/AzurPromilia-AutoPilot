@@ -58,6 +58,9 @@ def record_shiny_encounter(
     stations_done: int = 0,
     tp_name: str = "",
     tp_return_ok: bool = False,
+    channel: str = "buoy3d",
+    ocr_distance_m: int | None = None,
+    action: str = "stop_all",
 ) -> dict[str, Any]:
     """写入一条刷闪遇闪历史记录，并将触发帧保存为压缩 JPEG 截图。"""
     hdir = _history_dir(storage_root)
@@ -87,6 +90,10 @@ def record_shiny_encounter(
             "position": [round(float(position[0]), 2), round(float(position[1]), 2)],
             "detail": str(detail or ""),
             "buoy_level": str(buoy_level or "medium"),
+            "channel": str(channel or "buoy3d"),
+            "ocr_distance_m": int(ocr_distance_m) if ocr_distance_m is not None else None,
+            "action": str(action or "stop_all"),
+            "review_status": "",
             "image": image_name,
             "elapsed_s": round(max(0.0, float(elapsed_s)), 1),
             "fights": max(0, int(fights)),
@@ -140,6 +147,25 @@ def get_shiny_image_path(storage_root: str | Path, filename: str) -> Path | None
     except ValueError:
         return None
     return candidate if candidate.is_file() else None
+
+
+def update_shiny_review(storage_root: str | Path, record_id: str, review_status: str) -> bool:
+    """更新遇闪历史记录的人工复核状态：''（未标记）/ 'captured'（已捕获）/ 'false_positive'（误报）。"""
+    status = str(review_status or "").strip().lower()
+    if status not in ("", "captured", "false_positive"):
+        return False
+    hdir = _history_dir(storage_root)
+    with _LOCK:
+        records = _read_records_unlocked(hdir)
+        updated = False
+        for r in records:
+            if str(r.get("id") or "") == str(record_id):
+                r["review_status"] = status
+                updated = True
+                break
+        if updated:
+            _write_records_unlocked(hdir, records)
+        return updated
 
 
 def delete_shiny_record(storage_root: str | Path, record_id: str) -> bool:

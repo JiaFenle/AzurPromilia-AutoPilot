@@ -247,7 +247,7 @@ export default function WorkflowPage({ onActive }: { onActive: (value: boolean) 
           const countdown = detail?.countdown
           setRoundLabel(detail?.round ? '第 ' + detail.round + ' 轮' : '')
           const firstTick = countdown != null && countdown === power?.seconds
-          if (firstTick && useUi.getState().page !== 'workflow') void useUi.getState().setPage('workflow')
+          if (firstTick && useUi.getState().page !== 'workflows') void useUi.getState().setPage('workflows')
           show({ row, done, total, status: countdown ? text : '执行中' })
           if (!countdown || firstTick || countdown === 5) message(text)
         },

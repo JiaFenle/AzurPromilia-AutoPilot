@@ -27,14 +27,47 @@ class Observation:
     world_verified: bool = False  # HUD 已确认但纹理暂时不足，不把先验冒充坐标。
     substep: str = ''  # 仅显示准备步骤，不改变定位或原点准入。
     interact_text: str = ''  # 交互菜单当前选项文字（录制按 F/替代键时写入航点 gather_item）。
+    locomotion: str = ''  # 三态移动：foot（角色陆行）| mount（坐骑陆行）| air（飞行）
+    localizer_backend: str = ''  # 本帧实际命中的定位方案：direct_d | phase_f | sift
 
 
-_KEYS = (('W', 0x57), ('A', 0x41), ('S', 0x53), ('D', 0x44), ('Space', 0x20), ('Ctrl', 0x11),
-         ('Shift', 0x10), ('T', 0x54), ('F', 0x46))
+_KEYS = (
+    ('W', 0x57), ('A', 0x41), ('S', 0x53), ('D', 0x44),
+    ('Space', 0x20), ('Ctrl', 0x11), ('Shift', 0x10), ('T', 0x54), ('F', 0x46),
+    ('1', 0x31), ('2', 0x32), ('3', 0x33), ('Q', 0x51), ('E', 0x45), ('R', 0x52), ('LMB', 0x01),
+)
+
+_CANONICAL_BINDING_MAP = (
+    ('按键_交互', 'F'),
+    ('按键_上升', 'Space'),
+    ('按键_下降', 'Ctrl'),
+    ('按键_坐骑', 'T'),
+    ('按键_冲刺', 'Shift'),
+    ('按键_奇波技能', 'Q'),
+    ('按键_星鸣技', 'E'),
+    ('按键_星决技', 'R'),
+)
+
+_NAMED_VK = {
+    'space': 0x20, 'spacebar': 0x20,
+    'ctrl': 0x11, 'control': 0x11, 'lctrl': 0x11, 'rctrl': 0x11,
+    'shift': 0x10, 'lshift': 0x10, 'rshift': 0x10,
+    'alt': 0x12, 'lalt': 0x12, 'ralt': 0x12,
+    'tab': 0x09, 'caps_lock': 0x14, 'capslock': 0x14,
+    'lbutton': 0x01, 'lmb': 0x01, 'mouse1': 0x01, 'mb1': 0x01, 'mouse_left': 0x01, 'left_click': 0x01,
+    'rbutton': 0x02, 'rmb': 0x02, 'mouse2': 0x02, 'mb2': 0x02, 'mouse_right': 0x02, 'right_click': 0x02,
+    'mbutton': 0x04, 'mmb': 0x04, 'mouse3': 0x04, 'mb3': 0x04,
+    'xbutton1': 0x05, 'x1': 0x05, 'mouse4': 0x05, 'mb4': 0x05, 'side1': 0x05,
+    'xbutton2': 0x06, 'x2': 0x06, 'mouse5': 0x06, 'mb5': 0x06, 'side2': 0x06,
+}
 
 
 def _vk_for_key(key: str | None) -> int | None:
     s = str(key or '').strip().lower()
+    if not s:
+        return None
+    if s in _NAMED_VK:
+        return _NAMED_VK[s]
     if len(s) == 1:
         if 'a' <= s <= 'z':
             return ord(s.upper())
@@ -47,8 +80,103 @@ def _vk_for_key(key: str | None) -> int | None:
     return None
 
 
+class LocomotionStateTracker:
+    """录制期三态移动状态机：foot（角色陆行）/ mount（坐骑陆行）/ air（飞行）。
+
+    规则：
+    - 飞行像素 HUD 命中 -> air（并标记 mounted=True）；
+    - air -> ground：若 1.5s 内按过坐骑键 T 视为下坐骑落地（foot），否则保持骑乘陆行（mount）；
+    - ground 下按坐骑键 T（>=0.35s 去抖）切换 foot <-> mount；
+    - ground 下触发战斗键（1/2/3/Q/E/R/LMB）自动退出坐骑（foot）；
+    - ground 下连续 2 帧实测地速 > 8.5 m/s 自动识别为坐骑陆行（mount），兼容开录前已上坐骑。
+    """
+    MOUNT_SPEED_MPS = 8.5
+
+    def __init__(self, *, units_per_meter: float = 3.2768):
+        self.units_per_meter = float(units_per_meter) if units_per_meter and units_per_meter > 0 else 3.2768
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self._mounted = False
+            self._last_mode = 'foot'
+            self._last_flight = None
+            self._last_toggle_at = -math.inf
+            self._last_combat_at = -math.inf
+            self._last_pos = None
+            self._last_pos_at = -math.inf
+            self._fast_streak = 0
+
+    def note_mount_toggle(self, stamp: float) -> None:
+        with self._lock:
+            if stamp - self._last_toggle_at < 0.35:
+                return
+            self._last_toggle_at = stamp
+            if self._last_flight != 'airborne':
+                self._mounted = not self._mounted
+                self._fast_streak = 0
+                self._last_mode = 'mount' if self._mounted else 'foot'
+
+    def note_combat_key(self, stamp: float) -> None:
+        with self._lock:
+            self._last_combat_at = stamp
+            if self._last_flight != 'airborne':
+                self._mounted = False
+                self._fast_streak = 0
+                self._last_mode = 'foot'
+
+    def predict(self, flight_status: str | None) -> str:
+        with self._lock:
+            if flight_status == 'airborne':
+                return 'air'
+            if flight_status == 'ground':
+                if self._last_flight == 'airborne':
+                    # 刚从空中落地：若刚按过 T 则下坐骑，否则仍在坐骑上
+                    return 'foot' if (time.perf_counter() - self._last_toggle_at) <= 1.5 else 'mount'
+                return 'mount' if self._mounted else 'foot'
+            return self._last_mode
+
+    def update(self, flight_status: str | None, position: tuple[float, float] | None, stamp: float) -> str:
+        with self._lock:
+            prev_flight = self._last_flight
+            if flight_status in ('airborne', 'ground'):
+                self._last_flight = flight_status
+            if flight_status == 'airborne':
+                self._mounted = True
+                self._fast_streak = 0
+                mode = 'air'
+            elif flight_status == 'ground':
+                if prev_flight == 'airborne':
+                    self._mounted = not ((stamp - self._last_toggle_at) <= 1.5)
+                    self._fast_streak = 0
+                elif (stamp - self._last_combat_at) <= 0.8:
+                    self._mounted = False
+                    self._fast_streak = 0
+                elif position is not None and self._last_pos is not None:
+                    dt = stamp - self._last_pos_at
+                    if 0.15 <= dt <= 2.0:
+                        speed_mps = math.hypot(position[0] - self._last_pos[0],
+                                               position[1] - self._last_pos[1]) / (dt * self.units_per_meter)
+                        if speed_mps > self.MOUNT_SPEED_MPS:
+                            self._fast_streak += 1
+                            if self._fast_streak >= 2:
+                                self._mounted = True
+                        else:
+                            self._fast_streak = 0
+                mode = 'mount' if self._mounted else 'foot'
+            else:
+                mode = self._last_mode
+            if position is not None:
+                self._last_pos = (float(position[0]), float(position[1]))
+                self._last_pos_at = stamp
+            self._last_mode = mode
+            return mode
+
+
 class ForegroundSource:
-    def __init__(self, *, alt_gather_key: str = 'i', capture_backend: str = 'wgc'):
+    def __init__(self, *, alt_gather_key: str = 'i', capture_backend: str = 'wgc',
+                 key_bindings: dict | None = None, stop_hotkey: str = 'f8'):
         import psutil
         import win32api
         import win32gui
@@ -59,10 +187,27 @@ class ForegroundSource:
         self.classes = DEFAULT_WINDOW_CONFIG['hwnd_class']
         self.names = {s.casefold() for s in DEFAULT_WINDOW_CONFIG['exe']}
         self.alt_gather_vk = _vk_for_key(alt_gather_key)
+        self.stop_hotkey_vk = _vk_for_key(stop_hotkey)
         self.capture_backend = str(capture_backend or 'wgc').strip().lower() or 'wgc'
+        # 解析用户自定义游戏键位（保留默认键位回退），支持鼠标侧键/左右键与字母数字键。
+        vk_map: dict[str, int] = dict(_KEYS)
+        if isinstance(key_bindings, dict):
+            for cfg_key, canonical in _CANONICAL_BINDING_MAP:
+                bound_val = key_bindings.get(cfg_key)
+                vk = _vk_for_key(bound_val) if bound_val else None
+                if vk is not None:
+                    vk_map[canonical] = vk
+        self._poll_keys: tuple[tuple[str, int], ...] = tuple(vk_map.items())
         self.bound = None
         self.capture = self.mouse = None
         self.mouse_unavailable = False
+
+    def stop_hotkey_pressed(self, window) -> bool:
+        if self.stop_hotkey_vk is None or not window or self.foreground() != window:
+            return False
+        if self.gui.GetForegroundWindow() != window[0]:
+            return False
+        return bool(self.key_state(self.stop_hotkey_vk) & 0x8000)
 
     def pause_relative(self):
         if self.mouse is not None:
@@ -108,13 +253,16 @@ class ForegroundSource:
         if self.foreground() != window or not window:
             return None
         keys = set()
-        for name, vk in _KEYS:
+        poll_keys = getattr(self, '_poll_keys', _KEYS)
+        for name, vk in poll_keys:
             # 不因首键时仍在前台就继续查询后续键。只核 HWND，不逐键枚举进程。
             if self.gui.GetForegroundWindow() != window[0]:
                 return None
             if self.key_state(vk) & 0x8000:
                 keys.add(name)
-        if self.alt_gather_vk is not None and self.alt_gather_vk != 0x46:
+        alt_gather_vk = getattr(self, 'alt_gather_vk', None)
+        gather_vk = dict(poll_keys).get('F', 0x46)
+        if alt_gather_vk is not None and alt_gather_vk != gather_vk:
             if self.gui.GetForegroundWindow() != window[0]:
                 return None
             if self.key_state(self.alt_gather_vk) & 0x8000:
@@ -361,14 +509,22 @@ class _TileCache(OrderedDict):
 class VisualObserver:
     """每个会话一个绝对坐标系。先验只约束搜索窗口，从不作为测量返回。"""
     def __init__(self, classify, title, registrar, marker, localizer, arrow, flight, world_hud,
-                 *, manual_search=None, manual_only=False, interact_reader=None, heading_reader=None):
+                 *, manual_search=None, manual_only=False, interact_reader=None, heading_reader=None,
+                 units_per_meter: float = 3.2768):
         self.classify, self.title, self.registrar, self.marker = classify, title, registrar, marker
         self.localizer, self.arrow, self.flight, self.world_hud = localizer, arrow, flight, world_hud
         self.manual_search = manual_search
         self.manual_only = bool(manual_only)
         self.interact_reader = interact_reader
         self.heading_reader = heading_reader
+        self.locomotion_tracker = LocomotionStateTracker(units_per_meter=units_per_meter)
         self.reset()
+
+    def note_mount_toggle(self, stamp: float) -> None:
+        self.locomotion_tracker.note_mount_toggle(stamp)
+
+    def note_combat_key(self, stamp: float) -> None:
+        self.locomotion_tracker.note_combat_key(stamp)
 
     def reset(self):
         self.prior = None
@@ -379,6 +535,7 @@ class VisualObserver:
         self._pending_lock = None
         self._last_heading = None
         self._last_heading_at = None
+        self.locomotion_tracker.reset()
         if self.manual_search is not None:
             self.manual_search.reset()
         reset_geometry = getattr(type(self.localizer), 'reset_geometry', None)
@@ -493,10 +650,17 @@ class VisualObserver:
             search_r = 520.
         else:
             search_r = 260.
+        flight_status = self.flight(frame).status
+        pre_locomotion = self.locomotion_tracker.predict(flight_status)
         set_hint = getattr(self.localizer, 'set_motion_hint', None)
         if callable(set_hint):
             try:
-                set_hint(heading_deg=self._last_heading)
+                set_hint(heading_deg=self._last_heading, locomotion_mode=pre_locomotion)
+            except TypeError:
+                try:
+                    set_hint(heading_deg=self._last_heading)
+                except Exception:
+                    pass
             except Exception:
                 pass
         prev_pos = self.prior
@@ -536,8 +700,11 @@ class VisualObserver:
                 interact_text = str(self.interact_reader(frame, force_ocr=force_interact_ocr) or '').strip()
             except Exception:
                 interact_text = ''
+        locomotion = self.locomotion_tracker.update(flight_status, self.prior, stamp)
+        backend = str(getattr(self.localizer, 'last_backend', '') or '')
         return Observation(position=self.prior, heading=heading,
-                           flight=self.flight(frame).status, interact_text=interact_text)
+                           flight=flight_status, interact_text=interact_text,
+                           locomotion=locomotion, localizer_backend=backend)
 
     def _observe_manual(self, state, frame, stamp):
         if state.kind != 'world' or not self.world_hud(state, frame):
@@ -589,6 +756,75 @@ class VisualObserver:
                            heading=arrow.heading if arrow.accepted else None)
 
 
+class _AdaptiveRecordingLocalizer:
+    """录制三态自适应定位路由：foot -> 方案 D (direct_d)；mount/air -> 方案 F (phase_f)；互为兜底 -> SIFT。"""
+
+    def __init__(self, direct_d, phase_f, fallback):
+        self._direct_d = direct_d
+        self._phase_f = phase_f
+        self._fallback = fallback
+        self._locomotion_mode = 'foot'
+        self._last_t = 0.0
+        self.last_backend = ''
+
+    def set_motion_hint(self, **kwargs):
+        mode = kwargs.get('locomotion_mode')
+        if mode in ('foot', 'mount', 'air'):
+            self._locomotion_mode = mode
+        for eng in (self._direct_d, self._phase_f):
+            if eng is not None and hasattr(eng, 'set_motion_hint'):
+                try:
+                    eng.set_motion_hint(**kwargs)
+                except Exception:
+                    pass
+
+    def reset_geometry(self):
+        for eng in (self._direct_d, self._phase_f, self._fallback):
+            if eng is not None and hasattr(eng, 'reset_geometry'):
+                try:
+                    eng.reset_geometry()
+                except Exception:
+                    pass
+
+    def _try_engine(self, eng, backend_name, frame, captured_at, *, prior, search_radius, max_sr=420.0):
+        if eng is None:
+            return None
+        try:
+            sr = min(max_sr, float(search_radius)) if search_radius is not None else None
+            fix = eng.locate(frame, captured_at, prior=prior, search_radius=sr)
+            if getattr(fix, 'accepted', False) and fix.position is not None:
+                px, py = float(fix.position[0]), float(fix.position[1])
+                dt = max(0.05, captured_at - self._last_t) if self._last_t > 0.0 else 1.0
+                if prior is None or math.hypot(px - float(prior[0]), py - float(prior[1])) <= max(140.0, dt * 160.0):
+                    self._last_t = captured_at
+                    self.last_backend = backend_name
+                    return fix
+        except Exception:
+            pass
+        return None
+
+    def locate(self, frame, captured_at, *, prior=None, search_radius=None):
+        if self._locomotion_mode == 'foot':
+            order = (
+                (self._direct_d, 'direct_d', 360.0),
+                (self._phase_f, 'phase_f', 420.0),
+            )
+        else:
+            order = (
+                (self._phase_f, 'phase_f', 420.0),
+                (self._direct_d, 'direct_d', 360.0),
+            )
+        for eng, name, cap_sr in order:
+            fix = self._try_engine(eng, name, frame, captured_at, prior=prior, search_radius=search_radius, max_sr=cap_sr)
+            if fix is not None:
+                return fix
+        fix_fb = self._fallback.locate(frame, captured_at, prior=prior, search_radius=search_radius)
+        if getattr(fix_fb, 'accepted', False) and fix_fb.position is not None:
+            self._last_t = captured_at
+            self.last_backend = 'sift'
+        return fix_fb
+
+
 def production_observer(world, units, mask, assets, data_root, checkpoint, *, manual=False):
     import cv2
     from PIL import Image
@@ -629,54 +865,26 @@ def production_observer(world, units, mask, assets, data_root, checkpoint, *, ma
     registrar = BigMapRegistrar(small)
     del small
     checkpoint()
-    # 接入方案 F（PhaseCorrelateLocalizer：相位相关 + 高斯牛顿 + SIFT）作为录制主定位，失败时回退 SIFT；关闭 icon_mask 防 Boss/亮区误杀。
+    # 双引擎自适应录制定位：
+    # - 角色陆行（foot）优先方案 D（DirectGaussNewtonLocalizer：4通道 Lab+梯度+Huber 直接法，抗特效/图标遮挡）；
+    # - 坐骑陆行（mount）与飞行（air）优先方案 F（PhaseCorrelateLocalizer：FFT 相位相关 + 亚像素精修）；
+    # - 主方案未命中时互为二级兜底，最终回退 SIFT；关闭 icon_mask 防 Boss/亮区误杀。
     fallback_loc = RecordingSiftLocalizer(grid, icon_mask_enabled=False)
     fallback_loc._tiles = _TileCache()
+    direct_d_loc = None
     phase_f_loc = None
     try:
-        from src.autopilot.experimental_localizers import PhaseCorrelateLocalizer
+        from src.autopilot.experimental_localizers import DirectGaussNewtonLocalizer, PhaseCorrelateLocalizer
+        direct_d_loc = DirectGaussNewtonLocalizer(grid, icon_mask_enabled=False)
         phase_f_loc = PhaseCorrelateLocalizer(grid, icon_mask_enabled=False)
     except Exception:
-        phase_f_loc = None
+        try:
+            from src.autopilot.experimental_localizers import PhaseCorrelateLocalizer
+            phase_f_loc = PhaseCorrelateLocalizer(grid, icon_mask_enabled=False)
+        except Exception:
+            phase_f_loc = None
 
-    class _PhaseFRecordingLocalizer:
-        def __init__(self, primary, fallback):
-            self._primary = primary
-            self._fallback = fallback
-            self._last_t = 0.0
-
-        def set_motion_hint(self, **kwargs):
-            if self._primary is not None and hasattr(self._primary, 'set_motion_hint'):
-                self._primary.set_motion_hint(**kwargs)
-
-        def reset_geometry(self):
-            if self._primary is not None and hasattr(self._primary, 'reset_geometry'):
-                try:
-                    self._primary.reset_geometry()
-                except Exception:
-                    pass
-            if hasattr(self._fallback, 'reset_geometry'):
-                self._fallback.reset_geometry()
-
-        def locate(self, frame, captured_at, *, prior=None, search_radius=None):
-            if self._primary is not None:
-                try:
-                    sr = min(420.0, float(search_radius)) if search_radius is not None else None
-                    fix = self._primary.locate(frame, captured_at, prior=prior, search_radius=sr)
-                    if getattr(fix, 'accepted', False) and fix.position is not None:
-                        px, py = float(fix.position[0]), float(fix.position[1])
-                        dt = max(0.05, captured_at - self._last_t) if self._last_t > 0.0 else 1.0
-                        if prior is None or math.hypot(px - float(prior[0]), py - float(prior[1])) <= max(140.0, dt * 160.0):
-                            self._last_t = captured_at
-                            return fix
-                except Exception:
-                    pass
-            fix_fb = self._fallback.locate(frame, captured_at, prior=prior, search_radius=search_radius)
-            if getattr(fix_fb, 'accepted', False) and fix_fb.position is not None:
-                self._last_t = captured_at
-            return fix_fb
-
-    localizer = _PhaseFRecordingLocalizer(phase_f_loc, fallback_loc)
+    localizer = _AdaptiveRecordingLocalizer(direct_d_loc, phase_f_loc, fallback_loc)
     heading_reader = None
     try:
         from src.image.heading_manager import CharacterHeadingFacade
@@ -778,4 +986,4 @@ def production_observer(world, units, mask, assets, data_root, checkpoint, *, ma
     return VisualObserver(lambda frame: classifier.classify(frame, ocr.ocr, force=True), title, registrar,
                           marker, localizer, arrow, detect_flight_pixels, world_hud,
                           manual_search=search, manual_only=manual, interact_reader=interact_reader,
-                          heading_reader=heading_reader)
+                          heading_reader=heading_reader, units_per_meter=units)

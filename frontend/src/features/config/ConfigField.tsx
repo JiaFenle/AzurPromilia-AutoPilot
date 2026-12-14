@@ -55,7 +55,7 @@ function ControlValue({
         return (
           <Segmented
             aria-label={item.label}
-            className={cn('w-64', className)}
+            className={cn('min-w-[15rem]', className)}
             value={String(item.value ?? '')}
             onValueChange={save}
             options={options}

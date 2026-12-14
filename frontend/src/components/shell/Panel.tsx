@@ -14,7 +14,7 @@ export function Panel({
   scrollBody = true,
   headerClassName,
   footerClassName,
-  showCollapse = true,
+  showCollapse = false,
 }: {
   title?: string
   subtitle?: ReactNode

@@ -10,8 +10,9 @@ import type {
   Snapshot,
 } from './types'
 
-export const isTaskActive = (snapshot: Pick<Snapshot, 'enabled' | 'running' | 'paused' | 'preparing'> & Partial<Pick<Snapshot, 'task_kind' | 'egg_thief' | 'patrol_loop'>>) =>
+export const isTaskActive = (snapshot: Pick<Snapshot, 'enabled' | 'running' | 'paused' | 'preparing'> & Partial<Pick<Snapshot, 'task_kind' | 'egg_thief' | 'patrol_loop' | 'mill_running'>>) =>
   Boolean(snapshot.patrol_loop) || snapshot.enabled || snapshot.running || snapshot.paused || snapshot.preparing === true ||
+  snapshot.mill_running === true ||
   snapshot.egg_thief?.status === 'preparing' || snapshot.egg_thief?.status === 'running' || snapshot.egg_thief?.status === 'cancelling'
 
 /** 未收到有效门控结果，或本次刷新失败时，不能使用空数组推导“全部通过”。 */

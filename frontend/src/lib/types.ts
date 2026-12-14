@@ -31,6 +31,22 @@ export interface ActivePatrolPlan extends PatrolIdentity {
   scan_pulses?: { x: number; y: number; radius_units: number }[]
 }
 
+export interface PausedPlannedRoute {
+  route_id: string
+  name: string
+  waypoints: PlannedWaypoint[]
+  follow_mode?: string
+  farm_profile?: boolean
+}
+
+export interface PausedPatrolOverview {
+  run_id: string
+  map_id: string
+  coverage_radius_units: number | null
+  scan_pulses: { x: number; y: number; radius_units: number }[]
+  planned_routes: PausedPlannedRoute[]
+}
+
 export interface Snapshot {
   task_kind?: string | null
   egg_thief?: EggThiefStatus | null
@@ -44,8 +60,12 @@ export interface Snapshot {
   preparing?: boolean
   /** 手飞录制独占游戏观察，不是巡航任务，不显示暂停/恢复。 */
   recording_active?: boolean
+  /** 磨坊生产任务是否正在运行（用于侧栏指示灯与左下角全局停机开关）。 */
+  mill_running?: boolean
   /** 当前执行范围；空值表示还没有已冻结的路线或已退出。不可从历史或航线库补齐。 */
   patrol?: { active_plan: ActivePatrolPlan; current_target: WorldPoint | null } | null
+  /** 仅暂停态下发的本轮全量脉冲与计划航线，运行态为 null 以降低开销。 */
+  paused_overview?: PausedPatrolOverview | null
   /** 缺字段表示普通路线；null 表示输入轨当前没有可展示的实测，不得回退旧 info。 */
   input_track_pose?: null | {
     source: 'input_track_sift'; run_id: string; map_id: string; route_id: string
@@ -644,6 +664,7 @@ export interface SpecialKiboAlarmSettings {
   ok: true
   readonly: boolean
   enabled: boolean
+  repeat_count?: number
   filename: string | null
   default_name: string
 }
@@ -727,6 +748,20 @@ export interface RunSummary {
   status: string
   ok?: boolean
   route_summary?: string
+  run_kind?: 'patrol' | 'shiny'
+}
+
+export interface FarmWorkstationSummary {
+  purpose?: string
+  rotation_name?: string
+  zones?: number
+  rounds_done?: number
+  fights?: number
+  actions_executed?: number
+  shiny_stopped?: boolean
+  route_failed?: boolean
+  route_fail_reason?: string
+  elapsed_seconds?: number
 }
 
 export interface PlannedWaypoint extends WorldPoint {
@@ -824,6 +859,7 @@ export interface ViewerState {
   total_unreached_waypoints?: number
   total_unconfirmed_waypoints?: number
   recorded_follow?: RecordedFollowHistory
+  farm_workstation?: FarmWorkstationSummary | null
   trajectory: TrajectoryPoint[]
   projection_version?: 'trajectory-shape-v1'
   trajectory_sweep?: TrajectorySweep | null
@@ -1282,10 +1318,13 @@ export interface ConfigWriteResponse {
 }
 
 export type TakeoffMode = '连续跳跃' | '长按跳跃'
+export type RecordingLocomotion = 'foot' | 'mount' | 'air'
+
 export interface RecordingPoint extends WorldPoint {
   t: number
   segment: number
   heading: number | null
+  locomotion?: RecordingLocomotion
 }
 export interface RecordingAction {
   id: string
@@ -1299,7 +1338,12 @@ export interface RecordingAction {
 }
 export interface ManualRecording {
   route_id?: string
-  current?: null | { x: number; y: number; heading: number | null; captured_at: number; expires: number; expires_at_ms: number }
+  current?: null | {
+    x: number; y: number; heading: number | null
+    locomotion?: RecordingLocomotion | 'unknown'
+    localizer_backend?: string
+    captured_at: number; expires: number; expires_at_ms: number
+  }
   guide?: {
     text?: string
     substep?: 'idle' | 'focus_window' | 'open_map' | 'expose_arrow' | 'close_map' | 'wait_still' | 'ready' | 'recording' | 'review' | 'relocalize' | 'finishing' | 'stopped'
@@ -1318,6 +1362,68 @@ export interface ManualRecording {
   actions: RecordingAction[]
   issues: string[]
   takeoff_mode: string
+  locomotion?: RecordingLocomotion | 'unknown'
+  localizer_backend?: string
+  gather_count?: number
+  combat_count?: number
+  gap_count?: number
+  locomotion_counts?: { foot: number; mount: number; air: number }
+}
+
+export interface RecordingLocomotionSegment {
+  mode: RecordingLocomotion
+  start_idx: number
+  end_idx: number
+  start_t: number
+  end_t: number
+  duration: number
+  count: number
+}
+
+export interface RecordingCombatZone {
+  index: number
+  x: number
+  y: number
+  fence_radius_m: number
+  dwell_seconds: number
+  event_count: number
+  start_t: number
+  end_t: number
+  tokens: string[]
+}
+
+export interface RecordingCompilePreview {
+  ok: boolean
+  map_id?: string
+  route: Route
+  detected_purpose: 'patrol' | 'shiny' | 'farm'
+  resolved_purpose: 'patrol' | 'shiny' | 'farm'
+  segments: RecordingLocomotionSegment[]
+  combat_zones: RecordingCombatZone[]
+  rotation_tokens: string[]
+  stats: {
+    raw_points: number
+    trimmed_points: number
+    waypoints: number
+    duration: number
+    gather_count: number
+    combat_count: number
+    combat_zones: number
+    bridged_gaps: number
+    has_departure_ref: boolean
+  }
+  issues: string[]
+}
+
+export interface RecordingSaveV2Response {
+  ok: boolean
+  readonly?: boolean
+  map_id?: string
+  save_mode?: 'route' | 'macro' | 'both'
+  saved_ids: string[]
+  saved_names: string[]
+  route_meta?: { resolved_purpose?: string; stats?: RecordingCompilePreview['stats'] }
+  macro_stats?: { events?: number; straight_segments?: number; duration?: number }
 }
 export interface RecordingPreview {
   ok: true
@@ -1398,6 +1504,16 @@ export interface ChildSessionConfig {
   height: number
   suppress_startup_apps: boolean
   logoff_on_exit: boolean
+  gamepad_guard?: boolean
+  hidden_error_guard?: boolean
+}
+
+export interface ChildSessionSafetyAlert {
+  kind: 'gamepad_input' | 'hidden_error_stop'
+  title: string
+  message: string
+  ts: string
+  actions: string[]
 }
 
 export interface ChildSessionLogEntry {
@@ -1420,6 +1536,9 @@ export interface ChildSessionStatus {
   game_in_main_session: boolean
   game_in_child_session: boolean
   detected_game_path: string
+  gamepad_connected?: boolean
+  gamepad_count?: number
+  safety_alert?: ChildSessionSafetyAlert | null
   config: ChildSessionConfig
   env: Partial<ChildSessionEnv> | null
   last_error: string

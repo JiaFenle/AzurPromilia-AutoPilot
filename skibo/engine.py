@@ -86,12 +86,87 @@ def _project_patrol(task, state, plan, *, stopping=False):
     scan_pulses = []
     if isinstance(raw_pulses, list):
         for p in raw_pulses:
-            if isinstance(p, dict) and all(finite(p.get(k)) for k in ('x', 'y', 'radius_units')):
-                scan_pulses.append(dict(x=p['x'], y=p['y'], radius_units=p['radius_units']))
+            if not isinstance(p, dict) or not all(finite(p.get(k)) for k in ('x', 'y', 'radius_units')):
+                continue
+            pulse_rid = p.get('route_id')
+            if isinstance(pulse_rid, str) and pulse_rid and pulse_rid != route_id:
+                continue
+            scan_pulses.append(dict(x=p['x'], y=p['y'], radius_units=p['radius_units']))
     return {'active_plan': dict(run_id=run_id, map_id=map_id, route_id=route_id,
                                 name=name if isinstance(name, str) and name else route_id or '自动短程规划',
                                 waypoints=waypoints, coverage_radius_units=radius,
                                 scan_pulses=scan_pulses), 'current_target': target}
+
+
+def _project_paused_overview(task, state, plan, *, stopping=False):
+    """暂停态投影本轮全量切人脉冲与全部计划航线；运行态返回 None 以保持零额外开销。"""
+    if (not state.get('paused') or state.get('recording_active') or stopping
+            or getattr(task, '_patrol_interrupted', False)):
+        return None
+    exit_event = getattr(task, 'exit_event', None)
+    report = getattr(task, '_first_report', None)
+    output = getattr(task, '_first_out', None)
+    if (exit_event is not None and exit_event.is_set() or not isinstance(report, dict)
+            or report.get('finalized') is True or output is None):
+        return None
+    run_id = Path(output).name
+    map_id = report.get('map_id')
+    if not isinstance(run_id, str) or not run_id or not isinstance(map_id, str) or not map_id:
+        return None
+    from skibo.live_trajectory import finite
+    radius = plan.get('coverage_radius_units') if isinstance(plan, dict) else None
+    if not finite(radius) or radius <= 0:
+        radius = None
+        try:
+            units = getattr(task, '_patrol_units', None)
+            eff_fn = getattr(task, '_effective_scan_radius_m', None)
+            if finite(units) and units > 0 and callable(eff_fn):
+                cand = float(eff_fn()) * float(units)
+                if finite(cand) and cand > 0:
+                    radius = cand
+        except Exception:
+            radius = None
+    raw_pulses = getattr(task, '_patrol_live_pulses', None)
+    scan_pulses = []
+    if isinstance(raw_pulses, list):
+        for p in raw_pulses:
+            if not isinstance(p, dict) or not all(finite(p.get(k)) for k in ('x', 'y', 'radius_units')):
+                continue
+            scan_pulses.append(dict(x=p['x'], y=p['y'], radius_units=p['radius_units']))
+    raw_routes = report.get('planned_routes')
+    planned_routes = []
+    if isinstance(raw_routes, list):
+        for idx, r in enumerate(raw_routes):
+            if not isinstance(r, dict):
+                continue
+            wps = []
+            valid_route = True
+            for row in (r.get('waypoints') or []):
+                if not isinstance(row, dict) or not all(finite(row.get(k)) for k in ('x', 'y')):
+                    valid_route = False
+                    break
+                pt = dict(x=row['x'], y=row['y'])
+                for flag in ('ground_arrival', 'recording_gap_before'):
+                    if row.get(flag) is True:
+                        pt[flag] = True
+                if isinstance(row.get('actions'), list) and row['actions']:
+                    pt['actions'] = [dict(kind=a.get('kind')) for a in row['actions'] if isinstance(a, dict) and a.get('kind')]
+                wps.append(pt)
+            if not valid_route or not wps:
+                continue
+            rid = str(r.get('route_id') or r.get('id') or f'route_{idx + 1}')
+            rname = r.get('name') if isinstance(r.get('name'), str) and r.get('name') else rid
+            item = dict(route_id=rid, name=rname, waypoints=wps)
+            if isinstance(r.get('follow_mode'), str) and r['follow_mode']:
+                item['follow_mode'] = r['follow_mode']
+            if r.get('farm_profile'):
+                item['farm_profile'] = True
+            planned_routes.append(item)
+    if (getattr(task, '_first_report', None) is not report or getattr(task, '_first_out', None) != output
+            or (exit_event is not None and exit_event.is_set())):
+        return None
+    return dict(run_id=run_id, map_id=map_id, coverage_radius_units=radius,
+                scan_pulses=scan_pulses, planned_routes=planned_routes)
 
 
 def _co_init_thread():
@@ -141,6 +216,8 @@ class EngineRuntime:
         self._panic = None            # PanicHotkey，用户在设置里绑键后才创建
         self._start_hotkey = None     # 全局启动任务热键（HOTKEY_ID = 2）
         self._start_hotkey_handler = None  # 可由 API 层注入统一启动回调
+        self._extra_stop_handler = None    # 可由 API 层注入附属任务（如磨坊）统一停机回调
+        self._extra_status_provider = None # 可由 API 层注入附属任务运行状态快照回调
         from skibo.live_trajectory import PatrolObservationStream
         self._observations = PatrolObservationStream()  # 仅REST低频pull；不进入WS/HUD快照。
 
@@ -194,6 +271,13 @@ class EngineRuntime:
             self.stateChanged.emit(self.snapshot())
             return
         self._set_boot_stage('导入扫描任务模块…')
+        try:
+            raw_threads = os.environ.get('OPENCV_FOR_THREADS_NUM', '').strip()
+            if raw_threads.isdigit() and int(raw_threads) > 0:
+                import cv2
+                cv2.setNumThreads(int(raw_threads))
+        except Exception:
+            pass
         from src.tasks.onetime.special_kibo_scan_task import SpecialKiboScanTask
         from src.core.task_engine import TaskRunner
 
@@ -658,6 +742,16 @@ class EngineRuntime:
                 return False
             return self._run_action('继续', do_resume)
 
+    def _stop_extra_tasks(self) -> bool:
+        handler = getattr(self, '_extra_stop_handler', None)
+        if not callable(handler):
+            return False
+        try:
+            return bool(handler())
+        except Exception:
+            logger.exception('auxiliary task stop failed')
+            return False
+
     def stop(self):
         with self._lock:
             egg_run = self._egg_thief_run
@@ -667,6 +761,7 @@ class EngineRuntime:
             self._patrol_loop = None
             recording = self._recording_lease
             manual = self._manual_lease
+        extra_stopped = self._stop_extra_tasks()
         try:
             if manual is not None:
                 manual[1]()
@@ -676,7 +771,7 @@ class EngineRuntime:
         if recording is not None:
             return True
         if self.task is None:
-            return
+            return extra_stopped
 
         def do_stop():
             # 键鼠会在 stop() 入口立刻释放，这里给后台巡航线程留足 6s 优雅收尾与落盘，避免 1s 误报“仍未停止”
@@ -755,18 +850,21 @@ class EngineRuntime:
             runner, task = self.runner, self.task
             recording = self._recording_lease
             manual = self._manual_lease
+        extra_stopped = self._stop_extra_tasks()
+        if extra_stopped:
+            logger.warning('%s：已停止附属任务（磨坊）', source)
         if manual is not None:
             manual[1]()
         if recording is not None:
             recording[1]()
             return True
         if task is None or runner is None:
-            return pending or manual is not None
+            return pending or manual is not None or extra_stopped
         worker = getattr(runner, 'thread', None)
         if (not getattr(task, 'enabled', False) and not pending and egg_run is None
                 and not getattr(runner, 'cleanup_error', None)
                 and not (worker is not None and worker.is_alive())):
-            return manual is not None
+            return manual is not None or extra_stopped
         logger.warning('%s：取消待启动请求，立即停止任务并释放输入', source)
         try:
             runner.stop()
@@ -792,6 +890,7 @@ class EngineRuntime:
             start_hk, self._start_hotkey = self._start_hotkey, None
             recording = self._recording_lease
             manual = self._manual_lease
+        self._stop_extra_tasks()
         for owner in (task, runner):
             event = getattr(owner, 'exit_event', None)
             if event is not None:
@@ -916,9 +1015,22 @@ class EngineRuntime:
             if egg_run.cancel_event.is_set() and state['egg_thief'].get('status') in ('preparing', 'running'):
                 state['egg_thief']['status'] = 'cancelling'
             state['task_kind'] = 'egg_thief' if state['egg_thief'].get('status') in ('preparing', 'running', 'cancelling') else None
+        extra_provider = getattr(self, '_extra_status_provider', None)
+        if callable(extra_provider):
+            try:
+                extra = extra_provider() or {}
+            except Exception:
+                extra = {}
+            if extra.get('mill_running'):
+                state['mill_running'] = True
+                if not state.get('task_kind') and not (running or paused or enabled or preparing or recording):
+                    state['task_kind'] = 'mill'
+                    state['phase'] = '磨坊生产中'
         from src.tasks.input_track_display import project_input_track
         project_input_track(task, state)
-        state['patrol'] = _project_patrol(task, state, plan, stopping=getattr(self.runner, 'stopping', False))
+        stopping = getattr(self.runner, 'stopping', False)
+        state['patrol'] = _project_patrol(task, state, plan, stopping=stopping)
+        state['paused_overview'] = _project_paused_overview(task, state, plan, stopping=stopping)
         if not (enabled or paused or preparing):
             from src.map.patrol_recovery import policy_for
             pending = self._recovery_pending()

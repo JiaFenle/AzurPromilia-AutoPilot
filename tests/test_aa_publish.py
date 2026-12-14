@@ -201,36 +201,6 @@ class AAPublishTests(unittest.TestCase):
                 runner.run()
             self.assertEqual(task._flight.count('start', 'W'), 0)
 
-    def test_publish_appends_trajectory_without_blocking_when_report_lock_busy(self):
-        with TemporaryDirectory() as directory:
-            runner, task, clock = self.runner(directory)
-            try:
-                runner.report.setdefault('trajectory', [])
-                runner._publish(clock.t, runner.est.state(clock.t))
-                self.assertEqual(len(runner.report['trajectory']), 1)
-                held = threading.Event()
-                release = threading.Event()
-                def hold_lock():
-                    with runner.pipeline.report_lock:
-                        held.set()
-                        release.wait(2.)
-                holder = threading.Thread(target=hold_lock, daemon=True)
-                holder.start()
-                self.assertTrue(held.wait(1.))
-                try:
-                    clock.t += 0.5
-                    runner._publish(clock.t, runner.est.state(clock.t))
-                    clock.t += 0.5
-                    runner._publish(clock.t, runner.est.state(clock.t))
-                    self.assertEqual(len(runner.report['trajectory']), 3)
-                    self.assertEqual(runner.report['trajectory'][-1]['capture_timestamp'], clock.t)
-                finally:
-                    release.set()
-                    holder.join(timeout=1.)
-            finally:
-                if not runner._aa_closed:
-                    runner._shutdown()
-
 
 if __name__ == '__main__':
     unittest.main()

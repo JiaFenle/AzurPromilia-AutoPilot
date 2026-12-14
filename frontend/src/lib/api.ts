@@ -149,6 +149,7 @@ export const api = {
   childSessionDisconnect: (body: { logoff?: boolean | null }) => post<ChildSessionStatus>('/api/child-session/disconnect', body),
   childSessionPreview: (body: { visible: boolean; read_only?: boolean }) => post<ChildSessionStatus>('/api/child-session/preview', body),
   childSessionLaunchGame: (body: { exe_path?: string }) => post<{ ok: boolean; pid?: number; message?: string }>('/api/child-session/launch-game', body),
+  childSessionClearAlert: () => post<ChildSessionStatus>('/api/child-session/clear-alert', {}),
   environment: () => get<EnvironmentStatus>('/api/environment'),
   resourceSetup: () => get<ResourceSetupStatus>('/api/setup/resources'),
   resourceSetupStart: (packageIds: string[], source?: string) => post<ResourceSetupStatus>('/api/setup/resources/start', source ? { package_ids: packageIds, source } : { package_ids: packageIds }),
@@ -328,7 +329,8 @@ export const api = {
   manualObservation: (signal: AbortSignal) =>
     request<import('./types').ManualObservationResponse>('/api/manual-observation', { signal, cache: 'no-store' }),
   specialKiboAlarm: () => request<SpecialKiboAlarmSettings>('/api/special-kibo-alarm', { cache: 'no-store' }),
-  setSpecialKiboAlarm: (enabled: boolean) => post<SpecialKiboAlarmSettings>('/api/special-kibo-alarm', { enabled }),
+  setSpecialKiboAlarm: (patch: boolean | { enabled?: boolean; repeat_count?: number }) =>
+    post<SpecialKiboAlarmSettings>('/api/special-kibo-alarm', typeof patch === 'boolean' ? { enabled: patch } : patch),
   setSpecialKiboAlarmSound: async (file: File) => {
     if (file.size > 5 * 1024 * 1024) throw new Error('请选择不超过 5 MB 的 MP3 文件。')
     return request<SpecialKiboAlarmSettings>('/api/special-kibo-alarm/sound', {
@@ -348,6 +350,32 @@ export const api = {
   recordingSaveMacro: (session_id: string, mode: 'macro' | 'both', smoothing: number) =>
     post<{ ok: true; map_id: string; mode: 'macro' | 'both'; saved_ids: string[]; saved_names: string[]; stats?: Record<string, number> }>(
       '/api/recording/save-macro', { session_id, mode, smoothing }),
+  recordingCompilePreview: (
+    body: {
+      session_id: string
+      purpose?: 'auto' | 'patrol' | 'shiny' | 'farm'
+      smoothing?: number
+      trim_idle?: boolean
+      route_name?: string | null
+      farm_overrides?: { fence_radius_m?: number; dwell_seconds?: number; actions?: string[]; loop_mode?: string } | null
+    },
+    signal?: AbortSignal,
+  ) =>
+    request<import('./types').RecordingCompilePreview>('/api/recording/compile-preview', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
+    }),
+  recordingSaveV2: (body: {
+    session_id: string
+    save_mode: 'route' | 'macro' | 'both'
+    purpose?: 'auto' | 'patrol' | 'shiny' | 'farm'
+    smoothing?: number
+    trim_idle?: boolean
+    route_name?: string | null
+    farm_overrides?: { fence_radius_m?: number; dwell_seconds?: number; actions?: string[]; loop_mode?: string } | null
+  }) =>
+    post<import('./types').RecordingSaveV2Response>('/api/recording/save-v2', body),
   routes: (mid: string) => get<RouteStoreResponse>(`/api/maps/${mid}/routes`),
   routeSave: (mid: string, route: Route, activate = false) =>
     post<RouteStoreResponse>(`/api/maps/${mid}/routes`, { route, activate }),
@@ -620,6 +648,17 @@ export const api = {
     get<{ ok: boolean; records: ShinyHistoryRecord[] }>(
       mapId ? `/api/shiny-workshop/history?map_id=${encodeURIComponent(mapId)}` : '/api/shiny-workshop/history',
     ),
+  shinyWorkshopHistoryReview: (
+    recordId: string,
+    reviewStatus: '' | 'captured' | 'false_positive',
+    mapId?: string,
+  ) =>
+    post<{ ok: boolean; updated: boolean; records: ShinyHistoryRecord[] }>(
+      mapId
+        ? `/api/shiny-workshop/history/${encodeURIComponent(recordId)}/review?map_id=${encodeURIComponent(mapId)}`
+        : `/api/shiny-workshop/history/${encodeURIComponent(recordId)}/review`,
+      { review_status: reviewStatus },
+    ),
   shinyWorkshopHistoryDelete: (recordId: string, mapId?: string) =>
     request<{ ok: boolean; deleted: boolean; records: ShinyHistoryRecord[] }>(
       mapId
@@ -651,6 +690,10 @@ export interface ShinyHistoryRecord {
   position: [number, number]
   detail: string
   buoy_level: 'low' | 'medium' | 'high' | string
+  channel?: 'buoy3d' | 'minimap' | 'dual' | 'yolo' | string
+  ocr_distance_m?: number | null
+  action?: 'avoid_route' | 'stop_all' | string
+  review_status?: '' | 'captured' | 'false_positive' | string
   image: string
   image_url?: string
   elapsed_s: number

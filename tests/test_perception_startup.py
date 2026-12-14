@@ -72,7 +72,7 @@ class FakeRunner:
             self.task.paused = False
         return True
 
-    def _stop(self, timeout=1.0):
+    def _stop(self):
         with self._lock:
             self.task.enabled = self.task.paused = False
             self.task.exit_event.set()

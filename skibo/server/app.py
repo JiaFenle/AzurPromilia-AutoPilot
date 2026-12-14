@@ -108,6 +108,23 @@ class RecordingDraftBody(RecordingSessionBody):
         return self
 
 
+class RecordingCompilePreviewBody(RecordingSessionBody):
+    purpose: StrictStr = 'auto'
+    smoothing: StrictInt = 50
+    trim_idle: bool = True
+    route_name: StrictStr | None = None
+    farm_overrides: dict | None = None
+
+
+class RecordingSaveV2Body(RecordingSessionBody):
+    save_mode: StrictStr = 'route'
+    purpose: StrictStr = 'auto'
+    smoothing: StrictInt = 50
+    trim_idle: bool = True
+    route_name: StrictStr | None = None
+    farm_overrides: dict | None = None
+
+
 class RecordingSaveMacroBody(RecordingSessionBody):
     mode: StrictStr = 'macro'
     smoothing: StrictInt = 50
@@ -132,7 +149,8 @@ class UpdateDownloadBody(BaseModel):
 
 
 class SpecialKiboAlarmBody(BaseModel):
-    enabled: StrictBool
+    enabled: StrictBool | None = None
+    repeat_count: StrictInt | None = None
 
 
 class ConfigSetBody(BaseModel):
@@ -377,7 +395,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
             api.close_map_display()
             hub.stop()
 
-    app = FastAPI(title='AzurPromilia-AutoPilot API', version='v0.3.0-89', lifespan=lifespan)
+    app = FastAPI(title='AzurPromilia-AutoPilot API', version='v0.3.1-91', lifespan=lifespan)
     app.state.api = api
     app.state.hub = hub
     from skibo.github_update import CURRENT_VERSION, UpdateDownloader, check_github_updates
@@ -623,7 +641,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
 
     @app.post('/api/special-kibo-alarm')
     def save_special_kibo_alarm(body: SpecialKiboAlarmBody):
-        return _ok(api.change_special_kibo_alarm(enabled=body.enabled))
+        return _ok(api.change_special_kibo_alarm(enabled=body.enabled, repeat_count=body.repeat_count))
 
     @app.post('/api/special-kibo-alarm/sound')
     async def save_special_kibo_alarm_sound(request: Request):
@@ -704,6 +722,31 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     @app.post('/api/recording/save-macro')
     def recording_save_macro(body: RecordingSaveMacroBody):
         return recording_call(api.recording_save_macro, body.session_id, body.mode, body.smoothing)
+
+    @app.post('/api/recording/compile-preview')
+    def recording_compile_preview(body: RecordingCompilePreviewBody):
+        return recording_call(
+            api.recording_compile_preview,
+            body.session_id,
+            purpose=body.purpose,
+            smoothing=body.smoothing,
+            trim_idle=body.trim_idle,
+            route_name=body.route_name,
+            farm_overrides=body.farm_overrides,
+        )
+
+    @app.post('/api/recording/save-v2')
+    def recording_save_v2(body: RecordingSaveV2Body):
+        return recording_call(
+            api.recording_save_v2,
+            body.session_id,
+            save_mode=body.save_mode,
+            purpose=body.purpose,
+            smoothing=body.smoothing,
+            trim_idle=body.trim_idle,
+            route_name=body.route_name,
+            farm_overrides=body.farm_overrides,
+        )
 
     @app.get('/api/layers')
     def layers():
@@ -1080,17 +1123,17 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
 
     @app.post('/api/workflow/shutdown')
     def workflow_shutdown(body: dict):
-        """仅桌面主会话可在工作流倒计时结束时提交。复用巡航原有关机操作。"""
+        """单次运行会话内工作流倒计时结束后提交关机，沿用巡航原有关机能力。"""
         if (body.get('confirmed') is not True or child_worker_stop is not None
                 or api.readonly or api.desktop_chrome is None or os.name != 'nt'
                 or getattr(runtime, 'simulate', True) is not False):
-            raise HTTPException(403, '仅允许已确认的本机桌面工作流关机')
+            raise HTTPException(403, '仅支持已确认的本机桌面工作流关机')
         from skibo.patrol_loop import request_shutdown
 
         with runtime._lock:
             state = runtime.snapshot()
             if (runtime._shutting_down or runtime._patrol_loop is not None or runtime._is_busy()
-                    or state.get('phase') != '待机' or state.get('boot_error')
+                    or state.get('phase') != '空闲' or state.get('boot_error')
                     or state.get('shutdown_remaining') is not None or api._start_resources_busy()
                     or any(state.get(k) for k in ('enabled', 'running', 'paused', 'preparing', 'recording_active'))
                     or (state.get('egg_thief') or {}).get('status') in ('preparing', 'running', 'cancelling')):
@@ -1503,13 +1546,13 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     @app.get('/api/shiny-workshop/global-prefs')
     def shiny_workshop_global_prefs_get():
         from src.map.shiny_global_prefs import load_shiny_global_prefs
-        return _ok({'prefs': load_shiny_global_prefs(api.root)})
+        return _ok({'ok': True, 'prefs': load_shiny_global_prefs(api.root)})
 
     @app.post('/api/shiny-workshop/global-prefs')
     def shiny_workshop_global_prefs_save(body: dict):
         from src.map.shiny_global_prefs import save_shiny_global_prefs
         saved = save_shiny_global_prefs(api.root, body if isinstance(body, dict) else {})
-        return _ok({'prefs': saved})
+        return _ok({'ok': True, 'prefs': saved})
 
     @app.get('/api/shiny-workshop/history')
     def shiny_workshop_history_list(map_id: str | None = None):
@@ -1523,6 +1566,14 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         if path is None:
             return JSONResponse({'ok': False, 'error': '截图不存在'}, 404)
         return FileResponse(path, media_type='image/jpeg')
+
+    @app.post('/api/shiny-workshop/history/{record_id}/review')
+    async def shiny_workshop_history_review(record_id: str, request: Request, map_id: str | None = None):
+        from src.map.shiny_history import list_shiny_history, update_shiny_review
+        body = await request.json()
+        status = str((body or {}).get('review_status') or '').strip().lower()
+        updated = update_shiny_review(api.root, record_id, status)
+        return _ok({'updated': updated, 'records': list_shiny_history(api.root, map_id=map_id or None)})
 
     @app.delete('/api/shiny-workshop/history/{record_id}')
     def shiny_workshop_history_delete(record_id: str, map_id: str | None = None):

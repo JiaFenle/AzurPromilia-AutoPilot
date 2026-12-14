@@ -344,8 +344,8 @@ const deferred = () => {
   for (const unlocked of [false, true]) {
     const groups = visibility.visibleConfigCategories([{ items: [affinity] }], undefined, unlocked)
     assert.equal(groups.length, 1)
-    assert.equal(groups[0].title, '安全与诊断')
-    assert.equal(groups[0].subgroups[0].title, '运行保护')
+    assert.equal(groups[0].title, '通用与外观')
+    assert.equal(groups[0].subgroups[0].title, '游戏与画面')
     assert.equal(groups[0].items[0].key, affinity.key)
   }
   accepted = false
@@ -360,7 +360,7 @@ const deferred = () => {
   const priority = { key: '游戏进程优先级', type: 'drop_down', value: '保持原设置',
     options: ['保持原设置', '低', '低于正常', '正常', '高于正常', '高'] }
   const safety = visibility.visibleConfigCategories([{ items: [priority, affinity] }])[0]
-  assert.equal(safety.title, '安全与诊断')
+  assert.equal(safety.title, '通用与外观')
   assert.deepEqual(structuredClone(safety.items.map(i => i.key)), [affinity.key, priority.key])
   const picker = dropdown(priority)
   assert.equal(picker.type, 'select')

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Check, CloudUpload, Copy, Download, Ellipsis, Eraser, Folder, FolderUp, Footprints, ListChecks, LocateFixed, Plane, Plus, RotateCcw, Save, Sparkles, Trash2, Upload, Video } from 'lucide-react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Check, CloudUpload, Copy, Download, Ellipsis, Eraser, Folder, FolderUp, Footprints, ListChecks, LocateFixed, Plane, Plus, RotateCcw, Route as RouteIcon, Save, Sparkles, Trash2, Upload } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { api, ApiError } from '@/lib/api'
 import { hasDialog, confirmAction } from '@/lib/dialogs'
@@ -30,9 +30,12 @@ import { RouteElevationProfile } from './RouteElevationProfile'
 import { getEffectiveElevation } from '@/features/map/elevation-utils'
 import { mapController } from '@/features/map/controller'
 
-/** 两个编辑工作台共享地图；采集引导只由＋打开，不占用普通线路草稿。 */
+const ShinyLabPage = lazy(() => import('@/features/shiny-lab/ShinyLabPage').then(m => ({ default: m.ShinyLabPage })))
+
+/** 统一线路工作台：顶部切巡航线路 / 刷闪线路；手动录制由＋打开。 */
 export function RoutesPanel() {
   const mid = useUi(s => s.mapId), routeMode = useUi(s => s.routeMode), guide = useUi(s => s.recordingGuide)
+  const routesTab = useUi(s => s.routesTab), setRoutesTab = useUi(s => s.setRoutesTab)
   const preferencesReady = useUi(s => s.preferencesReady), modeTouched = useUi(s => s.routeModeTouched)
   const lastRoute = useUi(s => s.lastRoutes[mid]?.route_id)
   const queryClient = useQueryClient()
@@ -71,14 +74,12 @@ export function RoutesPanel() {
     return out
   }, [routes.data, regularLibrary, route?.folder])
   const library = useMemo(() => {
-    const byMode = regularLibrary.filter(r => isRecordedRoute(r) === (routeMode === 'record'))
-    const base =
-      routeMode === 'edit' && quickScanOn
-        ? (() => {
-            const filtered = byMode.filter(r => !/^10[01]0\d\d$/.test(r.id))
-            return filtered.length > 0 ? filtered : byMode
-          })()
-        : byMode
+    const base = quickScanOn
+      ? (() => {
+          const filtered = regularLibrary.filter(r => isRecordedRoute(r) || !/^10[01]0\d\d$/.test(r.id))
+          return filtered.length > 0 ? filtered : regularLibrary
+        })()
+      : regularLibrary
     return [...base].sort((a, b) => {
       const fa = (a.folder || '').trim()
       const fb = (b.folder || '').trim()
@@ -89,7 +90,7 @@ export function RoutesPanel() {
       }
       return (a.name || a.id).localeCompare(b.name || b.id, 'zh-CN', { numeric: true, sensitivity: 'base' })
     })
-  }, [regularLibrary, routeMode, quickScanOn])
+  }, [regularLibrary, quickScanOn])
   const effectiveFolderFilter =
     folderFilter === '__all__' || folderFilter === '__default__' || folders.includes(folderFilter)
       ? folderFilter
@@ -115,8 +116,13 @@ export function RoutesPanel() {
   const error = (write.variables?.action === 'save' && JSON.stringify(write.variables.route) !== fingerprint ? null : write.error) ?? importer.error ?? recordedEdit.error ?? routes.error
 
   useEffect(() => {
+    if (routesTab !== 'patrol') return
     const current = useRouteDraft.getState()
     if (!preferencesReady || current.saving || taskLocked || useUi.getState().recordingGuide) return
+    if (current.workspace === 'shiny') {
+      current.switchWorkspace(routeMode)
+      return
+    }
     // 最近实际执行可能在录制库；仅首次恢复，用户手动选过工作台或有脏草稿时不抢占（绝不把刷闪线路带入普通线路页）。
     const recent = regularLibrary.find(r => r.id === lastRoute)
     const recentMode = recent && (isRecordedRoute(recent) ? 'record' : 'edit')
@@ -126,8 +132,12 @@ export function RoutesPanel() {
     }
     if (current.route || current.workspace !== routeMode) return
     const initial = library.find(r => r.id === lastRoute) ?? library.find(r => r.id === routes.data?.route_store?.active_route_id) ?? library[0]
-    if (initial) current.install(initial)
-  }, [library, regularLibrary, lastRoute, routes.data, routeMode, draft.saving, preferencesReady, modeTouched, taskLocked])
+    if (initial) {
+      const targetMode = isRecordedRoute(initial) ? 'record' : 'edit'
+      if (routeMode !== targetMode) useUi.getState().setRouteMode(targetMode, true)
+      useRouteDraft.getState().install(initial)
+    }
+  }, [routesTab, library, regularLibrary, lastRoute, routes.data, routeMode, draft.saving, preferencesReady, modeTouched, taskLocked])
   useEffect(() => {
     if (route && !guide) return mapController.onReady(() => mapController.fitPoints(route.waypoints.map(p => [p.x, p.y])))
     // 拖点和数字编辑不抢走视口。
@@ -184,7 +194,12 @@ export function RoutesPanel() {
   const choose = async (id: string) => {
     if (busy) return
     const target = library.find(r => r.id === id)
-    if (target && await confirmRouteLeave()) { useUi.setState({ routeModeTouched: true }); draft.install(target); setMessage('') }
+    if (target && await confirmRouteLeave()) {
+      const targetMode = isRecordedRoute(target) ? 'record' : 'edit'
+      useUi.getState().setRouteMode(targetMode)
+      useRouteDraft.getState().install(target)
+      setMessage('')
+    }
   }
   const create = async (kind: 'flight' | 'ground' | 'copy') => {
     if (busy) return
@@ -213,7 +228,14 @@ export function RoutesPanel() {
       if (!current) return
       operation = { ...operation, route: current }
     }
-    if ((operation.action === 'reset' || operation.action === 'delete') && !(await confirmAction('确认执行？当前工作台草稿将被替换，原始运行记录保留。'))) return
+    if (operation.action === 'reset' && !(await confirmAction('确认执行？当前工作台草稿将被替换，原始运行记录保留。'))) return
+    if (operation.action === 'delete') {
+      const targetRoute = allLibrary.find(r => r.id === operation.rid)
+      const deleteMsg = targetRoute?.is_default
+        ? '确定删除该默认线路？删除后可在「更多 → 恢复全部默认线路」中一键找回。'
+        : '确认删除该线路？当前工作台草稿将被替换，原始运行记录保留。'
+      if (!(await confirmAction(deleteMsg))) return
+    }
     const currentId = useRouteDraft.getState().route?.id, knownIds = new Set(allLibrary.map(r => r.id))
     draft.setSaving(true); setMessage(''); setMessageTone('info')
     try {
@@ -495,26 +517,76 @@ export function RoutesPanel() {
   const tool: MapTool = draft.mapEditing ? 'edit' : 'browse'
   const selectedIndex = route?.waypoints.findIndex(p => p.id === draft.selected) ?? -1
   const switches = <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2" data-route-workspace-tabs>
-    <Segmented aria-label="线路工作台" className="w-full" value={routeMode} onValueChange={value => { setMoreOpen(false); setNewOpen(false); useUi.getState().setRouteMode(value === 'record' ? 'record' : 'edit') }} options={[{ value: 'edit', label: '普通线路', disabled: busy }, { value: 'record', label: '手动录制', disabled: busy }]} />
+    <Segmented
+      aria-label="线路类型切换"
+      className="w-full"
+      value={guide ? 'record' : routesTab}
+      onValueChange={async (value) => {
+        const next: 'patrol' | 'shiny' | 'record' = value === 'shiny' ? 'shiny' : value === 'record' ? 'record' : 'patrol'
+        if (next === (guide ? 'record' : routesTab)) return
+        setMoreOpen(false)
+        setNewOpen(false)
+        if (next === 'record') {
+          useUi.getState().setRouteMode('record')
+          useUi.getState().setRecordingGuide(false)
+          setRoutesTab('record')
+          return
+        }
+        useUi.getState().setRecordingGuide(false)
+        if (routesTab !== 'record' && !(await confirmRouteLeave())) return
+        if (next === 'patrol' && useRouteDraft.getState().workspace === 'shiny') {
+          useRouteDraft.getState().switchWorkspace(routeMode)
+        }
+        setRoutesTab(next)
+      }}
+      options={[
+        { value: 'patrol', label: '巡航线路', disabled: busy },
+        { value: 'shiny', label: '刷闪线路', disabled: busy },
+        { value: 'record', label: '手动录制', disabled: busy },
+      ]}
+    />
   </div>
-  if (guide) return <div className="flex h-full flex-col">{switches}<div className="min-h-0 flex-1"><RecordingPanel key={mid} mid={mid} ready={mapContext.ready} modeSwitch={<Button size="sm" variant="ghost" disabled={pending} onClick={() => useUi.getState().setRecordingGuide(false)}>返回编辑</Button>} adopt={(recordedRoute, issues) => {
-    if (useRouteDraft.getState().workspace !== 'record') useUi.getState().setRouteMode('record')
-    draft.install(recordedRoute, true); setMessage(['已载入本次录制，尚未保存。', ...issues].join(' ')); useUi.getState().setRecordingGuide(false)
+  if (guide || routesTab === 'record') return <div className="flex h-full flex-col">{switches}<div className="min-h-0 flex-1"><RecordingPanel key={mid} mid={mid} ready={mapContext.ready} modeSwitch={guide ? <Button size="sm" variant="ghost" disabled={pending} onClick={() => { useUi.getState().setRecordingGuide(false); if (routesTab === 'record') setRoutesTab('patrol') }}>返回编辑</Button> : undefined} adopt={(recordedRoute, issues) => {
+    if (isFarmRoute(recordedRoute)) {
+      useUi.getState().setRoutesTab('shiny')
+      useRouteDraft.getState().switchWorkspace('shiny')
+    } else {
+      useUi.getState().setRoutesTab('patrol')
+      if (useRouteDraft.getState().workspace !== 'record') useUi.getState().setRouteMode('record')
+    }
+    useRouteDraft.getState().install(recordedRoute, true); setMessage(['已载入本次录制，尚未保存。', ...issues].join(' ')); useUi.getState().setRecordingGuide(false)
   }} /></div></div>
+  if (routesTab === 'shiny') {
+    return (
+      <div className="flex h-full min-w-0 flex-col overflow-hidden">
+        {switches}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <Suspense fallback={<div className="grid h-full place-items-center text-xs text-muted-foreground">加载刷闪线路编辑器…</div>}>
+            <ShinyLabPage
+              embedded
+              onStartRecording={() => {
+                useUi.getState().setRouteMode('record')
+                useUi.getState().setRoutesTab('record')
+              }}
+            />
+          </Suspense>
+        </div>
+      </div>
+    )
+  }
   if (!mapContext.ready) return <div className="flex h-full flex-col">{switches}<MapReadinessPanel title="线路" context={mapContext}>{draft.anyDirty() && <p className="mt-3 text-xs text-warning">两份编辑草稿保留，地图就绪后可继续。</p>}</MapReadinessPanel></div>
   return <div data-route-workbench data-route-workspace={routeMode} className="flex h-full flex-col">
     {switches}
-    <div className="flex shrink-0 items-center justify-end gap-1.5 border-b px-3 py-1.5">
-      {route && <span className={draft.dirty ? 'mr-auto inline-flex items-center gap-1 text-[11px] font-medium text-warning' : 'mr-auto text-[11px] text-muted-foreground'}>{draft.dirty && <span className="size-1.5 rounded-full bg-warning" />}{draft.dirty ? '草稿 · 未保存' : '已保存'}</span>}
-      <Button size="sm" className="h-7 px-2 text-xs" disabled={busy || readonly || !route || route.waypoints.length < 2 || !draft.dirty || !!inputProblems.length} title={readonly ? '只读会话不写入线路库' : undefined} onClick={() => route && void run({ action: 'save', route })}><Save className="size-3.5" />保存</Button>
-      <Button size="icon-sm" variant="ghost" className="size-7 text-destructive hover:bg-destructive/10 hover:text-destructive" aria-label="删除当前线路" title={!route || route.is_default ? '内置默认线路不可删除' : !allLibrary.some(r => r.id === route.id) ? '未保存草稿无需删除' : '删除当前线路'} disabled={busy || readonly || !route || route.is_default || !allLibrary.some(r => r.id === route.id)} onClick={() => route && void run({ action: 'delete', rid: route.id })}><Trash2 className="size-3.5" /></Button>
-      <Popover open={newOpen} onOpenChange={setNewOpen}><PopoverTrigger asChild><Button size="icon-sm" variant="outline" className="size-7" aria-label="新建线路" title="新建线路或录制" disabled={busy}><Plus className="size-3.5" /></Button></PopoverTrigger><PopoverContent aria-label="新建线路菜单" className="w-56 space-y-1 p-2">
-        <Button size="sm" variant="ghost" className="w-full justify-start" onClick={() => void create('flight')}><Plane />新建飞行线路</Button>
-        <Button size="sm" variant="ghost" className="w-full justify-start" onClick={() => void create('ground')}><Footprints />新建陆行线路</Button>
-        <Button size="sm" variant="ghost" className="w-full justify-start" onClick={() => { useUi.getState().setRouteMode('record'); useUi.getState().setRecordingGuide(true); setNewOpen(false) }}><Video />新建手动录制</Button>
-        <Button size="sm" variant="ghost" className="w-full justify-start" disabled={!route} onClick={() => void create('copy')}><Copy />复制当前线路</Button>
-      </PopoverContent></Popover>
-      <Popover open={moreOpen} onOpenChange={setMoreOpen}><PopoverTrigger asChild><Button size="icon-sm" variant="ghost" className="size-7" aria-label="线路更多操作" title="线路管理、导入导出与分享" disabled={busy}><Ellipsis className="size-3.5" /></Button></PopoverTrigger><PopoverContent align="end" aria-label="线路管理" onInteractOutside={event => { if (hasDialog()) event.preventDefault() }} className="w-64 p-2">
+    <div className="flex shrink-0 items-center gap-1.5 border-b px-3 py-1.5">
+      {route && <span className={draft.dirty ? 'inline-flex items-center gap-1 text-[11px] font-medium text-warning' : 'text-[11px] text-muted-foreground'}>{draft.dirty && <span className="size-1.5 rounded-full bg-warning" />}{draft.dirty ? '草稿 · 未保存' : '已保存'}</span>}
+      <div className="ml-auto flex items-center gap-1">
+        <Button size="sm" className="h-7 gap-1 px-2.5 text-xs" disabled={busy || readonly || !route || route.waypoints.length < 2 || !draft.dirty || !!inputProblems.length} title={readonly ? '只读会话不写入线路库' : undefined} onClick={() => route && void run({ action: 'save', route })}><Save className="size-3.5" />保存</Button>
+        <Popover open={newOpen} onOpenChange={setNewOpen}><PopoverTrigger asChild><Button size="icon-sm" variant="outline" className="size-7" aria-label="新建线路" title="新建或复制线路" disabled={busy}><Plus className="size-3.5" /></Button></PopoverTrigger><PopoverContent align="end" aria-label="新建线路菜单" className="w-48 space-y-1 p-1.5">
+          <Button size="sm" variant="ghost" className="w-full justify-start gap-2 text-xs" onClick={() => void create('flight')}><RouteIcon className="size-3.5" />新建巡航线路</Button>
+          <Button size="sm" variant="ghost" className="w-full justify-start gap-2 text-xs" disabled={!route} onClick={() => void create('copy')}><Copy className="size-3.5" />复制当前线路</Button>
+        </PopoverContent></Popover>
+        <Button size="icon-sm" variant="ghost" className="size-7 text-destructive hover:bg-destructive/10 hover:text-destructive" aria-label="删除当前线路" title={!route ? '未选择线路' : !allLibrary.some(r => r.id === route.id) ? '未保存草稿无需删除' : route.is_default ? '删除当前默认线路（可通过「恢复全部默认线路」找回）' : '删除当前线路'} disabled={busy || readonly || !route || !allLibrary.some(r => r.id === route.id)} onClick={() => route && void run({ action: 'delete', rid: route.id })}><Trash2 className="size-3.5" /></Button>
+        <Popover open={moreOpen} onOpenChange={setMoreOpen}><PopoverTrigger asChild><Button size="icon-sm" variant="ghost" className="size-7" aria-label="线路更多操作" title="线路管理、导入导出与分享" disabled={busy}><Ellipsis className="size-3.5" /></Button></PopoverTrigger><PopoverContent align="end" aria-label="线路管理" onInteractOutside={event => { if (hasDialog()) event.preventDefault() }} className="w-64 p-2">
         <fieldset disabled={busy} className="space-y-2">
           <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-muted-foreground">分享到社区</div>
           <Button
@@ -578,6 +650,7 @@ export function RoutesPanel() {
           </div>
         </fieldset>
       </PopoverContent></Popover>
+      </div>
     </div>
     <div className="flex min-h-0 flex-1 flex-col">
       {(error || message || validation || departureWarnings.length > 0 || taskLocked) && <div className="max-h-20 shrink-0 space-y-1 overflow-y-auto px-3 pt-1.5 pb-1 text-xs">

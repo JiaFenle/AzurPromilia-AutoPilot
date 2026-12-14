@@ -444,7 +444,8 @@ def main(args, startup):
     dispatcher = None
 
     def make_local_app():
-        _configure_engine_cv(_COMPUTE_THREADS)
+        # OpenCV 线程上限已由 OPENCV_FOR_THREADS_NUM 环境变量设置，cv2.setNumThreads 延后到后台 boot 线程执行，
+        # 避免开窗前同步 import cv2 造成冷启动 1~2 秒卡顿。
         started = time.perf_counter()
         trace.event('runtime_construct', 'begin')
         runtime, readonly = _make_runtime(args.real, root)

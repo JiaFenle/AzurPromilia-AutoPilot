@@ -1,13 +1,18 @@
 import { patrolVisitProblem, usePatrolStart, usePatrolVisit } from '../workflow/patrolPage'
-import { useQueryClient } from '@tanstack/react-query'
-import { ChevronDown, CircleHelp, MapPin, Pause, Play, RotateCcw, Settings, Square } from 'lucide-react'
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { CircleHelp, MapPin, Pause, Play, RotateCcw, Settings, SlidersHorizontal, Square } from 'lucide-react'
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { cn } from '@/lib/utils'
 import { Panel } from '@/components/shell/Panel'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Segmented } from '@/components/ui/segmented'
 import { Tip } from '@/components/ui/tooltip'
+import { api } from '@/lib/api'
+import type { FarmProfile } from '@/lib/types'
+import { DEFAULT_FARM_PROFILE, saveRotationPrefs } from '@/features/routes/FarmProfileEditor'
+import { RotationEditorModal } from '@/features/routes/RotationEditorModal'
 import {
   useConfigItem,
   useConfigPending,
@@ -120,25 +125,93 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
     wasActive.current = active
   }, [active])
 
+  const qc = useQueryClient()
+  const globalPrefsQ = useQuery({
+    queryKey: ['shiny-workshop-global-prefs'],
+    queryFn: () => api.shinyWorkshopGlobalPrefs(),
+    enabled: purpose === 'farm',
+    staleTime: 30_000,
+  })
+  const saveGlobalPrefsMut = useMutation({
+    mutationFn: (body: { force_realtime_astar?: boolean; rotation?: Partial<FarmProfile> }) =>
+      api.shinyWorkshopSaveGlobalPrefs(body),
+    onSuccess: (res) => {
+      if (res?.ok && res.prefs) {
+        qc.setQueryData(['shiny-workshop-global-prefs'], res)
+      }
+    },
+  })
+  const [rotationModalOpen, setRotationModalOpen] = useState(false)
+  const globalForceAstar = globalPrefsQ.data?.prefs?.force_realtime_astar !== false
+  const globalRotationProfile = useMemo<FarmProfile>(() => {
+    const rot = globalPrefsQ.data?.prefs?.rotation ?? {}
+    return {
+      ...DEFAULT_FARM_PROFILE,
+      ...rot,
+      purpose: 'shiny',
+      actions: [...(rot.actions ?? DEFAULT_FARM_PROFILE.actions)],
+      refresh_keys: [...(rot.refresh_keys ?? DEFAULT_FARM_PROFILE.refresh_keys)],
+      smart_mash: rot.smart_mash ?? true,
+      smart_mash_chars: [...(rot.smart_mash_chars ?? DEFAULT_FARM_PROFILE.smart_mash_chars ?? [1, 2, 3])],
+    }
+  }, [globalPrefsQ.data])
+  const globalSmartChars = globalRotationProfile.smart_mash_chars?.length
+    ? globalRotationProfile.smart_mash_chars
+    : [1, 2, 3]
+  const globalSkillTag = [
+    globalRotationProfile.use_q !== false ? 'Q' : '',
+    globalRotationProfile.use_e !== false ? 'E' : '',
+    globalRotationProfile.use_r !== false ? 'R' : '',
+  ].filter(Boolean).join('/') || '纯平A/重击'
+  const globalRotationSummary = globalRotationProfile.smart_mash
+    ? `智能滚键盘 · ${globalSmartChars.length === 1 ? `${globalSmartChars[0]}号单人` : `${globalSmartChars.join('/')}轮切`} · ${globalSkillTag}`
+    : `普通排轴 · ${globalRotationProfile.actions.length} 步 · ${globalSkillTag}`
+
   const settings = (
-    <Popover defaultOpen={visit?.settings === true} onOpenChange={handleSettingsPopoverOpenChange}>
-      <PopoverTrigger asChild>
-        <Button size="lg" variant="outline" aria-label={purpose === 'farm' ? '刷闪设置' : '巡航设置'} className="relative size-11 shrink-0 px-0">
-          <Settings />
-          {showGearNoticeDot && (
+    <>
+      {purpose === 'farm' && (
+        <Tip content={`全局战斗排轴：${globalRotationSummary}（对所有刷闪线路生效）`} side="top">
+          <Button
+            type="button"
+            size="lg"
+            variant="outline"
+            aria-label="全局战斗排轴"
+            disabled={locked || readonly || saveGlobalPrefsMut.isPending}
+            onClick={() => setRotationModalOpen(true)}
+            className="size-11 shrink-0 px-0"
+          >
+            <SlidersHorizontal />
+          </Button>
+        </Tip>
+      )}
+      <Popover defaultOpen={visit?.settings === true} onOpenChange={handleSettingsPopoverOpenChange}>
+        <PopoverTrigger asChild>
+          <Button
+            size="lg"
+            variant="outline"
+            aria-label={purpose === 'farm' ? '刷闪设置' : '巡航设置'}
+            className="relative size-11 shrink-0 px-0"
+          >
+            <Settings />
+            {showGearNoticeDot && (
               <span
                 aria-hidden
                 title={purpose === 'farm' ? '刷闪特殊奇波增强（YOLO）默认开启，有一定开销，点开可按需调整' : '默认识别模型已更新为新-int8，点开可查看或按需切换'}
                 className="pointer-events-none absolute -right-0.5 -top-0.5 size-2.5 rounded-full bg-rose-500 ring-2 ring-background"
               />
-          )}
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent side="top" align="end" className="max-h-[70vh] w-[min(92vw,380px)] overflow-y-auto p-3.5">
-        <div className="flex min-w-0 flex-col divide-y divide-border/50 [&>*]:py-3 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0">
-          {purpose === 'farm' ? (
-            <FarmSettingsControls locked={locked || readonly} />
-          ) : (
+            )}
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent side="top" align="end" className="max-h-[70vh] w-[min(92vw,380px)] overflow-y-auto p-3.5">
+          <div className="flex min-w-0 flex-col divide-y divide-border/50 [&>*]:py-3 [&>*:first-child]:pt-0 [&>*:last-child]:pb-0">
+            {purpose === 'farm' ? (
+              <FarmSettingsControls
+                locked={locked || readonly}
+                forceRealtimeAstar={globalForceAstar}
+                forceRealtimeAstarPending={saveGlobalPrefsMut.isPending}
+                onToggleForceRealtimeAstar={(next) => saveGlobalPrefsMut.mutate({ force_realtime_astar: next })}
+              />
+            ) : (
             <>
               <div className="min-w-0 space-y-2.5">
                 <DetectorModelSwitch locked={locked} />
@@ -222,16 +295,18 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
         </div>
       </PopoverContent>
     </Popover>
+    </>
   )
 
   return (
-    <Panel
-      showCollapse={false}
-      footer={
-        <ActionBar forcedRounds={forcedRounds} conversionProblem={conversionProblem} preparing={preparing} followPending={followPending}
-          flightMode={flightMode} onPreparingChange={setPreparing} settings={settings} />
-      }
-    >
+    <>
+      <Panel
+        showCollapse={false}
+        footer={
+          <ActionBar forcedRounds={forcedRounds} conversionProblem={conversionProblem} preparing={preparing} followPending={followPending}
+            flightMode={flightMode} onPreparingChange={setPreparing} settings={settings} />
+        }
+      >
       <div ref={scrollRef} className="min-w-0 max-w-full pt-4" data-patrol-panel-content>
         <RuntimeEnvControls />
         <ChildSessionBar locked={locked} />
@@ -262,12 +337,36 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
         )}
       </div>
     </Panel>
+    {purpose === 'farm' && rotationModalOpen && (
+      <RotationEditorModal
+        open={rotationModalOpen}
+        profile={globalRotationProfile}
+        onClose={() => setRotationModalOpen(false)}
+        onApply={(next) => {
+          saveRotationPrefs(next)
+          saveGlobalPrefsMut.mutate({ rotation: next })
+        }}
+      />
+    )}
+    </>
   )
 }
 
-function FarmSettingsControls({ locked }: { locked: boolean }) {
+function FarmSettingsControls({
+  locked,
+  forceRealtimeAstar,
+  forceRealtimeAstarPending,
+  onToggleForceRealtimeAstar,
+}: {
+  locked: boolean
+  forceRealtimeAstar: boolean
+  forceRealtimeAstarPending: boolean
+  onToggleForceRealtimeAstar: (next: boolean) => void
+}) {
   const shinyStopItem = useConfigItem('刷闪遇闪停机起飞')
+  const shinyActionItem = useConfigItem('刷闪遇闪动作')
   const shinyLevelItem = useConfigItem('刷闪浮标识别档位')
+  const shinyOcrGateItem = useConfigItem('刷闪OCR距离复核')
   const farmLoopItem = useConfigItem('刷怪多线循环')
   const farmCooldownItem = useConfigItem('刷怪刷新冷却(分钟)')
   const write = useConfigSet()
@@ -276,7 +375,17 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
   const farmUiPrefsWrite = useUiPreferencesSet()
   const farmYoloOn = farmUiPrefs?.farm_yolo_special_buoy !== false
 
-  const shinyStopOn = shinyStopItem ? shinyStopItem.value !== false : true
+  const shinyAction: 'off' | 'avoid_route' | 'stop_all' = (() => {
+    const raw = String(shinyActionItem?.value ?? '').trim().toLowerCase()
+    if (shinyStopItem?.value === false) return 'off'
+    if (raw === 'off' || raw === 'avoid_route' || raw === 'stop_all') return raw
+    return 'avoid_route'
+  })()
+  const shinyStopOn = shinyAction !== 'off'
+  const shinyOcrGate: 'off' | 'soft' | 'strict' = (() => {
+    const raw = String(shinyOcrGateItem?.value ?? 'soft').trim().toLowerCase()
+    return raw === 'off' || raw === 'strict' ? raw : 'soft'
+  })()
   const shinyLevel: number = (() => {
     const raw = shinyLevelItem?.value
     if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -316,56 +425,89 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
   return (
     <>
       <div className="min-w-0">
-        <div className="flex items-center justify-between gap-3">
-          <span className="flex min-w-0 items-center gap-1.5">
-            <span className="whitespace-nowrap text-xs font-medium text-foreground">遇特殊奇波停机</span>
-            <Tip content="识别 3D 特殊奇波浮标命中后立即截图、报警并传回起点停机" side="top">
-              <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
-            </Tip>
-          </span>
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="whitespace-nowrap text-xs font-medium text-foreground">遇特殊奇波动作</span>
+              <Tip content="仅回避本线：多线自动切往其余未遇闪线路，单线/末线自动回起点停机；关闭：纯刷怪跳过遇闪检测" side="top">
+                <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
+              </Tip>
+            </span>
+          </div>
           <Segmented
             compact
-            aria-label="遇特殊奇波截图回城停机"
-            className="w-32 shrink-0 [&_button]:whitespace-nowrap"
-            value={shinyStopOn ? 'on' : 'off'}
+            aria-label="遇特殊奇波动作"
+            className="w-full [&_button]:min-w-0 [&_button]:flex-1 [&_button]:whitespace-nowrap"
+            value={shinyAction}
             options={[
-              { value: 'off', label: '关', disabled: locked || configPending || !shinyStopItem },
-              { value: 'on', label: '开', disabled: locked || configPending || !shinyStopItem },
+              { value: 'off', label: '关闭', disabled: locked || configPending },
+              { value: 'avoid_route', label: '仅回避本线', disabled: locked || configPending },
+              { value: 'stop_all', label: '停全部任务', disabled: locked || configPending },
             ]}
-            onValueChange={(next) => write.mutate({ key: '刷闪遇闪停机起飞', value: next === 'on' })}
+            onValueChange={(next) => {
+              if (locked || configPending) return
+              write.mutate({ key: '刷闪遇闪动作', value: next })
+              write.mutate({ key: '刷闪遇闪停机起飞', value: next !== 'off' })
+            }}
           />
         </div>
         {shinyStopOn && (
-          <div className="mt-2.5 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span className="whitespace-nowrap text-xs font-medium text-foreground">3D 浮标识别档位</span>
-                <Tip content="1 档最宽松（3 帧）→ 6 档最严格（8 帧防误报），默认 2 档" side="top">
-                  <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
-                </Tip>
-              </span>
-              <span className="whitespace-nowrap text-[11px] font-medium tabular-nums text-muted-foreground">
-                {shinyLevel} 档 · {shinyLevelNames[shinyLevel] ?? '标准'}
-              </span>
+          <div className="mt-2.5 space-y-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="whitespace-nowrap text-xs font-medium text-foreground">3D 浮标识别档位</span>
+                  <Tip content="1 档最宽松（3 帧）→ 6 档最严格（8 帧防误报），默认 2 档" side="top">
+                    <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
+                  </Tip>
+                </span>
+                <span className="whitespace-nowrap text-[11px] font-medium tabular-nums text-muted-foreground">
+                  {shinyLevel} 档 · {shinyLevelNames[shinyLevel] ?? '标准'}
+                </span>
+              </div>
+              <Segmented
+                compact
+                aria-label="3D 浮标识别档位"
+                className="w-full [&_button]:min-w-0 [&_button]:flex-1 [&_button]:px-0 [&_button]:tabular-nums"
+                value={String(shinyLevel)}
+                options={[1, 2, 3, 4, 5, 6].map((lv) => ({
+                  value: String(lv),
+                  label: String(lv),
+                  disabled: locked || configPending || !shinyLevelItem,
+                }))}
+                onValueChange={(v) => {
+                  if (locked || configPending || !shinyLevelItem) return
+                  const parsed = Number.parseInt(v, 10)
+                  const next = Number.isFinite(parsed) ? Math.max(1, Math.min(6, parsed)) : 2
+                  write.mutate({ key: '刷闪浮标识别档位', value: next })
+                }}
+              />
             </div>
-            <Segmented
-              compact
-              aria-label="3D 浮标识别档位"
-              className="w-full [&_button]:min-w-0 [&_button]:flex-1 [&_button]:px-0 [&_button]:tabular-nums"
-              value={String(shinyLevel)}
-              options={[1, 2, 3, 4, 5, 6].map((lv) => ({
-                value: String(lv),
-                label: String(lv),
-                disabled: locked || configPending || !shinyLevelItem,
-              }))}
-              onValueChange={(v) => {
-                if (locked || configPending || !shinyLevelItem) return
-                const parsed = Number.parseInt(v, 10)
-                const next = Number.isFinite(parsed) ? Math.max(1, Math.min(6, parsed)) : 2
-                write.mutate({ key: '刷闪浮标识别档位', value: next })
-              }}
-            />
-<div className="mt-2.5 rounded-xl border border-border/60 bg-muted/25 px-3 py-2.5">
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="whitespace-nowrap text-xs font-medium text-foreground">浮标局部 OCR 距离复核</span>
+                  <Tip content="复用巡航浮标正下方局部 OCR（~30ms）：软复核首次未读到距离延长一轮不漏真闪；双通道互证或 YOLO 命中免拦截" side="top">
+                    <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
+                  </Tip>
+                </span>
+              </div>
+              <Segmented
+                compact
+                aria-label="浮标局部 OCR 距离复核"
+                className="w-full [&_button]:min-w-0 [&_button]:flex-1 [&_button]:whitespace-nowrap"
+                value={shinyOcrGate}
+                options={[
+                  { value: 'off', label: '关闭', disabled: locked || configPending },
+                  { value: 'soft', label: '软复核', disabled: locked || configPending },
+                  { value: 'strict', label: '严格', disabled: locked || configPending },
+                ]}
+                onValueChange={(next) => write.mutate({ key: '刷闪OCR距离复核', value: next })}
+              />
+            </div>
+
+            <div className="rounded-xl border border-border/60 bg-muted/25 px-3 py-2.5">
               <div className="flex items-center justify-between gap-3">
                 <span className="flex min-w-0 items-center gap-1.5">
                   <span className="whitespace-nowrap text-xs font-medium text-foreground">刷闪特殊奇波增强</span>
@@ -386,7 +528,7 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
                 />
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-                独立 YOLO 后台异步兜底（仅增强刷闪 3D 特殊奇波浮标），默认开启；会带来一定 CPU 开销，可按需开关。基础识别模型（老 CNN / 新-int8 / 新-fp32）请在巡航页齿轮切换（巡航与刷闪通用）。
+                独立 YOLO 后台异步兜底（仅增强刷闪 3D 特殊奇波浮标），默认开启；基础识别模型（老 CNN / 新-int8 / 新-fp32）请在巡航页齿轮切换（巡航与刷闪通用，小地图双通道自动跟随热切换）。
               </p>
             </div>
           </div>
@@ -437,6 +579,28 @@ function FarmSettingsControls({ locked }: { locked: boolean }) {
           </div>
         )}
         {write.error && <p role="alert" className="mt-1.5 text-[11px] text-destructive">{write.error.message}</p>}
+      </div>
+
+      <div className="min-w-0">
+        <div className="flex items-center justify-between gap-3">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="whitespace-nowrap text-xs font-medium text-foreground">强制实时 A* 寻路</span>
+            <Tip content="运行时强制所有刷闪线路的所有途经节点启用实时 A* 绕障；关闭后按各线路单节点勾选执行" side="top">
+              <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
+            </Tip>
+          </span>
+          <Segmented
+            compact
+            aria-label="强制实时 A* 寻路"
+            className="w-32 shrink-0 [&_button]:whitespace-nowrap"
+            value={forceRealtimeAstar ? 'on' : 'off'}
+            options={[
+              { value: 'off', label: '关', disabled: locked || forceRealtimeAstarPending },
+              { value: 'on', label: '开', disabled: locked || forceRealtimeAstarPending },
+            ]}
+            onValueChange={(next) => onToggleForceRealtimeAstar(next === 'on')}
+          />
+        </div>
       </div>
     </>
   )
@@ -604,7 +768,6 @@ function PatrolMapDropdown({ locked }: { locked: boolean }) {
     if (ai !== -1 || bi !== -1) return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi)
     return a.name.localeCompare(b.name, 'zh-CN')
   })
-  const currentMap = sortedMaps.find((m) => m.id === activeMapId)
   const disabled = locked || configPending || mapPending || preferences.isPending || sortedMaps.length === 0
 
   const selectMap = async (mid: string) => {
@@ -622,58 +785,42 @@ function PatrolMapDropdown({ locked }: { locked: boolean }) {
   }
 
   return (
-    <div ref={boxRef} className="relative">
-      <button
-        type="button"
-        disabled={disabled}
-        aria-expanded={open}
-        aria-haspopup="listbox"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-border/60 bg-muted/25 px-3 py-2 text-xs transition-colors hover:bg-muted/45 disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        <span className="flex min-w-0 items-center gap-2">
-          <MapPin className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="truncate font-medium text-foreground">
-            {currentMap?.name ?? activeMapId}
-          </span>
-        </span>
-        <span className="flex shrink-0 items-center gap-1.5">
-          <ChevronDown className={`size-3.5 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`} />
-        </span>
-      </button>
-      {open && (
-        <div
-          role="listbox"
-          aria-label="切换巡航地图"
-          className="absolute right-0 bottom-full left-0 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-xl border border-border/80 bg-card/98 p-1 shadow-lg backdrop-blur-md"
-        >
-          {sortedMaps.map((m) => {
-            const cnt = selections[m.id]?.length ?? 0
-            const isCur = m.id === activeMapId
-            return (
-              <button
-                key={m.id}
-                type="button"
-                role="option"
-                aria-selected={isCur}
-                onClick={() => void selectMap(m.id)}
-                className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs transition-colors ${
-                  isCur ? 'bg-primary/10 font-medium text-foreground' : 'text-foreground/90 hover:bg-muted'
-                }`}
-              >
+    <div ref={boxRef} className="space-y-1">
+      <div role="tablist" aria-label="切换巡航地图" className="grid auto-cols-fr grid-flow-col gap-1.5">
+        {sortedMaps.map((m) => {
+          const cnt = selections[m.id]?.length ?? 0
+          const isCur = m.id === activeMapId
+          return (
+            <button
+              key={m.id}
+              type="button"
+              role="tab"
+              aria-selected={isCur}
+              disabled={disabled}
+              onClick={() => void selectMap(m.id)}
+              className={cn(
+                'flex min-w-0 cursor-pointer items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs transition-all disabled:cursor-not-allowed disabled:opacity-50',
+                isCur
+                  ? 'border-primary/45 bg-primary/10 font-medium text-foreground shadow-xs'
+                  : 'border-border/60 bg-muted/25 text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <MapPin className={cn('size-3.5 shrink-0', isCur ? 'text-primary' : 'text-muted-foreground')} />
                 <span className="truncate">{m.name}</span>
-                <span
-                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium tabular-nums ${
-                    cnt > 0 ? 'bg-primary/15 text-primary' : 'bg-muted/80 text-muted-foreground'
-                  }`}
-                >
-                  已选 {cnt} 条
-                </span>
-              </button>
-            )
-          })}
-        </div>
-      )}
+              </span>
+              <span
+                className={cn(
+                  'shrink-0 rounded-full px-1.5 py-px text-[10px] font-medium tabular-nums',
+                  cnt > 0 ? 'bg-primary/15 text-primary' : 'bg-muted/80 text-muted-foreground',
+                )}
+              >
+                已选 {cnt}
+              </span>
+            </button>
+          )
+        })}
+      </div>
       {(write.error || preferences.error) && (
         <p role="alert" className="mt-1 text-xs text-destructive">
           切图失败：{write.error?.message ?? preferences.error?.message}

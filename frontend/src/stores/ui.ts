@@ -17,8 +17,8 @@ import { persist } from 'zustand/middleware'
  *   巡航 / 发现 / 航线 / 记录 —— 共用同一张常驻地图，右侧换任务面板；
  *   设置/外观 —— 独立整页覆盖（任务参数/纯UI偏好）。
  * 图层不再是导航项，而是地图右上角的浮层。 */
-export type Page = 'workflow' | 'patrol' | 'farm' | 'discoveries' | 'eggthief' | 'gathering' | 'mill' | 'routes' | 'routehub' | 'terrain3d' | 'shinyplus' | 'shinylab' | 'history' | 'ai' | 'settings' | 'appearance'
-export const MAP_PAGES: Page[] = ['patrol', 'farm', 'discoveries', 'eggthief', 'gathering', 'mill', 'routes', 'shinylab', 'history']
+export type Page = 'home' | 'workflows' | 'patrol' | 'farm' | 'discoveries' | 'eggthief' | 'gathering' | 'mill' | 'routes' | 'routehub' | 'terrain3d' | 'shinyplus' | 'shinylab' | 'history' | 'ai' | 'settings' | 'appearance'
+export const MAP_PAGES: Page[] = ['patrol', 'farm', 'discoveries', 'eggthief', 'gathering', 'routes', 'shinylab', 'history']
 
 export type Theme = AppearanceSettings['theme']
 
@@ -67,8 +67,18 @@ interface UiState {
   setExperimentalUnlocked: (enabled: boolean) => void
   showTerrain3D: boolean
   setShowTerrain3D: (enabled: boolean) => void
+  showGathering: boolean
+  setShowGathering: (enabled: boolean) => void
+  showWorkflows: boolean
+  setShowWorkflows: (enabled: boolean) => void
   showShinyPlus: boolean
   setShowShinyPlus: (enabled: boolean) => void
+  routesTab: 'patrol' | 'shiny' | 'record'
+  setRoutesTab: (tab: 'patrol' | 'shiny' | 'record') => void
+  discoveryTab: 'patrol' | 'shiny'
+  setDiscoveryTab: (tab: 'patrol' | 'shiny') => void
+  historyTab: 'patrol' | 'shiny'
+  setHistoryTab: (tab: 'patrol' | 'shiny') => void
   shinyLabTab: 'history' | 'editor'
   setShinyLabTab: (tab: 'history' | 'editor') => void
   selectedShinyRecordId: string | null
@@ -109,7 +119,8 @@ interface UiState {
   setRouteFolderFilter: (v: string) => void
   selectMapPoint: (point: MapPointDetails | null) => void
   discoverySelection: string | null
-  selectDiscovery: (key: string | null) => Promise<void>
+  discoveryExpanded: boolean
+  selectDiscovery: (key: string | null, opts?: { expand?: boolean }) => Promise<void>
   setPage: (p: Page) => Promise<void>
   setSettingsSection: (s: string) => void
   setPanelOpen: (v: boolean) => void
@@ -127,7 +138,7 @@ interface UiState {
 export const useUi = create<UiState>()(
   persist(
     (set, get) => ({
-      page: 'patrol',
+      page: 'home',
       cloudExpanded: false,
       setCloudExpanded: (cloudExpanded) => set({ cloudExpanded }),
       routeMode: 'edit',
@@ -180,12 +191,28 @@ export const useUi = create<UiState>()(
         showTerrain3D,
         page: !showTerrain3D && state.page === 'terrain3d' ? 'patrol' : state.page,
       })),
+      showGathering: false,
+      setShowGathering: (showGathering) => set((state) => ({
+        showGathering,
+        page: !showGathering && state.page === 'gathering' ? 'patrol' : state.page,
+      })),
+      showWorkflows: true,
+      setShowWorkflows: (showWorkflows) => set((state) => ({
+        showWorkflows,
+        page: !showWorkflows && state.page === 'workflows' ? 'patrol' : state.page,
+      })),
       showShinyPlus: false,
       setShowShinyPlus: (showShinyPlus) => set((state) => ({
         showShinyPlus,
         page: !showShinyPlus && state.page === 'shinyplus' ? 'patrol' : state.page,
       })),
-      shinyLabTab: 'history',
+      routesTab: 'patrol',
+      setRoutesTab: (routesTab) => set({ routesTab, recordingGuide: false }),
+      discoveryTab: 'patrol',
+      setDiscoveryTab: (discoveryTab) => set({ discoveryTab }),
+      historyTab: 'patrol',
+      setHistoryTab: (historyTab) => set({ historyTab }),
+      shinyLabTab: 'editor',
       setShinyLabTab: (shinyLabTab) => set({ shinyLabTab }),
       selectedShinyRecordId: null,
       setSelectedShinyRecordId: (selectedShinyRecordId) => set({ selectedShinyRecordId }),
@@ -227,11 +254,13 @@ export const useUi = create<UiState>()(
       setMapSearchOpen: (mapSearchOpen) => set({ mapSearchOpen }),
       selectMapPoint: (mapPoint) => set({ mapPoint, mapSearchOpen: Boolean(mapPoint) }),
       discoverySelection: null,
-      selectDiscovery: async (discoverySelection) => {
+      discoveryExpanded: false,
+      selectDiscovery: async (discoverySelection, opts) => {
         if (useRouteDraft.getState().saving) return
         const state = get()
         set({
           discoverySelection,
+          discoveryExpanded: Boolean(discoverySelection && opts?.expand),
           page: 'discoveries',
           panelOpen: true,
           layerProfilePage: 'discoveries',
@@ -241,11 +270,12 @@ export const useUi = create<UiState>()(
       setPage: async (page) => {
         if (!useRouteDraft.getState().saving) {
           const state = get()
-          const targetPage: Page = page === 'appearance' ? 'settings' : page
+          const targetPage: Page = page === 'appearance' ? 'settings' : page === 'shinylab' ? 'routes' : page
           const layerProfilePage = mapViewFor(targetPage, state.layerProfilePage)
           set({
             page: targetPage,
             ...(page === 'appearance' ? { settingsSection: 'appearance' } : {}),
+            ...(page === 'shinylab' ? { routesTab: 'shiny' as const } : {}),
             panelOpen: true,
             layerProfilePage,
             layers: resolveLayers(layerProfilePage, state.layerDefaults, state.layerProfiles[layerProfilePage]),
@@ -259,11 +289,11 @@ export const useUi = create<UiState>()(
         if (mapId === get().mapId) return
         if (isTaskActive(useEngine.getState().snapshot) || useEngine.getState().snapshot.recording_active) return
         if (await confirmAllRouteLeave())
-          set({ mapId, runId: null, mapPoint: null, mapSearchOpen: false, discoverySelection: null, recordingGuide: false })
+          set({ mapId, runId: null, mapPoint: null, mapSearchOpen: false, discoverySelection: null, discoveryExpanded: false, recordingGuide: false })
       },
       syncPatrolMapId: mapId => {
         if (!mapId || mapId === get().mapId) return
-        set({ mapId, runId: null, mapPoint: null, mapSearchOpen: false, discoverySelection: null, recordingGuide: false })
+        set({ mapId, runId: null, mapPoint: null, mapSearchOpen: false, discoverySelection: null, discoveryExpanded: false, recordingGuide: false })
       },
       setRunId: (runId) => set({ runId }),
       setLayer: (key, on) =>
@@ -289,19 +319,27 @@ export const useUi = create<UiState>()(
     }),
     {
       name: 'kibo.ui.v2',
-      version: 1,
-      migrate: (value) => migrateLayers(value),
+      version: 2,
+      migrate: (value, version) => {
+        const migrated = migrateLayers(value) as Record<string, unknown>
+        return (version < 2 ? { ...migrated, showWorkflows: true } : migrated) as never
+      },
       merge: (persisted, current) => {
         const saved = migrateLayers(persisted) as Partial<UiState>
         const showTerrain3D = saved.showTerrain3D === true
+        const showGathering = saved.showGathering === true
+        const showWorkflows = saved.showWorkflows !== false
         const showShinyPlus = saved.showShinyPlus === true
         const migratedFromAppearance = saved.page === 'appearance'
+        const migratedFromShinyLab = saved.page === 'shinylab' || saved.page === 'shinyplus'
         const safePage =
-          saved.page === 'shinyplus'
-            ? 'shinylab'
+          migratedFromShinyLab
+            ? 'routes'
             : migratedFromAppearance
               ? 'settings'
-              : (saved.page === 'terrain3d' && !showTerrain3D)
+              : (saved.page === 'terrain3d' && !showTerrain3D) ||
+                  (saved.page === 'gathering' && !showGathering) ||
+                  (saved.page === 'workflows' && !showWorkflows)
                 ? 'patrol'
                 : saved.page
         const layerProfilePage = mapViewFor(safePage, saved.layerProfilePage)
@@ -312,8 +350,13 @@ export const useUi = create<UiState>()(
           page: safePage ?? current.page,
           ...(migratedFromAppearance ? { settingsSection: 'appearance' } : {}),
           showTerrain3D,
+          showGathering,
+          showWorkflows,
           showShinyPlus,
-          shinyLabTab: saved.shinyLabTab === 'editor' ? 'editor' : 'history',
+          routesTab: migratedFromShinyLab ? 'shiny' : saved.routesTab === 'shiny' ? 'shiny' : 'patrol',
+          discoveryTab: saved.discoveryTab === 'shiny' ? 'shiny' : 'patrol',
+          historyTab: saved.historyTab === 'shiny' ? 'shiny' : 'patrol',
+          shinyLabTab: saved.shinyLabTab === 'history' ? 'history' : 'editor',
           experimentalUnlocked: false,
           routeModeTouched: false,
           mapTouched: false,
@@ -327,7 +370,12 @@ export const useUi = create<UiState>()(
         page: s.page,
         navCollapsed: s.navCollapsed,
         showTerrain3D: s.showTerrain3D,
+        showGathering: s.showGathering,
+        showWorkflows: s.showWorkflows,
         showShinyPlus: s.showShinyPlus,
+        routesTab: s.routesTab,
+        discoveryTab: s.discoveryTab,
+        historyTab: s.historyTab,
         shinyLabTab: s.shinyLabTab,
         theme: s.theme,
         palette: s.palette,

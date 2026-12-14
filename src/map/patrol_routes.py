@@ -21,15 +21,17 @@ from src.map.input_track import number as track_number, validate_input_track
 from src.map.route_actions import MAX_ACTIONS, RouteAction, validate_actions
 
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / 'special_kibo_outputs/patrol_routes.json'
-#: 发行默认航线：新芽 qs-sv-001～009、弗利斯 qs-felis-001～009，以及下列唯一刷闪 ID，共 19 条。
+#: 发行默认航线：新芽 qs-sv-001～009、弗利斯 qs-felis-001～009（共 18 条巡航），以及下列 2 条默认刷闪线路，共 20 条。
 #: 保留旧默认 ID 100001-100012 / 101001-101012 / 101-112 / 201-212 的兼容保护；
-#: 默认航线不可删除，可原位编辑保存；重置时从基线还原。
+#: 默认航线允许删除与原位编辑保存，可通过“恢复全部出厂线路”从基线还原。
 MAP_CODES = {'sprout_valley': 100, 'felis': 101}
 DEFAULT_ROUTE_IDS = frozenset(
     [str(n) for n in range(100001, 100013)] + [str(n) for n in range(101001, 101013)]
     + [str(n) for n in range(201, 213)] + [str(n) for n in range(101, 113)]
     + [f'qs-felis-{n:03d}' for n in range(1, 10)] + [f'qs-sv-{n:03d}' for n in range(1, 10)]
-    + ['farm-491a45dd-e920-43ac-be55-9432a3aa50fe']
+    + ['farm-491a45dd-e920-43ac-be55-9432a3aa50fe',
+       'shiny-360776ed-a6bb-4a67-aada-a73970bf7f5e',
+       'shiny-ea5d79435e']
 )
 _BASELINE_PATH = DEFAULT_PATH.with_name('patrol_routes_baseline.json')
 MAX_ROUTE_DOCUMENT_BYTES = 4 * 1024 * 1024
@@ -1112,16 +1114,21 @@ def manage_route_folder(world_map, action, name, new_name=None, *, delete_routes
                         state['routes'][rid] = updated
         elif act == 'delete':
             folders = [f for f in folders if f != clean_name]
+            deleted_defaults = set(state.get('deleted_defaults') or [])
             for rid, raw in list(state['routes'].items()):
                 if normalize_folder_name(raw.get('folder', ''), allow_empty=True) == clean_name:
-                    if delete_routes and rid not in DEFAULT_ROUTE_IDS:
+                    if delete_routes:
                         del state['routes'][rid]
+                        if rid in DEFAULT_ROUTE_IDS:
+                            deleted_defaults.add(rid)
                         if state.get('active_route_id') == rid:
                             state['active_route_id'] = None
                     else:
                         updated = dict(raw)
                         updated.pop('folder', None)
                         state['routes'][rid] = updated
+            if deleted_defaults:
+                state['deleted_defaults'] = sorted(deleted_defaults)
 
         if folders:
             state['folders'] = folders
@@ -1172,6 +1179,12 @@ def reset_route(world_map, route_id, path=None):
         data = _read(target)
         state = data['maps'].setdefault(map_identity(world_map), {'active_route_id': None, 'routes': {}})
         state['routes'][route_id] = parsed.to_dict()
+        if isinstance(state.get('deleted_defaults'), list) and route_id in state['deleted_defaults']:
+            next_del = [rid for rid in state['deleted_defaults'] if rid != route_id]
+            if next_del:
+                state['deleted_defaults'] = next_del
+            else:
+                state.pop('deleted_defaults', None)
         _write(target, data)
     return parsed
 
@@ -1196,14 +1209,13 @@ def reset_default_routes(world_map, path=None):
             parsed = validate_route({**baseline[route_id], 'id': route_id}, world_map)
             state['routes'][route_id] = parsed.to_dict()
             restored[route_id] = parsed
+        state.pop('deleted_defaults', None)
         _write(target, data)
     return restored
 
 
 def delete_route(world_map, route_id, path=None):
-    """Delete a user route; the factory defaults are protected and never deleted."""
-    if route_id in DEFAULT_ROUTE_IDS:
-        raise RouteError('默认航线（100001-100012 / 101001-101012）不可删除；如需还原请用“重置为默认”')
+    """Delete a route from the runtime store; default routes can be restored via reset_default_routes."""
     target = Path(path or DEFAULT_PATH)
     with _LOCK:
         data = _read(target)
@@ -1211,6 +1223,10 @@ def delete_route(world_map, route_id, path=None):
         if route_id not in state['routes']:
             raise RouteError('未知的航线 ID')
         del state['routes'][route_id]
+        if route_id in DEFAULT_ROUTE_IDS:
+            deleted = set(state.get('deleted_defaults') or [])
+            deleted.add(route_id)
+            state['deleted_defaults'] = sorted(deleted)
         if state.get('active_route_id') == route_id:
             state['active_route_id'] = None
         _write(target, data)

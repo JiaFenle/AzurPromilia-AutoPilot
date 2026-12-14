@@ -38,7 +38,7 @@ export async function visitPatrol(
   settings = false,
 ) {
   signal.throwIfAborted()
-  if (current || useUi.getState().page !== 'workflow') throw new Halt('请返回工作流后再启动巡航')
+  if (current || useUi.getState().page !== 'workflows') throw new Halt('请返回工作流后再启动巡航')
   let resolve!: (value: Snapshot | undefined) => void
   let reject!: (error: Error) => void
   const receipt = new Promise<Snapshot | undefined>((ok, fail) => {
@@ -90,7 +90,7 @@ export async function visitPatrol(
     signal.removeEventListener('abort', abort)
     off()
     publish(null)
-    if (useUi.getState().page === 'patrol') await useUi.getState().setPage('workflow')
+    if (useUi.getState().page === 'patrol') await useUi.getState().setPage('workflows')
   }
 }
 

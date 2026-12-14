@@ -328,10 +328,20 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 getattr(self.task, 'storage_root', None),
                 getattr(self.task, '_patrol_map_id', None),
                 departure,
-                # 仅旧开关授权巡航自动前瞻补升；「避障后重校准Z」只在卡死避障时触发测高与升降。
+                # 仅旧开关授权巡航自动前瞻补升；「避障后重校准Z」只在卡死避障与暂停安全续飞时触发测高与升降。
                 boosts_enabled=bool(cfg.get('3D地形防触底抬升', False)),
                 speed_scale=v_scale,
             )
+            resume_trusted_z = getattr(self.task, '_patrol_resume_trusted_z', None)
+            if resume_trusted_z is not None:
+                self.task._patrol_resume_trusted_z = None
+                try:
+                    pin_z_seed, ascent_s_seed = float(resume_trusted_z[0]), float(resume_trusted_z[1])
+                    from src.autopilot.terrain_altitude import vertical_delta_m
+                    seed_z = pin_z_seed + vertical_delta_m(ascent_s_seed, 'stop', speed_scale=v_scale)
+                    self._terrain_alt.observe_absolute_z(seed_z, sigma=1.5, source='pause_resume_trusted_z')
+                except Exception:
+                    pass
             # 若 w0 执行了原地起飞爬升（含旧 altitude_seconds 或新版 actions 动作流），将其计入 3D 高度估计器
             if self._deferred_takeoff_climb is not None:
                 pop_s = float(self._deferred_takeoff_climb.get('pop_stop_seconds', 0.) or 0.)
@@ -378,7 +388,8 @@ class AAPatrolRunner(AutopilotPatrolRunner):
         self._sdiag_pulse_queue = []
         self._last_live_radius_at = -1e9
         try:
-            setattr(self.task, '_patrol_live_pulses', [])
+            if not isinstance(getattr(self.task, '_patrol_live_pulses', None), list):
+                setattr(self.task, '_patrol_live_pulses', [])
         except Exception:
             pass
         self.auto_report['scan_pulse'] = self._scan_pulse.summary()
@@ -1040,6 +1051,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 if callable(recal_fn) and rc_cnt < 2 and (now_rc - last_rc) >= 45.0:
                     self._last_z_recal_at = now_rc
                     self._z_recal_count = rc_cnt + 1
+                    res_rc = None
                     try:
                         self.act.release()
                         self.flight.release_all()
@@ -1058,11 +1070,36 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                             cursor=self.brain.cursor,
                             result=res_rc,
                         ))
-                    except Exception as exc:  # noqa: BLE001 - 避障重校准失败不得中断巡航
-                        self.task.log_warning(f"避障后重校准Z：执行异常已跳过（{type(exc).__name__}: {exc}）")
+                    except NavigationError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        self.task.log_warning(f"避障后重校准Z：执行异常（{type(exc).__name__}: {exc}）")
+                        res_rc = {'ok': False, 'reason': f'exception:{type(exc).__name__}'}
+                    if not isinstance(res_rc, dict) or not res_rc.get('ok'):
+                        reason = (res_rc or {}).get('reason', 'unknown') if isinstance(res_rc, dict) else 'unknown'
+                        raise NavigationError(f"避障后重校准Z未找到可靠点或校准失败（{reason}），转入航线失败策略")
             recovery = self._request_stopped_rejoin(self.clock.perf_counter(),cmd.reason)
             if recovery is not None:
                 return self._request(recovery)
+            if cmd.reason == 'blind_window_ended':
+                now_bw = self.clock.perf_counter()
+                st_bw = self.est.state(now_bw)
+                last_fix = getattr(self.est.pos, 'last_fix_at', None)
+                if (last_fix is not None and 0.0 <= now_bw - last_fix <= 1.2
+                        and not self.brain._lost(now_bw, st_bw)):
+                    self._event(dict(
+                        event='blind_window_anchor_skipped',
+                        at=now_bw,
+                        cursor=self.brain.cursor,
+                        fix_age_s=now_bw - last_fix,
+                        x=st_bw.position[0],
+                        y=st_bw.position[1],
+                        sigma=st_bw.position_sigma,
+                    ))
+                    self.brain.on_anchor(now_bw, st_bw.position, st_bw.position_sigma,
+                                         confirm=False, captured_at=last_fix)
+                    self._stage = None
+                    return None
         if cmd.request == 'position_reanchor':
             self._position_reanchor()
             return None
@@ -1507,10 +1544,10 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                 velocity = vo.get('velocity')
                 if (not quality.get('vo_continuous') or not vo.get('fused') or not vo.get('provenance_valid')
                         or quality['last_trusted_absolute_at'] != anchor
-                        or quality['vo_gap_s'] > .6 or quality['motion_envelope_m'] >= 20.
+                        or quality['vo_gap_s'] > 1.0 or quality['motion_envelope_m'] >= 20.
                         or not isinstance(velocity, (tuple, list)) or len(velocity) != 2
                         or math.hypot(*velocity) < 2.*self.units
-                        or abs(angle_diff(bearing(*velocity), heading[0])) > 6.
+                        or abs(angle_diff(bearing(*velocity), heading[0])) > 12.
                         or not has_stopping_room(st, a, b, wp.radius, heading[0], seconds=1.,
                             controller=self.controller, cfg=self.bcfg, guidance=self.gcfg)):
                     heading = None
@@ -2643,6 +2680,7 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                     y=round(float(st.position[1]), 1),
                     radius_units=round(pulse_r_m * float(self.units), 2),
                     radius_m=pulse_r_m,
+                    route_id=str(getattr(self.task, '_patrol_active_route_id', '') or ''),
                 )
                 self.auto_report['scan_pulse'].setdefault('pulses', []).append(pulse_rec)
                 live_pulses = getattr(self.task, '_patrol_live_pulses', None)
@@ -2650,8 +2688,8 @@ class AAPatrolRunner(AutopilotPatrolRunner):
                     live_pulses = []
                     setattr(self.task, '_patrol_live_pulses', live_pulses)
                 live_pulses.append(pulse_rec)
-                if len(live_pulses) > 600:
-                    del live_pulses[:-600]
+                if len(live_pulses) > 2400:
+                    del live_pulses[:-2400]
                 self._event(dict(event='v77_scan_pulse', at=now, cursor=self.brain.cursor, key=sw_key, radius_m=pulse_r_m))
                 # 超级诊断开启时，自动在 +0.35s(光圈扩散) / +1.10s(光圈散开+3D浮标XXm) / +2.20s(稳定) 自动留帧，无需人工截图
                 if getattr(self.task, '_super_diagnostic_enabled', lambda: False)():
