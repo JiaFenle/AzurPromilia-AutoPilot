@@ -127,5 +127,48 @@ class WorldRangeTests(unittest.TestCase):
         self.assertIsNone(unique_range_evidence(result,label='egg',frame_id='f2',captured_at=10.,
             context=('run','202','felis'),same_category_count=1))
 
+    def test_range_source_survives_high_fps_eviction_and_clears_on_reset(self):
+        from pathlib import Path
+        from src.map.discovery_journal import DiscoveryJournal
+        clock = SimpleNamespace(now=100., perf_counter=lambda: 100., time=lambda: 1_800_000_100.)
+        journal = DiscoveryJournal(
+            detector=SimpleNamespace(detect=lambda *a, **k: []),
+            sightings=SimpleNamespace(records=[], candidates=[]),
+            egg_path=None,
+            map_id='felis',
+            units_per_meter=3.2768,
+            radius_m=60.,
+            report={},
+            log=Mock(),
+            ocr=Mock(),
+            show_count=Mock(),
+            clock=clock,
+            boss_sites=[],
+            snapshot_dir=Path('unused-snapshots'),
+        )
+        journal.configure_site_binding(True, variant='catalog_site')
+        epoch = journal.shared_icon_epoch
+        submitted = dict(frame_id='run:100', captured_at=100.0, run_id='run',
+                         route_id='qs-felis-004', map_id='felis', icon_epoch=epoch)
+        journal.register_icon_source(submitted)
+        journal.register_range_source(submitted)
+        # 模拟主线程高速推送 15 帧，将 state.sources(上限8) 中的旧帧挤出
+        for i in range(1, 16):
+            journal.register_icon_source(dict(frame_id=f'run:{100+i}', captured_at=100.0 + i * 0.05,
+                                              run_id='run', route_id='qs-felis-004', map_id='felis', icon_epoch=epoch))
+        self.assertNotIn(100.0, journal._shared_runtime.sources)
+        self.assertIn(100.0, journal._shared_runtime.range_sources)
+        row = WorldRangeReading('egg', (600., 700.), (585., 730., 30., 16.), '48m', 48, .95)
+        result = WorldRangeResult('run:100', 100.0, ('run', 'qs-felis-004', 'felis'), epoch, (row,), 'ok',
+                                  icon_counts={'egg': 1, 'special': 0})
+        journal.accept_world_range(result)
+        wre = journal.report.get('world_range_enhancement') or {}
+        self.assertEqual(wre.get('status'), 'ok')
+        self.assertEqual(wre.get('frame_id'), 'run:100')
+        self.assertEqual(wre.get('readings'), 1)
+        # 重置后 range_sources 必须清空，防止跨航线/跨 epoch 串帧
+        journal.reset_shared_icon_tracking('route_changed')
+        self.assertFalse(journal._shared_runtime.range_sources)
+
 
 if __name__=='__main__':unittest.main()

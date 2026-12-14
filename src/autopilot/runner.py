@@ -2004,7 +2004,10 @@ class AutopilotPatrolRunner:
                         return
                     ocr = IndependentRangeOCR(model_dir=Path(root)/'local-ocr', assets_dir=Path(root)/'assets')
                     probe = self._world_range_probe = WorldRangeProbe(ocr, clock=self.clock)
-                probe.submit(frame, source)
+                if probe.submit(frame, source):
+                    reg_range = getattr(journal, 'register_range_source', None)
+                    if callable(reg_range):
+                        reg_range(source)
         except Exception as exc:
             journal.report['world_range_enhancement'] = dict(status='degraded',
                 reason=type(exc).__name__, optional=True, fallback='minimap_unchanged')
@@ -2116,13 +2119,16 @@ class AutopilotPatrolRunner:
                                and source_context.get('discovery_sample') is False)
                               or stamp-getattr(self, '_last_discovery_capture_stamp', -math.inf) < .12):
                             pairing['skipped_cadence'] += 1
+                            self._optional_world_range(frame, source_context, journal, submit=False)
                         else:
                             kwargs = {} if source_context is None else {'source_context': source_context}
                             pose_ok = self._is_pose_verified(pose, pose_error, in_ripple=in_ripple)
+                            # 先并行提交本帧 3D 浮标检测（独立线程+独立OCR），避免等小地图多目标耗时识别完才提交导致超时丢弃
+                            self._optional_world_range(frame, source_context, journal, submit=True)
                             task._special_capture(frame, force=True, pose=pose, pose_error=pose_error,
                                 pose_verified=pose_ok, frame_stamp=stamp, **kwargs)
-                            # 模型异步结果尚未提交时也可看浮标；probe自己限流，不能依赖上一帧统计。
-                            self._optional_world_range(frame, source_context, journal, submit=True)
+                            # 立即回收一次：若 3D 浮标在本次小地图识别期间已完成，同帧刷新叠加框并绑定
+                            self._optional_world_range(frame, source_context, journal, submit=False)
                             self._last_discovery_capture_stamp = stamp
                             pairing.update(captured_frames=pairing['captured_frames']+1,
                                 last_frame_id=(source_context or {}).get('frame_id'), captured_at=stamp,
@@ -2132,14 +2138,16 @@ class AutopilotPatrolRunner:
                     elif not in_ripple:
                         kwargs = {} if source_context is None else {'source_context': source_context}
                         pose_ok = self._is_pose_verified(pose, pose_error, in_ripple=in_ripple)
-                        task._special_capture(frame, pose=pose, pose_error=pose_error, pose_verified=pose_ok,
-                                              frame_stamp=stamp, **kwargs)
-                        # v77 快速扫描开启或启用识别框叠加显示时同步启用异步 3D 浮标检测/测距
-                        if journal is not None and (
+                        want_world_range = journal is not None and (
                             bool(getattr(task, 'config', {}).get('快速扫描刷新', False))
                             or bool(getattr(task, 'config', {}).get('识别框叠加显示', False))
-                        ):
+                        )
+                        if want_world_range:
                             self._optional_world_range(frame, source_context, journal, submit=(source_context is not None))
+                        task._special_capture(frame, pose=pose, pose_error=pose_error, pose_verified=pose_ok,
+                                              frame_stamp=stamp, **kwargs)
+                        if want_world_range:
+                            self._optional_world_range(frame, source_context, journal, submit=False)
                 except Exception as exc:  # noqa: BLE001 - 识别失败不影响导航
                     errors.append(f"special:{type(exc).__name__}: {exc}")
                 try:

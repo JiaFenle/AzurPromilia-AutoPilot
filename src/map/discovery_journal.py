@@ -172,7 +172,7 @@ class DiscoveryJournal:
         self._shared_runtime = SimpleNamespace(lock=threading.RLock(), source_lock=threading.Lock(), tracker=None, epoch=0,
             after=-math.inf, context=None, seen=deque(maxlen=128), last_stamp=-math.inf,
             bearings={}, next_id=1, binder=None, binding_context=None,
-            sources=OrderedDict(), fixes=OrderedDict(), pending=deque(maxlen=8), incoming=deque(maxlen=8),
+            sources=OrderedDict(), range_sources=OrderedDict(), fixes=OrderedDict(), pending=deque(maxlen=8), incoming=deque(maxlen=8),
             rejected_fixes=OrderedDict(), range_results=OrderedDict(), seed_bindings=OrderedDict())
         self.site_binding_enabled = False
         self.live_snapshot_enabled = bool(live_snapshot_enabled)
@@ -255,6 +255,19 @@ class DiscoveryJournal:
             state.sources[source['captured_at']] = dict(source)
             while len(state.sources) > 8:
                 state.sources.popitem(last=False)
+
+    def register_range_source(self, source):
+        """为异步 3D 浮标检测单独保活已提交帧上下文，避免被高频主线程 8 帧滑窗提前挤掉。"""
+        state = self._shared_runtime
+        with state.source_lock:
+            if not isinstance(source, dict) or source.get('icon_epoch') != state.epoch:
+                return
+            stamp = source.get('captured_at')
+            if stamp is None:
+                return
+            state.range_sources[stamp] = dict(source)
+            while len(state.range_sources) > 16:
+                state.range_sources.popitem(last=False)
 
     def accept_binding_fix(self, fix, *, report_lock=None):
         """控制线程只投递原始测量；绝不等待识别锁或在这里计算目录。"""
@@ -362,7 +375,8 @@ class DiscoveryJournal:
             return
         state = self._shared_runtime
         with state.lock:
-            source = state.sources.get(result.captured_at)
+            with state.source_lock:
+                source = state.sources.get(result.captured_at) or state.range_sources.get(result.captured_at)
             if (source is None or source.get('frame_id') != result.frame_id
                     or source.get('icon_epoch') != result.epoch
                     or tuple(str(source.get(k)) for k in ('run_id','route_id','map_id')) != result.context
@@ -1119,6 +1133,7 @@ class DiscoveryJournal:
             state.bearings.clear()
             with state.source_lock:
                 state.sources.clear()
+                state.range_sources.clear()
             state.fixes.clear()
             state.rejected_fixes.clear()
             state.range_results.clear()

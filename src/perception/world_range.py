@@ -319,7 +319,7 @@ def unique_range_evidence(result, *, label, frame_id, captured_at, context, same
 class WorldRangeProbe:
     """一在途、无等待队列；用已有帧，只读局部OCR，不触发截图或输入。"""
     INTERVAL = 0.5
-    MAX_AGE = .75
+    MAX_AGE = 1.5
 
     def __init__(self, ocr, *, clock=time):
         from src.autopilot.pipeline import LatestWorker
