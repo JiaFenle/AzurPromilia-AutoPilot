@@ -39,10 +39,15 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Check Python syntax
+      - name: Install core test dependencies
         shell: pwsh
         run: |
-          python -m compileall -q app_desktop.py skibo src viewer
+          python -m pip install --disable-pip-version-check opencv-python-headless numpy json5 psutil pynput pywin32 Pillow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run offline regression gate
+        shell: pwsh
+        run: |
+          python tools/offline_regression_gate.py --ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build frontend
         shell: pwsh
