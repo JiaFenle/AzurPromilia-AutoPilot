@@ -10,6 +10,18 @@ from src.map.wasd_navigation import NavigationError
 
 POLICY_KEY = '航线失败处理'
 ESC_BYPASS_KEY = '跳过 Esc 熔断（实验）'
+RETRY_LIMIT_KEY = '单条航线最大重试次数'
+DEFAULT_ROUTE_RETRIES = 2
+MAX_ROUTE_RETRIES = 10
+
+
+def route_retry_limit(config):
+    value = config.get(RETRY_LIMIT_KEY, DEFAULT_ROUTE_RETRIES)
+    if type(value) is not int:
+        return DEFAULT_ROUTE_RETRIES
+    return max(0, min(value, MAX_ROUTE_RETRIES))
+
+
 ESC_RECOVERY_KEY = '报错时校验 Esc 菜单'
 LEGACY_KEY = '航线失败时自动跳至下一航线'
 
@@ -24,9 +36,9 @@ class Policy(StrEnum):
 
 
 POLICY_LABELS = {
-    Policy.REJOIN_THEN_SKIP: '失败原地接回 → 再失败跳过本线继续下一条（默认）',
+    Policy.REJOIN_THEN_SKIP: '失败原地接回 → 再失败跳过本线继续下一条',
     Policy.REJOIN_RETRY_SKIP: '失败原地接回 → 再失败起点重跑 → 再失败跳过本线',
-    Policy.RETRY_THEN_SKIP: '失败直接起点重跑 → 再失败跳过本线',
+    Policy.RETRY_THEN_SKIP: '回起点重试 → 达到上限后跳过本线（默认）',
     Policy.REJOIN: '失败原地接回 → 再失败停止巡航',
     Policy.TELEPORT: '失败起点重跑 → 再失败停止巡航',
     Policy.DEFER: '失败直接跳过本线继续下一条',
@@ -48,12 +60,12 @@ def policy_steps(policy: 'Policy') -> tuple[str, ...]:
 
 def policy_for(config):
     value = config.get(POLICY_KEY, '')
-    if value == '':  # 旧配置无此字段；默认采用「失败原地接回 → 再失败跳过本线」
-        return Policy.DEFER if config.get(LEGACY_KEY) is True else Policy.REJOIN_THEN_SKIP
+    if value == '':
+        return Policy.DEFER if config.get(LEGACY_KEY) is True else Policy.RETRY_THEN_SKIP
     try:
         return Policy(value)
     except ValueError:
-        return Policy.REJOIN_THEN_SKIP
+        return Policy.RETRY_THEN_SKIP
 
 
 def _digest(data):

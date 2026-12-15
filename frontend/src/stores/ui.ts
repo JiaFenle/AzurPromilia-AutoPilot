@@ -119,8 +119,10 @@ interface UiState {
   setRouteFolderFilter: (v: string) => void
   selectMapPoint: (point: MapPointDetails | null) => void
   discoverySelection: string | null
+  discoveryScope: string
+  setDiscoveryScope: (scope: string) => void
   discoveryExpanded: boolean
-  selectDiscovery: (key: string | null, opts?: { expand?: boolean }) => Promise<void>
+  selectDiscovery: (key: string | null, opts?: { expand?: boolean, scope?: string }) => Promise<void>
   setPage: (p: Page) => Promise<void>
   setSettingsSection: (s: string) => void
   setPanelOpen: (v: boolean) => void
@@ -254,12 +256,15 @@ export const useUi = create<UiState>()(
       setMapSearchOpen: (mapSearchOpen) => set({ mapSearchOpen }),
       selectMapPoint: (mapPoint) => set({ mapPoint, mapSearchOpen: Boolean(mapPoint) }),
       discoverySelection: null,
+      discoveryScope: 'all',
+      setDiscoveryScope: (discoveryScope) => set({ discoveryScope }),
       discoveryExpanded: false,
       selectDiscovery: async (discoverySelection, opts) => {
         if (useRouteDraft.getState().saving) return
         const state = get()
         set({
           discoverySelection,
+          discoveryScope: opts?.scope ?? state.discoveryScope,
           discoveryExpanded: Boolean(discoverySelection && opts?.expand),
           page: 'discoveries',
           panelOpen: true,
@@ -289,11 +294,11 @@ export const useUi = create<UiState>()(
         if (mapId === get().mapId) return
         if (isTaskActive(useEngine.getState().snapshot) || useEngine.getState().snapshot.recording_active) return
         if (await confirmAllRouteLeave())
-          set({ mapId, runId: null, mapPoint: null, mapSearchOpen: false, discoverySelection: null, discoveryExpanded: false, recordingGuide: false })
+          set({ mapId, runId: null, mapPoint: null, mapSearchOpen: false, discoverySelection: null, discoveryScope: 'all', discoveryExpanded: false, recordingGuide: false })
       },
       syncPatrolMapId: mapId => {
         if (!mapId || mapId === get().mapId) return
-        set({ mapId, runId: null, mapPoint: null, mapSearchOpen: false, discoverySelection: null, discoveryExpanded: false, recordingGuide: false })
+        set({ mapId, runId: null, mapPoint: null, mapSearchOpen: false, discoverySelection: null, discoveryScope: 'all', discoveryExpanded: false, recordingGuide: false })
       },
       setRunId: (runId) => set({ runId }),
       setLayer: (key, on) =>

@@ -111,6 +111,29 @@ class ForcedPatrolTests(unittest.TestCase):
         self.addCleanup(drain)
         return task, client
 
+    def test_http_today_is_single_use_does_not_start_all_or_shutdown(self):
+        trace = []
+        task, client = self.offline_http(trace)
+        library = [dict(id='r'), dict(id='second')]
+        self.api._vd = lambda: SimpleNamespace(maps={'test': SimpleNamespace(name='test')},
+                                                route_store_state=lambda mid: {'routes': library})
+        task._run_short_patrol = lambda full_map: trace.append(list(task.config['巡航航线']))
+        preview = client.get('/api/patrol/retry-today')
+        self.assertEqual(preview.status_code, 200, preview.text)
+        body = {'retry_today': preview.json()['token']}
+        task.config['巡航航线'] = ['second']
+        self.assertEqual(client.post('/api/engine/start', json=body).status_code, 400)
+        task.config['巡航航线'] = ['r']
+        self.assertEqual(client.post('/api/engine/start', json=dict(body, forced_rounds=2)).status_code, 400)
+        self.assertFalse(trace)
+        result = client.post('/api/engine/start', json=body)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.wait_for(lambda: '清理' in trace)
+        self.assertEqual(trace, [['r'], '清理'])
+        self.assertIsNone(task._patrol_today_once)
+        self.assertIsNone(self.runtime._patrol_loop)
+        self.shutdown.assert_not_called()
+
     def test_http_watchdog_restart_then_shutdown(self):
         from src.interaction.flight import FlightController
         from src.tasks.onetime.special_kibo_scan_task import NavigationError, SpecialKiboScanTask

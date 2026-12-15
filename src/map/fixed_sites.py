@@ -336,6 +336,15 @@ def score_catalog_sites_joint(record, sites, *, units_per_meter, ground_z_fn=Non
             return dict(status='unmatched', reason='egg_range_conflict', candidates=[], total_candidates=0,
                         evidence=dict(horizontal_limit_m=limit.max_units / units))
 
+    from src.map.special_identity import corroborated_anchor
+    anchor = corroborated_anchor(row, units)
+    if anchor:
+        # 不能用远处同方位刷新点覆盖已由多帧证实的小地图实测值。
+        site_list = [s for s in site_list if math.dist(s['position'][:2], anchor) <= 2 * units]
+        if not site_list:
+            return dict(status='unmatched', reason='conflicts_with_minimap_anchor',
+                        candidates=[], total_candidates=0, evidence=dict(anchor=list(anchor)))
+
     # 1) 收集多帧 2D 方位观测：(px, py, bearing_deg_north_cw)
     rays_2d = []
     for entry in (row.get('bearing_track') or ()):
@@ -355,6 +364,7 @@ def score_catalog_sites_joint(record, sites, *, units_per_meter, ground_z_fn=Non
     # 2) 收集多帧 3D 浮标球面距离观测：(px, py, pz_or_None, d_3d_m, d_horiz_m_or_None)
     obs_3d = []
     seen_3d_keys = set()
+    slant_limits = []
 
     def _add_3d(h):
         if not isinstance(h, dict):
@@ -370,6 +380,10 @@ def score_catalog_sites_joint(record, sites, *, units_per_meter, ground_z_fn=Non
         if key in seen_3d_keys:
             return
         seen_3d_keys.add(key)
+        if h.get('height_verified') is False or pz is None:
+            # 高度未知的斜距只是水平距离的上限，不贡献正向命中。
+            slant_limits.append((hp, float(d3)))
+            return
         obs_3d.append((float(hp[0]), float(hp[1]), pz, float(d3), dh_f))
 
     for h in (row.get('world_3d_history') or ()):
@@ -379,7 +393,7 @@ def score_catalog_sites_joint(record, sites, *, units_per_meter, ground_z_fn=Non
     if not obs_3d and _finite(row.get('ocr_distance_m')) and 1.0 <= float(row['ocr_distance_m']) <= 220.0:
         pp = _vector(current_pose, 2) or _vector(row.get('player_pose'), 2)
         if pp is not None:
-            obs_3d.append((float(pp[0]), float(pp[1]), None, float(row['ocr_distance_m']), None))
+            slant_limits.append((pp, float(row['ocr_distance_m'])))
 
     n_2d = len(rays_2d)
     n_3d = len(obs_3d)
@@ -408,6 +422,8 @@ def score_catalog_sites_joint(record, sites, *, units_per_meter, ground_z_fn=Non
             except Exception:
                 sz = None
 
+        if slant_limits and all(math.dist((sx, sy), p) / units > d + 18. for p, d in slant_limits):
+            continue
         hits_2d = 0
         err_2d_sum = 0.0
         angs_2d = []

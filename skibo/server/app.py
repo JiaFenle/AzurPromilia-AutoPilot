@@ -51,6 +51,7 @@ class EngineCommandBody(BaseModel):
     forced_rounds: StrictInt | None = Field(default=None, ge=0, le=999)
     expected_perception: StrictStr | None = None
     recovery_token: StrictStr | None = None
+    retry_today: StrictStr | None = Field(default=None, pattern='^[a-f0-9]{64}$')
     mode: StrictStr | None = None
     map_id: StrictStr | None = None
     route_id: StrictStr | None = None
@@ -640,6 +641,13 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     def snapshot():
         return _ok({'ok': True, 'snapshot': runtime.snapshot()})
 
+    @app.get('/api/patrol/retry-today')
+    def retry_today():
+        try:
+            return JSONResponse(jsonable(api.patrol_today()), headers={'Cache-Control': 'no-store'})
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.post('/api/engine/{action}')
     def engine_command(action: str, body: EngineCommandBody | None = None):
         if action not in COMMANDS:
@@ -1020,11 +1028,12 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         return _ok(api.viewer_state(mid, run))
 
     @app.get('/api/maps/{mid}/sightings')
-    def sightings(mid: str):
-        raw = api.sightings_json_bytes(mid)
+    def sightings(mid: str, cycle: int | None = None):
+        scope = {} if cycle is None else {'cycle': cycle}
+        raw = api.sightings_json_bytes(mid, **scope)
         if raw is not None:
             return Response(raw, media_type='application/json')
-        return _ok(api.sightings(mid))
+        return _ok(api.sightings(mid, **scope))
 
     # 偷蛋预览纯读；执行仍经同一 token、只读检查和 TaskRunner。
     def egg_call(fn, *args, **kwargs):
@@ -1090,11 +1099,12 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         return JSONResponse(jsonable(api.mill_stop()), headers={'Cache-Control': 'no-store'})
 
     @app.get('/api/maps/{mid}/eggs')
-    def eggs(mid: str):
-        raw = api.eggs_json_bytes(mid)
+    def eggs(mid: str, cycle: int | None = None):
+        scope = {} if cycle is None else {'cycle': cycle}
+        raw = api.eggs_json_bytes(mid, **scope)
         if raw is not None:
             return Response(raw, media_type='application/json')
-        return _ok(api.eggs(mid))
+        return _ok(api.eggs(mid, **scope))
 
     @app.get('/api/maps/{mid}/official-points')
     def official_points(mid: str):
@@ -1152,6 +1162,10 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     @app.post('/api/maps/{mid}/dismiss')
     def dismiss(mid: str, body: DismissBody):
         return _ok(api.dismiss(mid, body.kind, body.action, body.refs))
+
+    @app.post('/api/maps/{mid}/minimap-review/{run_id}')
+    def replay_minimaps(mid: str, run_id: str):
+        return _ok(api.replay_minimaps(mid, run_id))
 
     @app.get('/api/maps/{mid}/discovery-reviews')
     def discovery_reviews(mid: str):

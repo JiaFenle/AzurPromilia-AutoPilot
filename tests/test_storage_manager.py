@@ -37,7 +37,9 @@ class StorageTests(unittest.TestCase):
         shot = self.write(debug + 'latest_capture.jpg')
         keep = [self.write(self.base + name) for name in (
             'egg_evidence/egg.jpg', 'special_icons/icon_patch32.png', 'special_icons/classifications.json',
-            'special_icons/candidates/negative.png', 'eggs.json', 'autopilot/route_1/other.png')]
+            'special_icons/candidates/negative.png', 'eggs.json', 'autopilot/route_1/other.png',
+            'minimap_review/00001.png', 'minimap_review/review.json', 'special_icons/sightings.json',
+            'special_icons/first_review/icon_0001/003.jpg', 'special_icons/rescan/rescan-001/001.jpg')]
         keep.append(self.write(debug + 'annotated.jpg'))
         keep.extend(self.write(name) for name in ('assets/map/felis.png', 'local-ocr/model.onnx',
                                                     'config/settings.json', 'routes/felis.json', 'logs/manual.log'))

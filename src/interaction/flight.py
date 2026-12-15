@@ -208,6 +208,8 @@ def _key_identity(key):
 
 
 class FlightController:
+    PULSE_ADMISSION_TIMEOUT = "按键脉冲准入超过时限"
+    SCREEN_GUARD_REJECTED = '屏幕门控拒绝（画面未知/加载中/探测过旧）'
     HEARTBEAT_SECONDS = 3.5
     DIRECTION_TTL_MS = 1000
     VERTICAL_POST_SECONDS = 1.5
@@ -1010,6 +1012,19 @@ class FlightController:
                         continue
                     self.release_all()
 
+    def acknowledge_expired_pulse(self, receipt):
+        """仅消费本次尚未派发的超时，不复位控制器或清除并发取消。"""
+        with self._lock:
+            if (receipt is None or self.last_pulse is not receipt or self._pulse_running
+                    or receipt.interruption_reason != self.PULSE_ADMISSION_TIMEOUT
+                    or self._interrupt_reason != self.PULSE_ADMISSION_TIMEOUT
+                    or receipt.pressed_at is not None or not receipt.release_confirmed
+                    or self._held_keys or self._done.is_set() or self._cancel.is_set()
+                    or not self._allowed()):
+                return False
+            self._interrupt_reason = None
+            return True
+
     def _check_pulse_dispatch_locked(self, record):
         """准入和持键分别限时；检查只读截止，不给慢发送或后续键续期。"""
         now = time.monotonic()
@@ -1024,7 +1039,7 @@ class FlightController:
             self._cancel.set()
         elif record['pressed_at'] is None:
             if now >= record['admission_deadline']:
-                reason = "按键脉冲准入超过时限"
+                reason = self.PULSE_ADMISSION_TIMEOUT
         elif record['first_key'] not in self._held_keys:
             reason = "按键脉冲已被释放"
         elif now > self._pulse_deadline:
@@ -1205,7 +1220,7 @@ class FlightController:
                 if self._sprint_deadline is not None:
                     self.stop_sprint(self._interrupt_reason or 'forward_stopped')
             if key in self._held_keys:
-                released = False
+                released = down_confirmed = False
                 try:
                     interaction, down_confirmed, _ = self._key_interactions.pop(key, (None, False, 0))
                     if interaction is not None:
@@ -1217,6 +1232,9 @@ class FlightController:
                     self._released_at[key] = stamp
                 else:
                     logger.warning('按键松开未确认 key=%s', key)
+                    if key == self.forward_key and down_confirmed:
+                        self._interrupt_reason = self._interrupt_reason or '前进键松键未确认'
+                        self._cancel.set()
                 self._held_keys.remove(key)
                 if key == self._hold_owned_key:
                     self._hold_record['released_at'] = stamp if released else None
@@ -1642,7 +1660,7 @@ class FlightController:
             accepted = False
         if not accepted:
             with self._lock:
-                self._interrupt_reason = self._interrupt_reason or failure or "屏幕门控拒绝（画面未知/加载中/探测过旧）"
+                self._interrupt_reason = self._interrupt_reason or failure or self.SCREEN_GUARD_REJECTED
                 self._cancel.set()
                 self.release_all()
         return accepted

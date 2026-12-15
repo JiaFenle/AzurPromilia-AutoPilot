@@ -28,7 +28,7 @@ from src.autopilot import (BACKGROUND_CONFIG_KEY, HUD_CONFIG_KEY, LEGACY_SCHEME_
                            SCHEME_CONFIG_KEY, SCHEME_AA, SCHEME_DEFAULT, SCHEME_LEGACY, SCHEME_RESERVED,
                            SCHEME_LABELS, config_label)
 from src import experiment_registry
-from src.map.patrol_recovery import ESC_RECOVERY_KEY, ESC_BYPASS_KEY, POLICY_KEY, Policy, policy_for
+from src.map.patrol_recovery import ESC_RECOVERY_KEY, ESC_BYPASS_KEY, MAX_ROUTE_RETRIES, POLICY_KEY, RETRY_LIMIT_KEY, Policy, policy_for
 from src.perception.selection import (MODE_KEY as PERCEPTION_MODE_KEY, MODEL_KEY as PERCEPTION_MODEL_KEY,
                                       EXISTING as PERCEPTION_EXISTING, MODES as PERCEPTION_MODES,
                                       POLICY as PERCEPTION_POLICY, selection as perception_selection)
@@ -48,7 +48,7 @@ CATEGORIES = [
                               '直线冲刺加速（实验）',
                               '冲刺加速', '冲刺时长(秒)', '冲刺冷却(秒)',
                               '速度采样间隔(秒)', '饱食度采样间隔(秒)', '避障后重校准Z']),
-    ('minimap', '小地图识别', ['小地图可信分数', '小地图警戒分数', '小地图watch融合权重',
+    ('minimap', '小地图识别', ['小地图留图间距(米)', '小地图可信分数', '小地图警戒分数', '小地图watch融合权重',
                                '小地图低分连击上限', '小地图图标遮挡掩膜', '盲推额度倍率', '小地图朝向算法', '小地图定位方案']),
     ('test', '测试与诊断', ['巡航测试按键时长(秒)', '失败截图调试', '诊断模式', '超级诊断模式', '识别框叠加显示', '快速扫描刷新', '快速扫描间隔(秒)', '快速扫描角色键']),
     ('keybindings', '按键绑定', [
@@ -56,7 +56,7 @@ CATEGORIES = [
         '按键_地图', '按键_交互', '按键_上升', '按键_下降', '按键_坐骑',
         '按键_星鸣技', '按键_星决技', '按键_奇波技能', '按键_冲刺',
     ]),
-    ('safety', '安全', [POLICY_KEY, '刷闪遇闪停机起飞']),
+    ('safety', '安全', [POLICY_KEY, RETRY_LIMIT_KEY, '刷闪遇闪停机起飞']),
     ('output', '输出与航线', ['输出坐标清单', '输出标注图', '巡航航线']),
 ]
 
@@ -142,6 +142,7 @@ class Api:
         self.root = Path(root).resolve()
         self.readonly = readonly if readonly is not None else bool(getattr(runtime, 'simulate', True))
         self._lock = threading.RLock()
+        self._minimap_replay_lock = threading.Lock()
         from skibo.recording import RecordingService
         from skibo.manual_observation import ManualObservationService
         from skibo.ui_preferences import UiPreferences
@@ -1035,7 +1036,7 @@ class Api:
             return projection(True, 'GameAffinity', 'Windows 真实模式',
                               '独立于巡航运行，保存后生效。仅在检测到游戏窗口时设置进程亲和性。')
 
-        if key == POLICY_KEY:
+        if key in (POLICY_KEY, RETRY_LIMIT_KEY):
             applies = (aa and config.get('运行模式', '全地图巡航') == '全地图巡航'
                        and '奇波' not in str(config.get('扫描方式', '')))
             return projection(applies, 'SpecialKiboScanTask / EngineRuntime', '推荐导航 · 已保存航线',
@@ -1137,6 +1138,7 @@ class Api:
             SCHEME_CONFIG_KEY: '导航分派与启动门', PERCEPTION_MODE_KEY: '发现识别分派',
             MAP_EXPLORATION_CONFIG_KEY: '当前地图探索偏好／掩膜准备',
             MINIMAP_MASK_CONFIG_KEY: 'SIFT 小地图遮挡掩膜',
+            '小地图留图间距(米)': '巡航小地图原图采样与结束复检',
             '起飞方式': 'FlightController 起飞动作', '飞行速度(单位)': '显式面板速度先验',
             '直线冲刺加速（实验）': 'AAPatrolRunner 水平直线安全路段自动点按 Shift 冲刺',
             '米↔单位换算': '地图距离／速度换算', '固定镜头标识': 'Context / TP 朝向缓存身份',
@@ -1292,6 +1294,9 @@ class Api:
                         raise ValueError('预留导航暂不可用，请选择推荐导航' if value == SCHEME_RESERVED else '未知导航，请选择推荐导航')
                     if value == SCHEME_LEGACY:
                         raise ValueError('旧导航已停止支持，请选择推荐导航')
+                elif key == RETRY_LIMIT_KEY:
+                    if type(value) is not int or not 0 <= value <= MAX_ROUTE_RETRIES:
+                        raise ValueError(f'{RETRY_LIMIT_KEY}必须是 0～{MAX_ROUTE_RETRIES} 的整数')
                 elif key == POLICY_KEY:
                     if not isinstance(value, str) or value not in tuple(Policy):
                         raise ValueError('航线失败处理必须选择有效的恢复策略')
@@ -1315,6 +1320,10 @@ class Api:
                     cur_mid, _ = self._resolve_task_map(current.get('地图'))
                     if cur_mid in clean_multi:
                         patch['巡航航线'] = list(clean_multi[cur_mid])
+                elif key == '小地图留图间距(米)':
+                    if type(value) is not int or not 1 <= value <= 10000:
+                        raise ValueError('小地图留图间距必须是 1~10000 米的整数')
+                    patch[key] = value
                 elif key == '巡航循环次数':
                     if type(value) is not int or not (0 <= value <= 999):
                         raise ValueError('巡航循环次数必须是 0~999 的整数（0=无限循环，1=单轮）')
@@ -1887,21 +1896,21 @@ class Api:
         except Exception as exc:
             return {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
 
-    def sightings(self, mid: str) -> dict:
+    def sightings(self, mid: str, *, cycle=None) -> dict:
         try:
-            return {'ok': True, 'data': jsonable(self._vd().all_sightings(mid))}
+            return {'ok': True, 'data': jsonable(self._vd().all_sightings(mid, cycle=cycle))}
         except Exception as exc:
             return {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
 
-    def sightings_json_bytes(self, mid: str) -> bytes | None:
+    def sightings_json_bytes(self, mid: str, *, cycle=None) -> bytes | None:
         try:
-            return self._vd().cached_http_json_bytes('sightings', mid)
+            return self._vd().cached_http_json_bytes('sightings', mid, cycle=cycle)
         except Exception:
             return None
 
-    def eggs(self, mid: str) -> dict:
+    def eggs(self, mid: str, *, cycle=None) -> dict:
         try:
-            return {'ok': True, 'data': jsonable(self._vd().all_eggs(mid))}
+            return {'ok': True, 'data': jsonable(self._vd().all_eggs(mid, cycle=cycle))}
         except Exception as exc:
             return {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
 
@@ -2071,9 +2080,9 @@ class Api:
         self._egg_service().skip(run_id, target_id, attempt_id)
         return {'ok': True, 'egg_thief': self._egg_service().status()}
 
-    def eggs_json_bytes(self, mid: str) -> bytes | None:
+    def eggs_json_bytes(self, mid: str, *, cycle=None) -> bytes | None:
         try:
-            return self._vd().cached_http_json_bytes('eggs', mid)
+            return self._vd().cached_http_json_bytes('eggs', mid, cycle=cycle)
         except Exception:
             return None
 
@@ -2287,6 +2296,22 @@ class Api:
                 return {key: result[key] for key in ('map_id', 'kind', 'action', 'changed')} | {'ok': True}
             except Exception as exc:
                 return {'ok': False, 'error': str(exc)}
+
+    def replay_minimaps(self, mid, run_id):
+        from viewer.minimap_fusion import replay_run
+        if not self._minimap_replay_lock.acquire(blocking=False):
+            return {'ok': False, 'error': '已有原图复检正在执行'}
+        try:
+            if error := self._list_write_error():
+                return {'ok': False, 'error': error}
+            if self._resource_busy():
+                return {'ok': False, 'error': '请先结束任务或录制'}
+            result = replay_run(self._vd(), mid, run_id)
+            return {'ok': True, 'data': result}
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            return {'ok': False, 'error': str(exc) if isinstance(exc, ValueError) else '复检失败，请检查原图和识别模型'}
+        finally:
+            self._minimap_replay_lock.release()
 
     def _discovery_reviews_path(self) -> Path:
         return self.root / 'special_kibo_outputs' / 'discovery_reviews.json'
@@ -2787,9 +2812,31 @@ class Api:
         service = getattr(self, '_resource_setup', None)
         return service is not None and service.status()['status'] in ('running', 'cancelling')
 
+    def patrol_today(self):
+        from src.map.patrol_today import build_today_plan
+        with self._lock:
+            task = self._task()
+            if task is None:
+                raise ValueError('任务元数据未就绪')
+            current = self._current_config(task, task.default_config)
+            if current.get('运行模式') != '全地图巡航' or current.get('扫描方式') not in ('航点位巡航', '航线巡航'):
+                raise ValueError('今日重试仅支持航线巡航')
+            mid, _ = self._resolve_task_map(current['地图'])
+            selections = self._merged_route_selections(current, mid)
+            viewer = self._vd()
+        return build_today_plan(self.root, mid, selections, viewer.maps,
+                                lambda key: viewer.route_store_state(key)['routes'])
+
     def command(self, action: str, *, forced_rounds=None, _loop=None, allowed=None, expected_perception=None, recovery_token=None,
+                retry_today=None,
                 mode=None, map_id=None, route_id=None, launch_token=None,
                 expected_patrol: tuple[str, list[str]] | None = None, egg_thief=None) -> dict:
+        if retry_today is not None and (
+                action != 'start' or self.readonly or getattr(self.runtime, 'simulate', False)
+                or not isinstance(retry_today, str) or not retry_today.isascii()
+                or any(v is not None for v in (forced_rounds, _loop, recovery_token, mode, map_id, route_id,
+                                                launch_token, expected_patrol, egg_thief))):
+            return {'ok': False, 'error': '今日重试只能独立启动一次普通巡航'}
         if forced_rounds is not None:
             from skibo.patrol_loop import PatrolLoop
             if (action != 'start' or self.readonly or type(forced_rounds) is not int or not 0 <= forced_rounds <= 999
@@ -2826,6 +2873,7 @@ class Api:
             recovery = None
             follow_launch = None
             follow_invalidated = False
+            today_plan = None
 
             def follow_current():
                 nonlocal follow_invalidated
@@ -2846,6 +2894,10 @@ class Api:
                     parameters = signature(fn).parameters
                     if 'guard' in parameters:
                         deferred_start = {'guard': allowed}
+                        if today_plan is not None:
+                            if 'today_plan' not in parameters:
+                                raise ValueError('当前引擎不支持今日重试')
+                            deferred_start['today_plan'] = today_plan
                         if _loop is not None:
                             deferred_start['patrol_loop'] = _loop
                         if perception_snapshot is not None and 'perception_snapshot' in parameters:
@@ -2867,6 +2919,8 @@ class Api:
                     raise ValueError('当前引擎不支持偷蛋任务')
                 if follow_launch is not None:
                     raise ValueError('当前引擎不支持录制跟飞。')
+                if today_plan is not None:
+                    raise ValueError('当前引擎不支持今日重试')
                 if recovery_token is not None:
                     raise ValueError('当前引擎不支持失败后继续')
                 return fn()
@@ -2926,6 +2980,14 @@ class Api:
                             if not calibration['ok']:
                                 return calibration
                             current['校准策略'] = calibration['value']
+                if retry_today is not None:
+                    if any(start_state.get(k) for k in ('paused', 'preparing', 'running', 'enabled')):
+                        raise ValueError('请先结束当前巡航')
+                    today_plan = self.patrol_today()
+                    if not secrets.compare_digest(retry_today, today_plan['token']):
+                        raise ValueError('今日记录或勾选已变化，请刷新重试列表')
+                    if not today_plan['routes']:
+                        raise ValueError('今日没有失败或未执行的勾选航线')
                 if recovery_token is not None:
                     prepare_recovery = getattr(self.runtime, 'prepare_recovery', None)
                     if (not callable(prepare_recovery) or getattr(self.runtime, 'simulate', False)
@@ -2987,7 +3049,7 @@ class Api:
                     if allowed is not None and not allowed():
                         return {'ok': False, 'error': '操作已取消'}
                     snapshot = self.runtime.snapshot()
-                    if (snapshot.get('preparing') or (snapshot.get('paused') and (expected_patrol is not None or egg_thief is not None))
+                    if (snapshot.get('preparing') or (snapshot.get('paused') and (expected_patrol is not None or egg_thief is not None or today_plan is not None))
                             or (not snapshot.get('paused') and (snapshot.get('running') or snapshot.get('enabled')))):
                         return {'ok': False, 'error': '巡航已启动，请先结束当前任务'}
                 if action == 'start' and not snapshot.get('paused'):

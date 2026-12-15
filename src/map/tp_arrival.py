@@ -14,7 +14,7 @@ class MinimapArrival:
     world_captured_at: float
     heading: float
     phase: str
-    cache_timestamp: float
+    cache_timestamp: float | None
 
     def to_dict(self):
         return dict(version=1, source='minimap_tp_arrival', map_id=self.map_id,

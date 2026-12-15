@@ -93,7 +93,7 @@ export interface RecordedFollowPreflight {
   expires_in_seconds: number
 }
 export type EngineCommand = EngineAction
-  | { action: 'start'; mode?: never; forced_rounds?: number; expected_perception?: string; recovery_token?: string }
+  | { action: 'start'; mode?: never; forced_rounds?: number; expected_perception?: string; recovery_token?: string; retry_today?: string }
   | ({ action: 'start'; expected_perception?: string } & Pick<RecordedFollowPreflight, 'mode' | 'map_id' | 'route_id' | 'launch_token'>)
 export type PerceptionMode = 'existing' | 'shadow' | 'eggtrial'
 
@@ -1212,6 +1212,16 @@ export interface Discovery {
   suspected: boolean | null
   /** 疑似原因，例如 cnn_borderline（CNN 处于疑似区间）。 */
   suspected_reason?: string | null
+  first_review?: {
+    status: 'confirmed' | 'other'
+    trigger?: string
+    brake_retries?: number
+    camera?: { mode: 'aim' | 'original'; target_deg?: number | null } | null
+    frames: number
+    saved: number
+    folder: string
+    proof?: { frame: number } | null
+  } | null
   /** 靠近已知 boss、旁边普通刷新点也说得通：标“疑似”。spawns 是这些刷新点坐标。 */
   boss_suspect?: { name?: string; kind?: string; site?: [number, number] | null; spawns: [number, number][] } | null
   /** 确定是已知 boss 点位的图标（已排除出特殊奇波档案）。 */
@@ -1248,7 +1258,14 @@ export interface Discovery {
   source_provenance?: DiscoverySourceProvenance | null
   evidence_image?: DiscoveryImage
   evidence_run_id?: string | null
-  evidence_image_kind?: 'egg' | 'special' | null
+  evidence_image_kind?: 'egg' | 'special' | 'minimap' | null
+  minimap_review?: {
+    action: 'confirmed' | 'located' | 'recovered'
+    run_id: string
+    original?: DiscoveryImage | null
+    original_kind?: 'egg' | 'special' | null
+    frames: { frame_id: string; captured_at: number; bearing_deg: number; descriptor: DiscoveryImage }[]
+  }
   world_3d_range?: { d_3d_m?: number; d_horiz_m?: number; bearing_deg?: number; player_z?: number | null; player_pose?: [number, number]; target_xy?: [number, number]; t?: number | null } | null
   world_3d_history?: { t?: number | null; d_3d_m?: number; d_horiz_m?: number; bearing_deg?: number; player_pose?: [number, number]; player_z?: number | null; target_xy?: [number, number]; run_id?: string | null }[]
   triangulated_position?: [number, number] | null
@@ -1280,6 +1297,7 @@ export interface DiscoveryData {
   located_count: number
   unlocated_count: number
   groups: Discovery[]
+  review_runs?: { run_id: string; last_seen: number; saved: number; reviewed: number; interval_m: number; merged: number }[]
   weak_signals?: {
     label: string
     confidence: number

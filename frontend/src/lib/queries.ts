@@ -868,25 +868,26 @@ export function useRecordedFollow(source: 'patrol' | 'workflows' = 'patrol') {
   })
 }
 
-export function useSightings(mid: string) {
+export function useSightings(mid: string, today = false) {
   const context = useMapReadiness(mid)
   const active = useEngine((state) => isTaskActive(state.snapshot))
   const persistentScan = useUi((s) => s.persistentScan)
   const refreshCycle = useRefreshCycle()
   return useQuery({
-    queryKey: ['sightings', mid, refreshCycle],
-    queryFn: () => readReadyMap(context, () => api.sightings(mid)),
+    queryKey: ['sightings', mid, refreshCycle, today],
+    queryFn: () => readReadyMap(context, () => api.sightings(mid, today ? refreshCycle : undefined)),
     enabled: context.ready,
     refetchInterval: context.ready ? (active ? 3_500 : persistentScan ? 4_000 : 10_000) : false,
   })
 }
-export function useEggs(mid: string) {
+export function useEggs(mid: string, today = false) {
   const context = useMapReadiness(mid)
+  const refreshCycle = useRefreshCycle()
   const active = useEngine((state) => isTaskActive(state.snapshot))
   const persistentScan = useUi((s) => s.persistentScan)
   return useQuery({
-    queryKey: ['eggs', mid],
-    queryFn: () => readReadyMap(context, () => api.eggs(mid)),
+    queryKey: today ? ['eggs', mid, refreshCycle] : ['eggs', mid],
+    queryFn: () => readReadyMap(context, () => api.eggs(mid, today ? refreshCycle : undefined)),
     enabled: context.ready,
     refetchInterval: context.ready ? (active ? 3_500 : persistentScan ? 4_000 : 10_000) : false,
   })
@@ -908,7 +909,7 @@ export function useTrialDiscoveries(mid: string, expanded: boolean) {
   })
 }
 
-export function useDiscoveryImage(mid: string, runId: string, kind: 'trial' | 'egg' | 'special', sourceId: string | null) {
+export function useDiscoveryImage(mid: string, runId: string, kind: 'trial' | 'egg' | 'special' | 'minimap', sourceId: string | null) {
   const context = useMapReadiness(mid)
   return useQuery({
     queryKey: ['discovery-image', mid, runId, kind, sourceId],

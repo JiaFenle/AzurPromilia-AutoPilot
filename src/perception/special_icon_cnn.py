@@ -217,7 +217,8 @@ class SpecialIconCnnDetector:
     """模型由调用方一次载入；每帧最多24位置×5微移，一次批量推理。"""
 
     def __init__(self, classifier, *, model_sha256=None,
-                 probability_threshold=PROBABILITY_THRESHOLD, margin_threshold=MARGIN_THRESHOLD):
+                 probability_threshold=PROBABILITY_THRESHOLD, margin_threshold=MARGIN_THRESHOLD,
+                 verify_layout=None):
         if tuple(classifier.classes) != CLASSES_4:
             raise ValueError("特殊奇波 CNN 类别顺序不匹配")
         if not (0 < probability_threshold <= 1 and 0 <= margin_threshold <= 1):
@@ -226,6 +227,7 @@ class SpecialIconCnnDetector:
         self.model_sha256 = model_sha256
         self.probability_threshold = float(probability_threshold)
         self.margin_threshold = float(margin_threshold)
+        self.verify_layout = verify_layout
         self.rejected = []
         self.last_diagnostics = {}
 
@@ -286,6 +288,12 @@ class SpecialIconCnnDetector:
                           if hp and p.label == "special_kibo" and p.confidence >= SUSPECT_PROBABILITY_THRESHOLD
                           and p.margin >= SUSPECT_MARGIN_THRESHOLD]
             central = next((p for _, is_center, p, _ in group if is_center), None)
+            layout_missed = False
+            if qualified and self.verify_layout is not None:
+                center, _ = max(qualified, key=lambda row: (row[1].confidence, row[1].margin))
+                layout_missed = not self.verify_layout(frame, center)
+                if layout_missed:
+                    qualified = []
             if qualified:
                 center, prediction = max(qualified, key=lambda row: (row[1].confidence, row[1].margin))
                 dx, dy = center[0]-map_center[0], center[1]-map_center[1]
@@ -294,14 +302,14 @@ class SpecialIconCnnDetector:
                 found.append(SpecialCnnObservation(center, bbox, float(prediction.confidence),
                     minimap_icon_edge_clamped((dx, dy), scale=scale), (dx, dy),
                     math.degrees(math.atan2(dx, -dy)) % 360))
-            elif (central is not None and central.label in ("egg", "other_icon")
+            elif (not layout_missed and central is not None and central.label in ("egg", "other_icon")
                     and central.confidence >= self.probability_threshold and central.margin >= self.margin_threshold):
                 negative.append((proposal["center"], "cnn", "cnn_" + central.label))
             elif borderline:
                 center, prediction = max(borderline, key=lambda row: (row[1].confidence, row[1].margin))
                 suspected_raw.append(dict(center=[float(center[0]), float(center[1])],
                     confidence=float(prediction.confidence), margin=float(prediction.margin),
-                    proposal=proposal["source"]))
+                    proposal=proposal["source"], reason="core8_unverified" if layout_missed else "cnn_borderline"))
             rows.append(dict(center=list(proposal["center"]), proposal=proposal["source"],
                 central_label=central.label if central else None,
                 central_probability=float(central.confidence) if central else None,

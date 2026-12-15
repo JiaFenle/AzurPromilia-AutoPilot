@@ -243,7 +243,7 @@ class MinimapIconV2Detector:
                  suspect_special_threshold=SUSPECT_SPECIAL_THRESHOLD,
                  min_interval_seconds=DEFAULT_MIN_INTERVAL_SECONDS,
                  slow_frame_seconds=SLOW_FRAME_SECONDS,
-                 precision="f32"):
+                 precision="f32", verify_layout=None):
         xml_path = Path(model_path)
         bin_path = xml_path.with_suffix(".bin")
         if not xml_path.is_file():
@@ -273,6 +273,7 @@ class MinimapIconV2Detector:
         self.suspect_objectness_threshold = float(suspect_objectness_threshold)
         self.suspect_special_threshold = float(suspect_special_threshold)
         self.min_interval_seconds = float(min_interval_seconds)
+        self.verify_layout = verify_layout
         self.slow_frame_seconds = float(slow_frame_seconds)
         compiled, input_names, model_sha256, infer_lock = _load_shared_compiled_model(
             xml_path, bin_path, self.device, self.precision)
@@ -467,6 +468,13 @@ class MinimapIconV2Detector:
                 shift = best["refined"] or (0, 0)
                 center = (float(proposal["center"][0]) + shift[0]*scale,
                           float(proposal["center"][1]) + shift[1]*scale)
+                if self.verify_layout is not None and not self.verify_layout(frame, center):
+                    row.update(special_qualified=False, suspected=True)
+                    suspected_raw.append(dict(center=list(center), confidence=float(confidence),
+                                              probability=float(best["special_probability"]),
+                                              objectness=float(best["objectness"]), proposal=proposal["source"],
+                                              reason="core8_unverified"))
+                    continue
                 dx, dy = center[0]-map_center[0], center[1]-map_center[1]
                 half = max(6., 16.*scale)
                 bbox = (round(center[0]-half), round(center[1]-half),

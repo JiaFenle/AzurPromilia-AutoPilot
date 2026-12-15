@@ -17,6 +17,10 @@ import cv2
 from src.image.detection_assets import write_image
 from src.image.minimap_special_icon import minimap_icon_edge_clamped, minimap_icon_geometry
 from src.map.map_data import DEFAULT_MINIMAP_RADIUS_M
+from src.map.special_identity import (
+    PAIR_SECONDS, confirmed_minimap, possible_parent, proof_agrees, range_agrees,
+    repeat_at_site, same_patrol, site_position, unique_site,
+)
 from src.map.tracker import (
     ICON_COORDINATE_POLICY_VERSION, ICON_DISCOVER_M, ICON_PERSISTENCE_M,
     ICON_TRUSTED_RADIUS_M, project_minimap_icon,
@@ -54,6 +58,14 @@ def _match_sighting(records, *, source, icon, projection, now, units, scale, cla
             continue
         rec_source = record.get("source", "minimap")
         if rec_source != source or now < record.get("last_seen", -math.inf):
+            continue
+        if (record.get('first_review') or {}).get('status') == 'other':
+            # Don't let a rejected ring claim a different nearby icon by a loose bearing match.
+            previous = (record.get('icon') or {}).get('center')
+            if previous and now - record['last_seen'] <= 8.0:
+                gap = math.dist(icon["center"], previous)
+                if gap <= 12.0 * scale:
+                    continuous.append((gap, record))
             continue
         if source == "world_marker":
             # 屏幕浮标没有世界距离/相机方位，不能仅凭同时出现就确认某个小地图蛋。
@@ -222,7 +234,7 @@ def _update_evidence(record, projection, fields, now, *, anchor_position=None):
             # Deep copies are essential: top-level icon/pose/scale belong to the
             # latest frame, not necessarily to the frame that supplied this anchor.
             anchor = deepcopy(fields)
-            anchor.update(timestamp=now, position=fused_pos,
+            anchor.update(timestamp=now, position=fused_pos, sample_position=list(target_pos),
                 uncertainty_units=fused_u, fused_samples=len(samples),
                 creature_confirmed=False, source="minimap")
             record["coordinate_anchor"] = anchor
@@ -610,7 +622,7 @@ def _prepare_minimap_evidence(frame, center, *, width, height, scale):
 
 class SpecialKiboSightings:
     def __init__(self, directory, *, map_id, units_per_meter=3.2768, candidates=(),
-                 radius_m=DEFAULT_MINIMAP_RADIUS_M):
+                 radius_m=DEFAULT_MINIMAP_RADIUS_M, require_first_review=False):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path = self.directory / "sightings.json"
@@ -623,10 +635,54 @@ class SpecialKiboSightings:
             raise ValueError("每米世界单位或小地图半径无效")
         self.candidates = [(str(p.point_id), tuple(p.position)) for p in candidates]
         self.records = []
+        self.require_first_review = require_first_review
+        self.review_requested = False
+        self._waiting_buoy = None
         self.last_seen = {}
         self.write_error = None
         self._pending_evidence = {}
         self.flush()
+
+    require_first_review = False
+
+    def request_first_review(self, record, trigger=None):
+        # Only the patrol owner consumes this flag, after quiescing discovery workers.
+        if self.require_first_review and record.get('suspected') and 'first_review' not in record:
+            record['first_review'] = dict(status='pending', trigger=trigger or record.get('suspected_reason') or 'minimap')
+            pair = None
+            if not self.review_requested and record.get('source') == 'world_marker_fallback':
+                pair = possible_parent(record, self.records, self.candidates, self.units)
+            self._waiting_buoy = (record, *pair, time.monotonic() + .8) if pair else None
+            self.review_requested = True
+
+    def defer_first_review(self):
+        """导航线程只读。无新帧或路段结束时仍按 pending 执行停车复检。"""
+        waiting = self._waiting_buoy
+        return bool(waiting and time.monotonic() < waiting[3]
+                    and waiting[0]['first_review']['status'] == 'pending'
+                    and not waiting[0].get('co_frame_buoy_ids'))
+
+    def _pair_buoy(self, site, projection, now, records, matched, frame_id):
+        waiting = self._waiting_buoy
+        if not waiting or not self.defer_first_review():
+            return matched
+        buoy, parent, target, _ = waiting
+        if (not any(r is parent for r in records) or (matched is not None and matched is not parent)
+                or not 0 <= now - buoy['first_seen'] <= PAIR_SECONDS
+                or math.dist(target, site) > 2 * self.units
+                or math.dist(site, projection.position) > 5 * self.units
+                or not range_agrees(buoy, site, self.units)
+                or not proof_agrees(parent, site, self.units, parent.get('frame_size'))):
+            return matched
+        # 浮标作为附属证据保留，不能生成新发现或改变原有复检结论。
+        buoy['first_review'].update(status='linked', duplicate_of=parent['id'], minimap_frame_id=frame_id)
+        buoy.update(classification='repeat_observation', suspected=False)
+        buoy.pop('suspected_reason', None)
+        parent.setdefault('linked_buoys', []).append(buoy['id'])
+        self._waiting_buoy = None
+        self.review_requested = any((r.get('first_review') or {}).get('status') == 'pending'
+                                    for r in self.records)
+        return parent
 
     def flush(self):
         """Persist first-identity screenshots and JSON after owned keys release.
@@ -645,6 +701,7 @@ class SpecialKiboSightings:
                 return False
             del self._pending_evidence[identity]
         data = {"schema": 1, "map_id": self.map_id, "verified_creatures": False,
+                "require_first_review": self.require_first_review,
                 "note": "Only <=45m unclamped icons with a usable measured pose have coordinates. "
                         "Edge/sensed observations have no range; retained anchors own their capture metadata.",
                 "units_per_meter": self.units, "sightings": self.records,
@@ -674,7 +731,8 @@ class SpecialKiboSightings:
                 return False
 
     def observe(self, detections, frame, *, pose=None, pose_error=0., pose_verified=False,
-                timestamp=None, world_visible=False, confirmed=False, persist=True):
+                timestamp=None, world_visible=False, confirmed=False, persist=True,
+                suspected_reason=None, frame_id=None, rescan=None, run_id=None, route_id=None):
         if not world_visible or not detections or frame is None:
             return []
         now = time.time() if timestamp is None else float(timestamp)
@@ -683,6 +741,7 @@ class SpecialKiboSightings:
         height, width = frame.shape[:2]
         scale = height / 1080
         claimed, new = set(), []
+        detections = tuple(detections)
         for detection in detections:
             projection, fields = _minimap_evidence(detection.center, detection.pixel_offset,
                 width=width, height=height, radius_m=self.radius_m, units=self.units,
@@ -717,26 +776,68 @@ class SpecialKiboSightings:
                 candidate_ids.sort(key=lambda c: (c.get("bearing_error_deg", 999.0), c.get("distance_m", 999.0)))
 
             # 只有可用位姿才能用刷新点目录作排除证据；缺位置不等于目录里没有目标。
-            if self.candidates and projection.pose_usable and not candidate_ids:
+            if self.candidates and projection.pose_usable and not candidate_ids and rescan is None:
                 continue
 
             tracking_data = getattr(detection, 'tracking_evidence', {})
             capture = tracking_data.get('captured_at') if isinstance(tracking_data, dict) else None
             tracking = _shared_egg_identity(detection, detection.center, capture, label='special')
             context = tracking.get('tracking_context') if tracking is not None else None
+            # 同一帧只准领用一次。同一刷新点的再次观测可跨跟踪器重置。
+            scoped = self.require_first_review and run_id and route_id and rescan is None
+            site = (unique_site(candidate_ids, self.units, projection.uncertainty_units)
+                    if scoped and projection.coordinate_eligible else None)
+            records = self.records
+            if scoped:
+                records = [r for r in self.records if (
+                    r.get('source') == 'minimap'
+                    and same_patrol(r, run_id, route_id, self.map_id, now)
+                    and (not frame_id or r.get('last_minimap_frame_id') != frame_id))]
+            matched = None
             if (tracking is not None and isinstance(context, list) and len(context) >= 4
                     and context[1] == str(self.map_id)):
                 identity = [context[:4], tracking['track_id']]
-                matched = next((record for record in self.records if record['id'] not in claimed
-                    and record.get('shared_track_identity') == identity), None)
-                if matched is None:
-                    # 共享像素跟踪器在贴边旋转断链换 ID 时，必须回落到世界方位线/坐标聚类，绝不重复新建第二只奇波。
-                    matched = _match_sighting(self.records, source="minimap", icon=fields["icon"],
-                        projection=projection, now=now, units=self.units, scale=scale, claimed=claimed)
                 fields.update(shared_icon_tracking=tracking, shared_track_identity=identity)
-            else:
-                matched = _match_sighting(self.records, source="minimap", icon=fields["icon"],
+                prior_frames = {s['frame_id'] for s in tracking['source_history'][:-1]}
+                for record in reversed(records):
+                    if record['id'] in claimed or record.get('shared_track_identity') != identity:
+                        continue
+                    if scoped and site and confirmed_minimap(record):
+                        # 目录误绑不能切断连续像素轨迹；相邻独立图标仍须分开。
+                        known = site_position(record, self.units)
+                        if known and math.dist(site, known) > 2 * self.units:
+                            anchor = _trusted_anchor(record)
+                            if not (anchor and anchor.get('position') and not anchor.get('edge_clamped')
+                                    and anchor.get('player_pose_verified') and len(detections) == 1
+                                    and 0 <= now - record['last_seen'] <= PAIR_SECONDS
+                                    and record.get('last_minimap_frame_id') in prior_frames
+                                    and math.dist(site, anchor['position']) <= 2 * self.units):
+                                continue
+                    matched = record
+                    break
+            if matched is None:
+                if site:
+                    records = [r for r in records if not confirmed_minimap(r)
+                               or not (known := site_position(r, self.units))
+                               or math.dist(site, known) <= 2 * self.units]
+                matched = _match_sighting(records, source="minimap", icon=fields["icon"],
                     projection=projection, now=now, units=self.units, scale=scale, claimed=claimed)
+            evidence = tracking_data or {}
+            witness = evidence.get('frame_id') or frame_id or now
+            strict = (not suspected_reason and getattr(detection, 'mode', None) != 'tracked'
+                      and float(detection.confidence) >= .90
+                      and (not evidence or (evidence.get('support', {}).get('kind') == 'strict'
+                           and evidence.get('witness_frame_id') == witness)))
+            single_site = site and pose_verified and len(detections) == 1 and strict
+            if single_site and self._waiting_buoy:
+                matched = self._pair_buoy(site, projection, now, records, matched, frame_id)
+            if matched is None and single_site:
+                matched = repeat_at_site(records, site, self.units, run_id, route_id, self.map_id, now)
+                if matched is not None:
+                    matched['repeat_site_hits'] = matched.get('repeat_site_hits', 0) + 1
+            if rescan is not None and confirmed:
+                # A new dual-marker observation never overwrites the original rejected record.
+                matched = None
             if matched is None:
                 identity = f"icon_{len(self.records) + 1:04d}"
                 minimap_img, patch32_img, minimap_geo = _prepare_minimap_evidence(
@@ -753,7 +854,10 @@ class SpecialKiboSightings:
                     "images": images_map}
                 self.records.append(matched)
                 new.append(identity)
-            anchor_pos = candidate_ids[0]["position"] if (projection.coordinate_eligible and candidate_ids) else None
+            if scoped:
+                matched.update(run_id=run_id, route_id=route_id, map_id=self.map_id,
+                               last_minimap_frame_id=frame_id, frame_size=[width, height])
+            anchor_pos = candidate_ids[0]["position"] if (projection.coordinate_eligible and candidate_ids and rescan is None) else None
             _update_evidence(matched, projection, fields, now, anchor_position=anchor_pos)
             cand_status = "near_center_unverified" if (projection.coordinate_eligible and candidate_ids) else ("bearing_matched" if candidate_ids else "sensed_only")
             matched.update(estimated_world=projection.position,
@@ -761,18 +865,32 @@ class SpecialKiboSightings:
                 candidate_spawns=candidate_ids, candidate_status=cand_status,
                 angular_uncertainty_deg=22, detection_persistence_limit_m=ICON_PERSISTENCE_M,
                 creature_confirmed=False)
-            if confirmed or matched.get("world_buoy_confirmed") or matched.get("distance_confirmed"):
+            # 两份独立类别证据即足够。LK 跟随同一个像素目标不会产生新的类别证据。
+            witnesses = matched.setdefault('strict_special_witnesses', [])
+            if strict and len(witnesses) < 2 and witness not in witnesses:
+                witnesses.append(witness)
+            if matched['id'] in new:
+                self.request_first_review(matched, suspected_reason)
+            review = matched.get('first_review')
+            if review:
+                # Additional tracking can refine coordinates, never overturn the stopped review.
+                if review['status'] == 'pending' and suspected_reason:
+                    matched['suspected_reason'] = suspected_reason
+            elif confirmed or matched.get("world_buoy_confirmed") or matched.get("distance_confirmed"):
                 # A world marker / 3D buoy confirms kind/presence only, never coordinates; monotonic once confirmed.
                 matched["suspected"] = False
+                matched["classification"] = "special_kibo"
+                matched.pop("suspected_reason", None)
                 if confirmed:
                     matched["world_marker_confirmed_at"] = now
-            elif (matched.get("classification") == "special_kibo_candidate"
-                  and matched.get("observations", 0) >= 2
-                  and float((matched.get("icon") or {}).get("confidence") or 0.0) >= 0.90):
-                # 高置信度 CNN 连续多次明确命中时，直接转为已确认（单帧/低分边缘候选仍保留疑似）
+            elif len(witnesses) >= 2:
                 matched["suspected"] = False
-            elif matched.get("suspected") is False:
-                matched["suspected"] = False
+                matched["classification"] = "special_kibo"
+                matched.pop("suspected_reason", None)
+            elif suspected_reason and matched.get("suspected"):
+                matched["classification"] = ("unknown_flashing" if suspected_reason == "unknown_flashing"
+                                             else "special_kibo_suspected")
+                matched["suspected_reason"] = suspected_reason
             self.last_seen[matched["id"]] = now
             claimed.add(matched["id"])
         if persist:

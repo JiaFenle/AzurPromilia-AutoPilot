@@ -861,7 +861,7 @@ class AutopilotPatrolRunner:
                 try:
                     return self._loop()
                 except SmoothAltitudeInterrupted as sm_exc:
-                    if (sm_exc.dispatched or not sm_exc.release_confirmed
+                    if (getattr(self.flight, "_held_keys", None) or sm_exc.dispatched or not sm_exc.release_confirmed
                             or sm_exc.reason not in ('frame_stale', 'evidence_deadline', 'current_arrow_missing', 'native_fix_missing')
                             or not self._can_in_place_recover(sm_exc, in_place_recoveries, max_in_place_recoveries)):
                         raise
@@ -934,7 +934,8 @@ class AutopilotPatrolRunner:
             return False
         msg = str(exc)
         non_recoverable = ('焦点/输入门控拒绝', '任务已停止', '松键未确认', '预算', '总时长', '任务已禁用', '任务已暂停', '执行器正在退出', '分辨率', '未知目标冒险地图')
-        if any(k in msg for k in non_recoverable):
+        # 同一航点的接回预算用尽后，重开地图无法增加预算，交给有限次路线重试。
+        if 'rejoin_budget_exhausted' in msg or any(k in msg for k in non_recoverable):
             return False
         return True
 
@@ -1445,6 +1446,28 @@ class AutopilotPatrolRunner:
         self.auto_report["last_tick_timing"] = {}
         return self._timed("control", self._tick_control, now)
 
+    def _stop_for_first_review(self, *, rescan=None):
+        """Only the navigation thread may brake. Never sleep inside a discovery worker."""
+        from src.map.first_sighting_review import cancel_auto_move
+        released = self.clock.perf_counter()
+        key = cancel_auto_move(self.task, clock=self.clock)
+        self.est.on_brake(released, self.clock.perf_counter()-released)
+        self._pending_brake_tap = False
+        self._halt()
+        started = self.clock.perf_counter()
+        settled = self.task._review_first_sightings(clock=self.clock, nav=self, rescan=rescan)
+        now = self.clock.perf_counter()
+        self.est.hold_in_place(settled if settled is not None else started, now)
+        self._event(dict(event='first_sighting_review', at=now, cursor=self.brain.cursor,
+                         brake_key=key, seconds=now-started))
+        if self.brain.phase in ('align', 'cruise', 'pivot'):
+            self.brain.resume(now, 'first_sighting_review')
+        self._stage = None
+        self._resume_after_first_review()
+
+    def _resume_after_first_review(self):
+        self._resume()
+
     def _tick_control(self, now):
         self._tick_index += 1
         self._tick_arrow = self._tick_fix = None
@@ -1454,6 +1477,11 @@ class AutopilotPatrolRunner:
             return capped
         self._timed("drain", self._drain)
         self._sync_hold(now)
+        store = getattr(getattr(self.task, '_discoveries', None), 'sightings', None)
+        if (getattr(store, 'review_requested', False) is True
+                and getattr(store, 'defer_first_review', lambda: False)() is not True):
+            self._stop_for_first_review()
+            return None
         if self.brain.cursor < len(self.route) and self.route[self.brain.cursor].get('ground_arrival'):
             self.cursor = self.brain.cursor
             return self._ground_handoff()
@@ -1461,7 +1489,14 @@ class AutopilotPatrolRunner:
         frame, stamp = self._timed("capture", self._capture, now)
         self._control_frame_stamp = stamp if frame is not None else None
         if frame is not None:
+            self._refresh_control_guard(frame, stamp)
             self._perceive(frame, stamp)
+        ready = getattr(self, '_rejoin_ready', None)
+        if ready and frame is not None and not self.act.holding:
+            # 停稳后优先领取本帧定位，避免下一帧的图像处理把已完成的定位拖到过期。
+            end = min(stamp + .27, ready['until'], self.clock.perf_counter() + .12)
+            while not self.pipeline.fix.idle and self.clock.perf_counter() < end:
+                self.clock.sleep(.005)
         self._timed("collect", self._collect)
         now = self.clock.perf_counter()
         self._guard_check(now)
@@ -1644,7 +1679,7 @@ class AutopilotPatrolRunner:
                 text = str(exc)
                 if any(key in text for key in ('焦点/输入门控拒绝', '预算用尽', '分辨率', '任务已停止')):
                     raise
-                if (attempt < 2 and text.startswith(('截图时间戳重复或未递增', '截图时间戳轻微乱序'))
+                if (attempt < 2 and text.startswith(('截图时间戳重复或未递增', '截图时间戳轻微乱序', '截图缺失或为空'))
                         and self.clock.perf_counter() + .006 < deadline):
                     self.clock.sleep(.006)
                     continue
@@ -1788,12 +1823,14 @@ class AutopilotPatrolRunner:
         trial = getattr(self.task, '_perception_trial', None)
         if shared_icons:
             source_context = self.task._special_frame_source(frame, stamp)
-        elif trial is not None:
+        elif trial is not None or getattr(self.task, '_minimap_review', None) is not None:
+            # Freeze frame identity before copying pixels for the legacy discovery worker.
             metadata = self.task.metadata_for_frame(frame)
             valid_source = metadata is not None and metadata.timestamp == stamp
             source_context = dict(frame_id=f'{self.task._first_out.name}:{metadata.sequence}' if valid_source else None,
                                   captured_at=stamp, run_id=self.task._first_out.name,
-                                  route_id=getattr(self.task, '_patrol_active_route_id', None), epoch=trial.epoch)
+                                  route_id=getattr(self.task, '_patrol_active_route_id', None),
+                                  epoch=getattr(trial, 'epoch', None))
         shared = frame.copy()
         st = self.est.state(stamp)
         now = self.clock.perf_counter()
@@ -2017,12 +2054,15 @@ class AutopilotPatrolRunner:
         task = self.task
         started = time.perf_counter()
         errors = []
+        inline = getattr(self, '_inline_control_result', None)
+        if inline is not None and inline[0] != stamp:
+            inline = None
         try:
-            screen = task._diagnostic_screen(frame)
+            screen = inline[1] if inline else task._diagnostic_screen(frame)
         except Exception as exc:  # noqa: BLE001
             screen, errors = "error", [f"screen:{type(exc).__name__}"]
         try:
-            flight = self._flight_status(frame)
+            flight = inline[2] if inline else self._flight_status(frame)
         except Exception as exc:  # noqa: BLE001
             flight = "error"
             errors.append(f"flight:{type(exc).__name__}")
@@ -2321,6 +2361,38 @@ class AutopilotPatrolRunner:
                 self.task.log_info(f"{self.scheme_label} 慢线程识别跳过（只记一次）：{error}")
 
     # ── 守卫与安全 ──
+
+    def _refresh_control_guard(self, frame, stamp):
+        # 只在控制线程尚未提交本帧、慢线程空闲时判图，避免并发 OCR。
+        # 使用真实采集时间，过期、重复或否定帧不能为持续前进续期。
+        ready = getattr(self, '_rejoin_ready', None)
+        vertical = getattr(self, '_vertical', None)
+        if not (ready or vertical or self.act.holding):
+            return
+        if vertical and self.guard.fresh_positive():
+            # 只在松键后的确认期抢先取证，持续升降期间不重复做界面识别。
+            receipt = self.flight.vertical_hold_snapshot(vertical['token'])
+            if not receipt or receipt.status != 'ended':
+                return
+        verdict = self.guard.verdict()
+        if (verdict.negatives or not 0 <= verdict.sampled_at - stamp <= .3
+                or (verdict.stamp is not None and stamp <= verdict.stamp)
+                or (verdict.fresh and not vertical and not ready)
+                or not self.pipeline.slow.idle):
+            return
+        try:
+            screen = self.task._diagnostic_screen(frame)
+            flight = self._flight_status(frame)
+        except NavigationError:
+            raise
+        except Exception:
+            # 快检无法给出结论时，留给慢线程正常判定，旧画面不续期。
+            return
+        self._inline_control_result = (stamp, screen, flight)
+        self.guard.update(stamp, screen, flight)
+        if self.guard.fresh_positive():
+            stats = self.auto_report['stats']
+            stats['inline_confirmed'] = stats.get('inline_confirmed', 0) + 1
 
     def _poll_native_inline_guard(self):
         """零拷贝读取 C# 捕获宿主共享内存 30us 守卫位；仅在明确正判（前台+非加载+飞行键帽可见）时快速刷新守卫，负判交由完整帧复核避免误杀。"""
@@ -2810,6 +2882,14 @@ class AutopilotPatrolRunner:
 
     def _request(self, cmd):
         if cmd.request == "done":
+            target = getattr(self.task, '_patrol_rescan', None)
+            if isinstance(target, dict) and target.get('status') == 'en_route':
+                from src.map.patrol_rescan import confirmed_near
+                store = self.task._discoveries.sightings
+                if confirmed_near(store.records, target, store.units):
+                    target['status'] = 'confirmed_on_approach'
+                else:
+                    self._stop_for_first_review(rescan=target)
             return self._result("complete")
         if cmd.request == "fail":
             message = f"{self.scheme_label} 安全停止：" + (cmd.reason or "未知原因")
@@ -3095,7 +3175,8 @@ class AutopilotPatrolRunner:
         self.report["calibration_strategy"]["bigmap_midroute_fixes"] += 1
         position = measurement.position.as_tuple()
         self.est.observe_anchor(position, error, measurement.captured_at)
-        self.brain.on_anchor(self.clock.perf_counter(), position, error, captured_at=measurement.captured_at)
+        self.brain.on_anchor(self.clock.perf_counter(), position, error,
+                             confirm=reason != 'vertical_recovery', captured_at=measurement.captured_at)
         self.auto_report["stats"]["anchors"] += 1
         self._event(dict(event="bigmap_anchor", at=measurement.captured_at, reason=reason, x=position[0],
                          y=position[1], error=error, frames=frames,

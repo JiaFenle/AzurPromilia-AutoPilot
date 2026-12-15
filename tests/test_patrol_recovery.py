@@ -44,8 +44,8 @@ class RecoveryTests(unittest.TestCase):
         return self.candidate.authorization(policy_for(self.task.config))
 
     def test_legacy_migration_and_altitude_evidence_are_conservative(self):
-        self.assertEqual(policy_for({}), Policy.TELEPORT)
-        self.assertEqual(policy_for({LEGACY_KEY: False}), Policy.TELEPORT)
+        self.assertEqual(policy_for({}), Policy.RETRY_THEN_SKIP)
+        self.assertEqual(policy_for({LEGACY_KEY: False}), Policy.RETRY_THEN_SKIP)
         self.assertEqual(policy_for({LEGACY_KEY: True, POLICY_KEY: ''}), Policy.DEFER)
         self.assertEqual(policy_for({LEGACY_KEY: True, POLICY_KEY: 'teleport'}), Policy.TELEPORT)
         states = dict(altitude_ledger(self.route, self.records))

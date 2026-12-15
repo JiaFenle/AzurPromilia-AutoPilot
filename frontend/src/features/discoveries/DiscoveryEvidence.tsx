@@ -212,14 +212,48 @@ export function DiscoveryEvidence({
 
           {(target.kind === 'eggs' || target.kind === 'sightings') && (
             <div className="mt-2.5">
-              <EvidenceImage
+              {record.first_review && (
+                <div className="mb-2 text-xs leading-5">
+                  <p>
+                    {record.first_review.trigger === 'rescan' ? '返回补扫' : '原地复检'} 3 秒 · {record.first_review.frames} 帧 ·{' '}
+                    {record.first_review.proof
+                      ? `第 ${record.first_review.proof.frame} 帧同时检出大世界与小地图标识`
+                      : '未同时检出双标识，归为其他'}
+                  </p>
+                  {record.first_review.camera && (
+                    <p className="text-muted-foreground">
+                      {record.first_review.brake_retries ? '二次刹停' : '已停稳'} ·{' '}
+                      {record.first_review.camera.mode === 'aim' ? '已按目标方位调整镜头' : '保留原视角'}
+                    </p>
+                  )}
+                  <p className="break-all text-muted-foreground select-text">
+                    已保存 {record.first_review.saved} 张游戏画面 · checkpoints/short_full_patrol/{record.run_id}/special_icons/{record.first_review.folder}
+                  </p>
+                </div>
+              )}
+              {record.minimap_review ? (
+                <div className="space-y-2">
+                  <p className="text-xs font-medium">复检原图 · 两次独立观测</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {record.minimap_review.frames.map((frame) => (
+                      <EvidenceImage key={frame.frame_id} mid={record.map_id} runId={record.run_id}
+                        kind="minimap" image={frame.descriptor} compact
+                        caption={`${new Date(frame.captured_at * 1000).toLocaleTimeString('zh-CN')} · 方位 ${frame.bearing_deg}°`} />
+                    ))}
+                  </div>
+                  {record.minimap_review.original_kind && record.minimap_review.original?.status === 'available' && (
+                    <EvidenceImage mid={record.map_id} runId={record.run_id} kind={record.minimap_review.original_kind}
+                      image={record.minimap_review.original} compact caption="实时扫描首帧" />
+                  )}
+                </div>
+              ) : <EvidenceImage
                 mid={record.map_id}
                 runId={record.run_id}
                 kind={record.evidence_image_kind ?? (target.kind === 'eggs' ? 'egg' : 'special')}
                 image={record.evidence_image}
                 overlay={extractOverlayFromRecord(record, target.kind)}
                 caption="此成员保存的小地图首帧截图 · 叠加框仅用于界面预览"
-              />
+              />}
             </div>
           )}
 
@@ -252,13 +286,15 @@ export function DiscoveryEvidence({
                 ],
                 [
                   '采用来源',
-                  classification?.kind === 'sidecar'
-                    ? '分类修正文件'
-                    : classification?.kind === 'record'
-                      ? liveClassification
-                        ? liveSourceLabel
-                        : '原始记录'
-                      : '未提供可识别分类来源',
+                  record.minimap_review
+                    ? '巡航原图复检'
+                    : classification?.kind === 'sidecar'
+                      ? '分类修正文件'
+                      : classification?.kind === 'record'
+                        ? liveClassification
+                          ? liveSourceLabel
+                          : '原始记录'
+                        : '未提供可识别分类来源',
                 ],
                 [
                   '修正是否采用',

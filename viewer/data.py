@@ -29,6 +29,8 @@ from src.core.file_util import atomic_write_json
 
 from src.map.altitude_diagnostics import ALTITUDE_INTERRUPTION_REASONS
 from src.map.boss_sites import boss_sites
+from src.map.tracker import (ICON_MAX_POSE_ERROR_M as ANCHOR_POSE_ERROR_M,
+                             ICON_TRUSTED_RADIUS_M as COORDINATE_RADIUS_M)
 from src.map.map_data import load_map, load_maps, MapDataError
 from src.map.daily_patrol import SCAN_RADIUS_METERS, kibo_day, map_identity, load_patrol_points
 from src.map.patrol_drafts import generate_drafts, landmark_tp_names
@@ -332,12 +334,11 @@ def kibo_cycle_start(timestamp):
     return math.floor((timestamp + 4 * 3600) / 86400) * 86400 - 4 * 3600 if finite_number(timestamp) else None
 
 
-# Archived policy-v1 validation mirrors src.map.tracker ICON_TRUSTED_RADIUS_M /
-# ICON_MAX_POSE_ERROR_M without importing its image-registration dependencies.
-# Separate from route coverage and sensing-lifetime distances.
-# 45m since G52; old records keep their own recorded trusted_radius_m (35).
-COORDINATE_RADIUS_M = 45.0
-ANCHOR_POSE_ERROR_M = 10.0
+def in_discovery_cycle(record, cycle):
+    last = record.get('last_seen')
+    return cycle is None or kibo_cycle_start(last if finite_number(last) else record.get('first_seen')) == cycle
+
+
 
 
 def mapping(value):
@@ -487,7 +488,14 @@ def coordinate_view(record, units, *, egg=False, geometry=None, cycle=None, span
             factor = scale['radius_m'] * units / scale['effective_radius_px']
             projected = [pose[0] + dx * factor, pose[1] - dy * factor]
             if scale.get('north_up') is not True or math.dist(position, projected) > .01:
-                reason = 'coordinate_observation_mismatch'
+                from src.map.special_identity import corroborated_anchor
+                supported = (corroborated_anchor(record, units)
+                             if not egg and source == 'coordinate_anchor' and not spans_refresh else None)
+                if supported is None:
+                    reason = 'coordinate_observation_mismatch'
+                else:
+                    position = list(supported)
+                    gate = {**gate, 'method': 'corroborated_minimap_anchor'}
         if reason:
             gate = {**gate, 'eligible': False, 'reason': reason}
         decisions.append({'source': source, 'timestamp': stamp, 'gate': gate})
@@ -531,7 +539,9 @@ def coordinate_view(record, units, *, egg=False, geometry=None, cycle=None, span
                 'coordinate_status': 'bearing_triangulated',
             }
     buoy_choice = None
-    if not egg and record.get('world_buoy_confirmed') and isinstance(record.get('world_3d_range'), dict):
+    w3 = mapping(record.get('world_3d_range'))
+    if (not egg and record.get('world_buoy_confirmed') and w3
+            and w3.get('height_verified') is not False and finite_number(w3.get('player_z'))):
         buoy_pos = xy(record.get('position')) or xy(record.get('estimated_world'))
         if buoy_pos is not None:
             buoy_choice = {
@@ -595,6 +605,9 @@ def coordinate_view(record, units, *, egg=False, geometry=None, cycle=None, span
     # 目录位置独立于测量anchor；仅在服务器重放两原帧唯一候选后用于显示。
     from src.map.site_binding import qualified_site_binding
     fixed = qualified_site_binding(record, units)
+    if (fixed and not egg and mapping(chosen.get('position_gate')).get('method') == 'corroborated_minimap_anchor'
+            and math.dist(fixed['position'], chosen['position']) > 2 * units):
+        fixed = None
     # P3: 防止单次观测瞬时误报借远处真目标的 3D 浮标距离矛盾绑定到近处目录点（例如 apparent<=25m 却配了 >=75m 浮标）
     if fixed and not egg and int(record.get('observations') or 1) <= 1:
         ocr_d = record.get('ocr_distance_m')
@@ -621,6 +634,9 @@ def coordinate_view(record, units, *, egg=False, geometry=None, cycle=None, span
                 'reason': fixed['binding'].get('reason', 'two_unique_near_center_frames'),
                 'method': 'fixed_site_catalog'},
         }
+    # 奇波蛋必须绑定已知目录站点，禁止未绑定的裸测距/近中心实测坐标直接作为已确认奇波蛋落点
+    if egg and chosen and chosen.get('position_source') not in ('fixed_site_catalog', 'joint_2d_3d_catalog'):
+        chosen = {}
     if not chosen:
         raw_binding = mapping(record.get('fixed_site_binding'))
         j_status = raw_binding.get('status')
@@ -671,9 +687,6 @@ def coordinate_view(record, units, *, egg=False, geometry=None, cycle=None, span
                     'method': 'joint_2d_3d_catalog',
                 },
             }
-    # 奇波蛋必须绑定已知目录站点，禁止未绑定的裸测距/近中心实测坐标直接作为已确认奇波蛋落点
-    if egg and chosen and chosen.get('position_source') not in ('fixed_site_catalog', 'joint_2d_3d_catalog'):
-        chosen = {}
     unlocated_reason = decisions[0]['gate']['reason'] if decisions else None
     if 'coordinate_anchor' in record and record['coordinate_anchor'] is None and not latest_gate['eligible']:
         unlocated_reason = latest_gate['reason']
@@ -763,7 +776,7 @@ def _rough_estimate(record, units):
     return None, None, None
 
 
-def sighting_view(record, run_id, index, mid, units, *, egg=False, geometry=None, persistent=False):
+def sighting_view(record, run_id, index, mid, units, *, egg=False, geometry=None, persistent=False, scope_cycle=None):
     raw_record = record
     if egg:
         from src.map.special_kibo_sightings import project_egg_record, egg_category_confirmed
@@ -772,6 +785,8 @@ def sighting_view(record, run_id, index, mid, units, *, egg=False, geometry=None
     last = record.get('last_seen', first)
     cycle = kibo_cycle_start(first if finite_number(first) else last)
     spans_refresh = not (egg or persistent) and cycle is not None and kibo_cycle_start(last) not in (None, cycle)
+    if scope_cycle is not None:
+        cycle = scope_cycle
     icon = mapping(record.get('icon'))
     coordinates = coordinate_view(record, units, egg=egg, geometry=geometry, cycle=cycle, spans_refresh=spans_refresh)
     observations = record.get('observations')
@@ -842,6 +857,7 @@ def sighting_view(record, run_id, index, mid, units, *, egg=False, geometry=None
         'triangulated_position': tri_pos,
         'bearing_track': compact_bt,
         'ocr_distance_m': record.get('ocr_distance_m'), 'suspected': record.get('suspected'),
+        'first_review': mapping(record.get('first_review')) or None,
         'classification': record.get('classification'),
         'suspected_reason': record.get('suspected_reason'),
         'units_per_meter': units,
@@ -993,6 +1009,11 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
     def simultaneous_conflict(a, b):
         if a['run_id'] != b['run_id']:
             return False
+        # 复检匹配已排除同一图标的歧义。保留同帧分离的两个目标。
+        if any(x['frame_id'] == y['frame_id'] and x['center'] != y['center']
+               for x in a.get('minimap_review', {}).get('frames', ())
+               for y in b.get('minimap_review', {}).get('frames', ())):
+            return True
         # 同帧 3D 多浮标互斥标记：同一帧内两个不同屏幕位置的同类浮标永不合并为单个目标
         co_a = set(mapping(a.get('raw_record')).get('co_frame_buoy_ids') or ())
         co_b = set(mapping(b.get('raw_record')).get('co_frame_buoy_ids') or ())
@@ -1022,6 +1043,11 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
     def near_interior(a, b):
         if a.get('association_blocked') or b.get('association_blocked'):
             return False  # Human review must not silently endorse other records.
+        if (not persistent and same_cycle(a, b)
+                and all(mapping(s.get('position_gate')).get('method') == 'corroborated_minimap_anchor'
+                        for s in (a, b))):
+            return (not simultaneous_conflict(a, b)
+                    and math.dist(a['position'], b['position']) <= 2 * min(a['units_per_meter'], b['units_per_meter']))
         fixed_a, fixed_b = a.get('fixed_site_id'), b.get('fixed_site_id')
         if fixed_a or fixed_b:
             # 同周期的同目录站点精确归组；不跨类、跨地图或跨刷新合并。
@@ -1054,6 +1080,12 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
                 or not same_cycle(s, anchor) or anchor.get('position') is None
                 or simultaneous_conflict(s, anchor)):
             return False
+        raw = mapping(s.get('raw_record'))
+        if (not persistent and raw.get('source') == 'world_marker_fallback'
+                and mapping(raw.get('first_review')).get('status') == 'confirmed'):
+            # 浮标的 estimated_position 是玩家坐标；使用复检当帧的小地图方位及 OCR 斜距。
+            from src.map.special_identity import linked_buoy
+            return linked_buoy(raw, mapping(anchor.get('raw_record')), anchor['position'], s['units_per_meter'])
         ca, cb = candidates(s), candidates(anchor)
         if ca and cb and not (ca & cb):
             return False
@@ -1158,7 +1190,8 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
                             rays.append((float(mp[0]), float(mp[1]), float(mb), max_d))
                     landings = []
                     for h in (m.get('world_3d_history') or ()):
-                        if isinstance(h, dict):
+                        if isinstance(h, dict) and (persistent or (
+                                h.get('height_verified') is not False and finite_number(h.get('player_z')))):
                             lp = xy(h.get('target_xy'))
                             if lp is not None:
                                 landings.append((float(lp[0]), float(lp[1])))
@@ -1325,6 +1358,8 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
                      else next((m for m in members if (m.get('evidence_image') or {}).get('status') == 'available'), representative))
         group.update(
             group_id=f'{representative["map_id"]}:{representative["cycle_start"]}:{representative["ref"]}',
+            first_review=next((m['first_review'] for m in members
+                               if mapping(m.get('first_review')).get('status') == 'confirmed'), None),
             group_kind='anchor' if representative['position'] is not None else 'sensing_batch',
             representative_ref=representative['ref'],
             evidence_image=img_owner.get('evidence_image'),
@@ -1367,6 +1402,9 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
                 for m in members
                 for fid in (mapping(m.get('raw_record')).get('co_frame_buoy_ids') or ())
                 if fid is not None
+            } | {
+                (m['run_id'], 'review/' + f['frame_id']) for m in members
+                for f in m.get('minimap_review', {}).get('frames', ())
             }),
         )
         # P5: 持续锁定一致性规则——真特殊奇波在 100m 内发现后会持续锁定到约 180~200m；
@@ -1454,13 +1492,27 @@ def group_sightings(sightings, *, persistent=False, spawn_sites=None):
     def _is_zero_ray_unverified(g):
         if g.get('position') is not None or g.get('multi_ray_vote') is not None:
             return False
-        if g.get('world_3d_range') or g.get('ocr_distance_m') or g.get('world_3d_history') or g.get('world_buoy_confirmed'):
+        if (g.get('world_3d_range') or g.get('ocr_distance_m') or g.get('world_3d_history')
+                or g.get('world_buoy_confirmed') or g.get('first_review')):
             return False
         if g.get('player_pose_verified') is True:
             return False
         return not _has_usable_ray(g)
 
     out = [g for g in out if not _is_zero_ray_unverified(g)]
+    if not persistent:
+        # 定位投票可以改善坐标；带新版类别证据的记录仍须有独立类别确认。
+        pending = {s['ref']: s.get('suspected_reason') for s in sightings
+                   if 'strict_special_witnesses' in mapping(s.get('raw_record')) and s.get('suspected') is True}
+        for group in out:
+            refs = [m['ref'] for m in group['members']]
+            if mapping(group.get('first_review')).get('status') == 'confirmed':
+                # Low coordinate consensus still means estimated coordinates, not a disputed class.
+                group.update(suspected=False, suspected_reason=None)
+            elif refs and all(ref in pending for ref in refs):
+                group['suspected'] = True
+                group['suspected_reason'] = next((pending[ref] for ref in refs if pending[ref]),
+                                                 'awaiting_class_confirmation')
     return sorted(out, key=lambda s: s['first_seen'] or 0, reverse=True)
 
 
@@ -2781,7 +2833,8 @@ class ViewerData:
             return (mid, self.map_units_per_meter(mid), frozenset(hidden),
                     self._live_sig(snapshot, 'sightings'),
                     self._stat_sig(os.path.join('special_icons', 'sightings.json'), 'weak_signals.json',
-                                   os.path.join('special_icons', 'classifications.json'), 'summary.json'))
+                                   os.path.join('special_icons', 'classifications.json'), 'summary.json',
+                                   os.path.join('minimap_review', 'results.json')))
         if kind == 'eggs':
             self.maps[mid]
             default_units = self.map_units_per_meter(mid) or 3.2768
@@ -2797,30 +2850,33 @@ class ViewerData:
                     self._live_sig(snapshot, 'eggs'), self._live_sig(snapshot, 'sightings'),
                     self._stat_sig('eggs.json', os.path.join('special_icons', 'sightings.json'),
                                    'egg_classifications.json', os.path.join('special_icons', 'classifications.json'),
-                                   'summary.json'))
+                                   'summary.json', os.path.join('minimap_review', 'results.json')))
         return None
 
-    def cached_http_json_bytes(self, kind, mid):
+    def cached_http_json_bytes(self, kind, mid, *, cycle=None):
         """Zero-copy HTTP JSON bytes for read-only polling endpoints (avoids GIL-bound json.loads/jsonable/json.dumps)."""
         sig = self._endpoint_sig(kind, mid)
         if sig is None:
             return None
-        hit = self._resp_cache_get_bytes((kind, mid), sig)
+        key = (kind, mid) if cycle is None else (kind, mid, 'today')
+        if cycle is not None:
+            sig = (*sig, cycle)
+        hit = self._resp_cache_get_bytes(key, sig)
         if hit is not None:
             return hit
         if kind == 'sightings':
-            res = self.all_sightings(mid)
+            res = self.all_sightings(mid, cycle=cycle)
         elif kind == 'eggs':
-            res = self.all_eggs(mid)
+            res = self.all_eggs(mid, cycle=cycle)
         elif kind == 'last_result':
             res = self.last_result(mid)
         else:
             return None
-        hit = self._resp_cache_get_bytes((kind, mid), sig)
+        hit = self._resp_cache_get_bytes(key, sig)
         if hit is not None:
             return hit
         # 构建期间版本签名若发生变化，直接返回刚写入缓存的最新字节，避免回退触发重复转换与编码。
-        latest = self._resp_cache_get_latest_bytes((kind, mid))
+        latest = self._resp_cache_get_latest_bytes(key) if cycle is None else None
         if latest is not None:
             return latest
         payload = self._slim_eggs_http_payload(res) if kind == 'eggs' else res
@@ -3115,7 +3171,7 @@ class ViewerData:
             except (OSError, ValueError, TypeError):
                 continue
 
-    def _sighting_records(self, mid, run_id=None, *, snapshot=_LIVE_UNSET):
+    def _sighting_records(self, mid, run_id=None, *, snapshot=_LIVE_UNSET, cycle=None):
         """Original tracks with source-specific gates; never mutate history."""
         m = self.maps[mid]
         out = []
@@ -3130,11 +3186,17 @@ class ViewerData:
                 units = data.get('units_per_meter')
                 units = units if finite_number(units) and units > 0 else default_units
                 for index, record in rows:
-                    if isinstance(record, dict):
+                    if isinstance(record, dict) and in_discovery_cycle(record, cycle):
                         classification, evidence = record_classification(record, overrides, record.get('id'))
+                        status = mapping(record.get('first_review')).get('status')
+                        if status in ('pending', 'linked'):
+                            continue
+                        if status == 'confirmed' and classification == 'unknown':
+                            classification = 'special'
                         # Reclassification changes lifetime/display kind, never
                         # the original special-coordinate field names or ref.
-                        view = sighting_view(record, run_id, index, mid, units, persistent=classification == 'egg')
+                        view = sighting_view(record, run_id, index, mid, units, persistent=classification == 'egg',
+                                             scope_cycle=cycle)
                         # 生产未验证位姿会带空candidate_spawns；目录绑定（含多候选歧义）、3D浮标确认或连续稳定追踪免此旧排除，保留为疑似提示。
                         fsb_status = (record.get('fixed_site_binding') or {}).get('status')
                         tracked_confirmed = (
@@ -3274,7 +3336,7 @@ class ViewerData:
         self._vote_sites[mid] = sites
         return sites
 
-    def all_sightings(self, mid, *, snapshot=_LIVE_UNSET):
+    def all_sightings(self, mid, *, snapshot=_LIVE_UNSET, cycle=None):
         """Keep every raw record; only 45m-gated anchors create map coordinates.
 
         Unknown classifications are not guessed. Unlocated sensing batches have
@@ -3286,11 +3348,17 @@ class ViewerData:
         sig = (mid, self.map_units_per_meter(mid), frozenset(hidden),
                self._live_sig(snapshot, 'sightings'),
                self._stat_sig(os.path.join('special_icons', 'sightings.json'), 'weak_signals.json',
-                              os.path.join('special_icons', 'classifications.json'), 'summary.json'))
-        cached = self._resp_cache_get(('sightings', mid), sig)
+                              os.path.join('special_icons', 'classifications.json'), 'summary.json',
+                              os.path.join('minimap_review', 'results.json')))
+        key = ('sightings', mid) if cycle is None else ('sightings', mid, 'today')
+        if cycle is not None:
+            sig = (*sig, cycle)
+        cached = self._resp_cache_get(key, sig)
         if cached is not None:
             return cached
-        out = self._sighting_records(mid, snapshot=snapshot)
+        out = self._sighting_records(mid, snapshot=snapshot, cycle=cycle)
+        from viewer.minimap_fusion import fuse_reviews
+        reviews = fuse_reviews(self, mid, out, cycle=cycle, live_run=getattr(snapshot, 'run_id', None))
         for s in out:
             s['dismissed'] = s['ref'] in hidden
         active = [s for s in out if not s['excluded_from_special'] and not s['dismissed']]
@@ -3308,10 +3376,10 @@ class ViewerData:
                 'sightings': filtered_sightings, 'excluded_count': len(excluded), 'excluded': excluded,
                 'dismissed_count': len(dismissed), 'dismissed': dismissed,
                 'group_count': len(groups), 'groups': groups,
-                'weak_signals': weak_signals,
+                'weak_signals': weak_signals, 'review_runs': reviews,
                 'located_count': sum(g['position'] is not None for g in groups),
                 'unlocated_count': sum(g['position'] is None for g in groups)}
-        self._resp_cache_put(('sightings', mid), sig, res)
+        self._resp_cache_put(key, sig, res)
         return res
 
     def trial_discoveries(self, mid):
@@ -3324,7 +3392,7 @@ class ViewerData:
         self.maps[mid]
         return evidence_image(self.root, self.json_cache, mid, self._map_names[mid], run_id, kind, source_id)
 
-    def all_eggs(self, mid):
+    def all_eggs(self, mid, *, cycle=None):
         """Eggs share the same source gate/grouping, but have no daily expiry.
 
         Keep original records, including rejected historical positions. A human
@@ -3344,8 +3412,11 @@ class ViewerData:
                self._live_sig(snapshot, 'eggs'), self._live_sig(snapshot, 'sightings'),
                self._stat_sig('eggs.json', os.path.join('special_icons', 'sightings.json'),
                               'egg_classifications.json', os.path.join('special_icons', 'classifications.json'),
-                              'summary.json'))
-        cached = self._resp_cache_get(('eggs', mid), sig)
+                              'summary.json', os.path.join('minimap_review', 'results.json')))
+        key = ('eggs', mid) if cycle is None else ('eggs', mid, 'today')
+        if cycle is not None:
+            sig = (*sig, cycle)
+        cached = self._resp_cache_get(key, sig)
         if cached is not None:
             return cached
         records, out, excluded, dismissed, pending = [], [], [], [], []
@@ -3368,13 +3439,16 @@ class ViewerData:
                 for index, e in rows:
                     if not isinstance(e, dict) or e.get('map_id', file_map) not in self._map_names.get(mid, (mid, m.name)):
                         continue
+                    if not in_discovery_cycle(e, cycle):
+                        continue
                     classification, evidence = record_classification(e, overrides, index)
                     units = e.get('units_per_meter', data.get('units_per_meter'))
                     units = units if finite_number(units) and units > 0 else default_units
                     from src.map.special_kibo_sightings import project_egg_record
                     projected = project_egg_record(e)
                     geometry = legacy_egg_geometry(projected, path.parent) if 'coordinate_anchor' not in projected else None
-                    view = sighting_view(e, path.parent.name, index, mid, units, egg=True, geometry=geometry)
+                    view = sighting_view(e, path.parent.name, index, mid, units, egg=True, geometry=geometry,
+                                         scope_cycle=cycle)
                     view.update(source=projected.get('source'), screen_xy=projected.get('screen_xy'),
                                 classification=classification, classification_evidence=evidence,
                                 classification_provenance=classification_provenance(
@@ -3410,7 +3484,7 @@ class ViewerData:
             except (OSError, ValueError, TypeError):
                 continue
         hidden_eggs = self.dismissals.dismissed('eggs')
-        for s in self._sighting_records(mid, snapshot=snapshot):
+        for s in self._sighting_records(mid, snapshot=snapshot, cycle=cycle):
             if s['classification'] == 'egg':
                 # Keep the same source-specific gate and original ref/provenance
                 # after classification, including the run-scoped review policy.
@@ -3437,6 +3511,8 @@ class ViewerData:
             coverage=catalog.get('coverage'), source_url=(catalog.get('source') or {}).get('url'),
             egg_sites=[{key: site.get(key) for key in ('site_id', 'name', 'position', 'source_id')}
                        for site in catalog.get('eggs', ())])
+        from viewer.minimap_fusion import fuse_reviews
+        reviews = fuse_reviews(self, mid, records, cycle=cycle, live_run=getattr(snapshot, 'run_id', None), eggs=True)
         groups = group_sightings([e for e in out if e['discovery_state'] != 'pending'],
                                  persistent=True, spawn_sites=fixed_catalog['egg_sites'])
         from src.map.egg_vanish import find_vanished_match, load_vanished_eggs
@@ -3451,7 +3527,7 @@ class ViewerData:
         # count/active_count/eggs 保留旧记录集合语义；正式发现统计取 groups/located_count。
         res = {'map_id': mid, **self._live_metadata(snapshot, 'eggs'),
                 'count': len(out), 'active_count': len(out), 'eggs': out,
-                'fixed_catalog': fixed_catalog,
+                'fixed_catalog': fixed_catalog, 'review_runs': reviews,
                 'groups': groups, 'group_count': len(groups),
                 'located_count': sum(g['position'] is not None and not g.get('vanished') for g in groups),
                 'unlocated_count': sum(e['discovery_state'] == 'unlocated' for e in out),
@@ -3459,7 +3535,7 @@ class ViewerData:
                 'confirmed_record_count': sum(e['discovery_state'] != 'pending' for e in out),
                 'records': records, 'excluded_count': len(excluded), 'excluded': excluded,
                 'dismissed_count': len(dismissed), 'dismissed': dismissed}
-        self._resp_cache_put(('eggs', mid), sig, res)
+        self._resp_cache_put(key, sig, res)
         return res
 
     def logs(self):

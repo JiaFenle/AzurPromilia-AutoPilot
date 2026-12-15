@@ -817,7 +817,7 @@ class Phase1RealProductionBatchLoopTests(unittest.TestCase):
                         world_confirmed=True, replay_mock=replay_mock)
         self.assertEqual(task._first_report['skipped_routes'][-1]['route_id'], '207')
         task._patrol_probe_esc.assert_called_once()
-        self.assertEqual(tp_calls, ['tp-206', 'tp-207'])
+        self.assertEqual(tp_calls, ['tp-206', 'tp-206', 'tp-206', 'tp-207'])
         replay_mock.assert_not_called()
 
     def test_real_batch_loop_route_execution_failure_unconfirmed_cleanup_never_retries_or_tps_next(self):
@@ -915,7 +915,7 @@ class Phase1RealProductionBatchLoopTests(unittest.TestCase):
         self._run_batch(task, tp_side_effect=_tp, follow_side_effect=_follow,
                         world_confirmed=True, replay_mock=replay_mock)
         self.assertFalse(task._first_report['teleport']['arrival_wait']['loading_seen'])
-        self.assertEqual(tp_calls, ['tp-206', 'tp-207'])
+        self.assertEqual(tp_calls, ['tp-206', 'tp-206', 'tp-206', 'tp-207'])
         replay_mock.assert_called_once()
 
     def test_real_batch_loop_navigation_error_with_dispatched_unknown_action_never_retries(self):
@@ -951,6 +951,7 @@ class Phase1RealProductionBatchLoopTests(unittest.TestCase):
 
         routes = [self._make_route('206', 'r206'), self._make_route('207', 'r207')]
         task = self._build_batch_task(routes)
+        task.config['航线失败处理'] = 'rejoin_then_skip'
         tp_calls = []
 
         def _tp(tp, *_):

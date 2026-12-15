@@ -71,6 +71,7 @@ class SharedIconTracker:
     FB_LIMIT = 1.5
     ASSOCIATION_GATE = 10.
     NEIGHBOR_GATE = 18.
+    CLASS_GATE = 18.
     HISTORY_LIMIT = 16
     ROI_SIZE = 220
 
@@ -306,9 +307,9 @@ class SharedIconTracker:
             center = rows[index]
             # 相邻不同类别或当前相反类别仍须保守拒绝，不能用光斑决定类别赢家。
             if any(other.track_id != track.track_id and other.label != track.label
-                   and math.dist(center, other.center) <= 18. for other in tracks):
+                   and math.dist(center, other.center) <= self.CLASS_GATE for other in tracks):
                 continue
-            if any(label != track.label and math.dist(center, xy) <= 18.
+            if any(label != track.label and math.dist(center, xy) <= self.CLASS_GATE
                    for label, xy, _ in candidates):
                 continue
             measured[track.track_id] = (center, dict(kind='neutral_glare', association='unique_current_glare',

@@ -136,51 +136,18 @@ class TestInPlaceRecoverWatchdogDrain(unittest.TestCase):
         runner._pre_capture_heartbeat(50.2)
         hold_mock.assert_not_called()
 
-    def test_poll_vertical_heartbeat_deadline_continues_remaining_altitude(self):
-        from collections import deque
+    def test_poll_vertical_heartbeat_deadline_finishes_at_rest(self):
+        from tests.test_aa_altitude_recovery import flight_case
 
-        runner = AAPatrolRunner.__new__(AAPatrolRunner)
-        runner.clock = _FakeClock(100.0)
-        runner._renew_vertical_evidence = MagicMock()
-        runner._vertical_queue = deque()
-        runner._vertical = {
-            "token": "tok-1",
-            "cursor": 2,
-            "seconds": 5.0,
-            "epoch": 1,
-            "record": {"action_id": "act-1", "hold_receipt": {"direction_epoch": 1}},
-        }
-        receipt = SimpleNamespace(
-            action_token="tok-1",
-            direction_epoch=1,
-            safety_reason="heartbeat_deadline",
-            release_confirmed=True,
-            held_seconds=2.0,
-        )
-        runner.flight = SimpleNamespace(
-            _held_keys=set(),
-            release_all=MagicMock(),
-            reset_cancel=MagicMock(),
-            vertical_hold_snapshot=lambda _tok: receipt,
-        )
-        runner.act = SimpleNamespace(stats={"holds": 1})
-        runner.guard = SimpleNamespace(
-            verdict=lambda: SimpleNamespace(screen="world", fresh=True, flight="airborne"),
-            lenient=lambda slack=4.0: True,
-        )
-        runner.task = SimpleNamespace(log_info=MagicMock(), _patrol_altitude_done=set())
-        runner._vertical_watch_reason = lambda _a, _r: "heartbeat_deadline"
-        runner._straight_tick = MagicMock(return_value="straight-cmd")
-        runner._vertical_failure = MagicMock()
-
+        runner, record = flight_case(5., 2., 'heartbeat_deadline')
         result = runner._poll_vertical(100.0, SimpleNamespace())
-
-        self.assertEqual(result, "straight-cmd")
-        runner.flight.reset_cancel.assert_called_once()
+        self.assertFalse(result.hold)
         self.assertIsNone(runner._vertical)
-        self.assertEqual(len(runner._vertical_queue), 1)
-        self.assertAlmostEqual(runner._vertical_queue[0]["seconds"], 3.0)
-        runner._vertical_failure.assert_not_called()
+        self.assertFalse(runner._vertical_queue)
+        self.assertEqual(record['smooth_held_seconds'], 2.0)
+        self.assertGreater(record['stationary_compensation_seconds'], 0.)
+        runner.flight.hold.assert_called_once()
+        self.assertFalse(runner.task._patrol_action_unknown)
 
     def test_dispatch_late_widens_deadline_and_falls_back_to_stationary(self):
         @dataclass

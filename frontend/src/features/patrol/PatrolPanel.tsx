@@ -954,11 +954,12 @@ function ActionBar({
     })]
     return () => unsubscribe.forEach((stop) => stop())
   }, [qc, readCurrent, startNotice])
-  const start = async (recoveryKey?: string) => {
+  const start = async (recoveryKey?: string, todayToken?: string) => {
+    if (todayToken && (visit || following || recoveryKey)) return
     if (inFlight.current || preparing) return
     const initialContext = readCurrent()
     if (initialContext.flightMode !== flightMode || (following && recoveryKey !== undefined)) return
-    const initial = patrolStartState(initialContext)
+    const initial = patrolStartState(initialContext, {}, Boolean(todayToken))
     // 未提交的门控由下方常规提示说明，不作为请求失败。过时的点击不能启动另一条航线。
     if (initial.problem || initial.token !== state.token) return
     if (visit) {
@@ -1045,7 +1046,7 @@ function ActionBar({
       }
       ensureCurrent()
       const currentContext = readCurrent()
-      const current = patrolStartState(currentContext, ownWrites)
+      const current = patrolStartState(currentContext, ownWrites, Boolean(todayToken))
       const currentItems = currentContext.schema.data?.categories?.flatMap((category) => category.items) ?? []
       const confirmedWrites = Object.entries(ownWrites).every(([key, write]) =>
         JSON.stringify(currentItems.find((item) => item.key === key)?.value) === JSON.stringify(write.after))
@@ -1063,14 +1064,16 @@ function ActionBar({
       }
       phase = retry ? '恢复失败' : '启动失败'
       const recoveryToken = retry?.recovery?.token
-      const force = !retry && forcedRounds !== undefined
-      return await cmd.mutateAsync(force || recoveryToken || current.perceptionFingerprint ? {
+      const force = !retry && !todayToken && forcedRounds !== undefined
+      return await cmd.mutateAsync(force || recoveryToken || todayToken || current.perceptionFingerprint ? {
+        ...(todayToken ? { retry_today: todayToken } : {}),
         ...(force ? { forced_rounds: forcedRounds } : {}),
         action: 'start',
         ...(current.perceptionFingerprint ? { expected_perception: current.perceptionFingerprint } : {}),
         ...(recoveryToken ? { recovery_token: recoveryToken } : {}),
       } : 'start')
     } catch (error) {
+      if (todayToken) void qc.invalidateQueries({ queryKey: ['patrol-retry-today'] })
       visit?.cancel(error instanceof Error ? error.message : '巡航启动失败')
       observe()
       const current = readCurrent()
@@ -1092,6 +1095,15 @@ function ActionBar({
   }
 
   const visit = usePatrolVisit()
+  const showToday = !visit && !following && context.page === 'patrol' && state.mode.kind === 'real' &&
+    health.data?.readonly !== true && !isTaskActive(snapshot)
+  const today = useQuery({
+    queryKey: ['patrol-retry-today', mapId, schema.dataUpdatedAt, routes.dataUpdatedAt],
+    queryFn: api.patrolToday,
+    enabled: showToday && connected && !configPending && !mapPending && !preparing,
+    retry: false,
+    refetchInterval: 60_000,
+  })
   const launch = usePatrolStart(start, schema.isPending || !schema.data?.ready || health.isPending ||
     routes.isPending || maps.isPending || gates.isPending || perceptionModels.isFetching ||
     routes.isFetching || schema.isFetching || health.isFetching || maps.isFetching || gates.isFetching ||
@@ -1142,6 +1154,12 @@ function ActionBar({
     : state.problem
   // 「未勾选航线」只影响开始按钮的禁用态，不再在底部重复文案。
   const problemHint = problem === '请先勾选至少一条航线' ? '' : problem
+  const todayRows = today.data?.routes ?? []
+  const failedCount = todayRows.filter((row) => row.failed).length
+  const retryProblem = patrolStartState(context, {}, true).problem
+  const todayTitle = todayRows.map((row) =>
+    [row.map_name, row.name, row.failed ? '失败或中断' : '未执行', row.selected ? '' : '未勾选'].filter(Boolean).join(' · '),
+  ).join('\n')
   const recoveryProblem = recoveryState.problem
   const canRecover = !visit && !following && Boolean(recovery && !recoveryProblem && recoveryState.key)
   const description = state.mode.kind === 'demo' ? '演示模式：仅用于界面预览，不会执行线路。'
@@ -1186,13 +1204,28 @@ function ActionBar({
         </Button>}
         {settings}
       </div>
+      {showToday && (
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="outline" className="shrink-0" title={retryProblem || todayTitle}
+            disabled={busy || preparing || !!retryProblem || today.isFetching || today.isError || !todayRows.length}
+            onClick={() => { if (today.data?.token) void start(undefined, today.data.token) }}>
+            <RotateCcw /> 重试{todayRows.length > 0 ? ' ' + todayRows.length + ' 条' : ''}
+          </Button>
+          <span className="min-w-0 text-xs leading-relaxed text-muted-foreground" title={todayTitle}>
+            {today.isError ? today.error.message : today.isPending ? '正在核对今日记录…'
+              : todayRows.length ? '今日失败或中断 ' + failedCount + ' 条，已选未跑 ' + (todayRows.length - failedCount) + ' 条。仅跑一轮'
+              : '今日没有失败或勾选后未跑的航线'}
+            {todayRows.some((row) => !row.selected) && <strong className="block text-warning">包含已取消勾选的失败航线</strong>}
+          </span>
+        </div>
+      )}
       {(problemHint || description) && <p className="text-center text-xs text-muted-foreground">{problemHint || description}</p>}
       {sessionOnly && (
         <p role="status" className="text-center text-xs text-muted-foreground">
           只读模式：已确认配置仅对当前会话生效，未写盘。
         </p>
       )}
-      {noticeMatches && (startNotice.kind === 'failure' ? !problem && (
+      {noticeMatches && (startNotice.kind === 'failure' ? !problemHint && (
         <p role="alert" className="text-center text-xs text-destructive">{startNotice.message}</p>
       ) : (
         <p role="status" className="text-center text-xs text-muted-foreground">{startNotice.message}</p>
