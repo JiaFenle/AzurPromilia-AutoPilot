@@ -1,5 +1,5 @@
 import { patrolVisitProblem, usePatrolStart, usePatrolVisit } from '../workflow/patrolPage'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type UseQueryResult, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CircleHelp, MapPin, Pause, Play, RotateCcw, Settings, SlidersHorizontal, Square } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
@@ -61,7 +61,9 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   const health = useHealth()
   const mode = runtimePresentation(health.data?.simulate)
   const snapshot = useEngine((s) => s.snapshot)
+  const connected = useEngine((s) => s.connected)
   const { mapId } = useUi()
+  const mapPending = useMapPending()
   const uiPrefsQuery = useUiPreferences()
   const uiPrefs = uiPrefsQuery.data?.preferences
   const uiPrefsWrite = useUiPreferencesSet()
@@ -85,7 +87,9 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   if (quickScan !== undefined) lastQuickScanRef.current = quickScan.value === true
   const quickScanOn = quickScan !== undefined ? quickScan.value === true : (lastQuickScanRef.current ?? false)
   const routeItem = useConfigItem(ROUTE_KEY)
-  const storedRoutes = useRoutes(schema.data?.map_id ?? mapId).data?.route_store?.routes ?? []
+  const activeMapId = schema.data?.map_id ?? mapId
+  const library = useRoutes(activeMapId)
+  const storedRoutes = library.data?.route_store?.routes ?? []
   const hudWrite = useConfigSet(), configPending = useConfigPending()
   const readonly = health.data?.readonly !== false || schema.data?.readonly !== false
   const active = isTaskActive(snapshot) || snapshot.recording_active === true
@@ -100,6 +104,18 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   const canForce = purpose === 'patrol' && flightMode !== 'recorded_follow' && mode.kind !== 'demo'
   const forcedRounds = canForce && forceOn ? Number(rounds || '1') : undefined
   const locked = active || preparing || followPending
+  // 航线圆点和重试按钮共用一次查询。切换航线或结束巡航后重新读取报告。
+  const today = useQuery({
+    queryKey: ['patrol-retry-today', activeMapId, schema.dataUpdatedAt, library.dataUpdatedAt,
+      active ? snapshot.info?.['航线进度'] ?? 'running' : 'idle'],
+    queryFn: api.patrolToday,
+    // 写入勾选时沿用同一张地图的圆点，重试仍需等待新队列。
+    placeholderData: (previous) => previous?.map_id === activeMapId ? previous : undefined,
+    enabled: purpose === 'patrol' && mode.kind === 'real' && connected && schema.data?.ready === true &&
+      !configPending && !mapPending && !preparing,
+    retry: false,
+    refetchInterval: 60_000,
+  })
   const quickScanDisabled = locked || readonly || configPending || !quickScan
   const conversionProblem = conversion?.converting ? '正在切换为航线巡航，请稍候' : (conversion?.error ?? '')
   // 点开始巡航后自动把面板滑到顶部，露出实时状态卡片。
@@ -303,7 +319,7 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
       <Panel
         showCollapse={false}
         footer={
-          <ActionBar forcedRounds={forcedRounds} conversionProblem={conversionProblem} preparing={preparing} followPending={followPending}
+          <ActionBar today={today} forcedRounds={forcedRounds} conversionProblem={conversionProblem} preparing={preparing} followPending={followPending}
             flightMode={flightMode} onPreparingChange={setPreparing} settings={settings} />
         }
       >
@@ -330,6 +346,7 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
             {active && <LiveStatus />}
             <RouteList
               purpose={purpose}
+              todayStatus={today.isSuccess && today.data.map_id === activeMapId ? today.data.route_status : undefined}
               locked={locked || conversion?.converting === true}
               topSlot={<PatrolMapDropdown locked={locked || readonly} />}
             />
@@ -837,6 +854,7 @@ function startNoticeScope(token: string, recovery?: ReturnType<typeof patrolReco
 }
 
 function ActionBar({
+  today,
   forcedRounds,
   conversionProblem,
   preparing,
@@ -845,6 +863,7 @@ function ActionBar({
   onPreparingChange,
   settings,
 }: {
+  today: UseQueryResult<Awaited<ReturnType<typeof api.patrolToday>>>
   forcedRounds?: number
   conversionProblem: string
   preparing: boolean
@@ -1097,13 +1116,6 @@ function ActionBar({
   const visit = usePatrolVisit()
   const showToday = !visit && !following && context.page === 'patrol' && state.mode.kind === 'real' &&
     health.data?.readonly !== true && !isTaskActive(snapshot)
-  const today = useQuery({
-    queryKey: ['patrol-retry-today', mapId, schema.dataUpdatedAt, routes.dataUpdatedAt],
-    queryFn: api.patrolToday,
-    enabled: showToday && connected && !configPending && !mapPending && !preparing,
-    retry: false,
-    refetchInterval: 60_000,
-  })
   const launch = usePatrolStart(start, schema.isPending || !schema.data?.ready || health.isPending ||
     routes.isPending || maps.isPending || gates.isPending || perceptionModels.isFetching ||
     routes.isFetching || schema.isFetching || health.isFetching || maps.isFetching || gates.isFetching ||
@@ -1207,7 +1219,7 @@ function ActionBar({
       {showToday && (
         <div className="flex items-center gap-2">
           <Button size="sm" variant="outline" className="shrink-0" title={retryProblem || todayTitle}
-            disabled={busy || preparing || !!retryProblem || today.isFetching || today.isError || !todayRows.length}
+            disabled={busy || preparing || !!retryProblem || today.isPlaceholderData || today.isFetching || today.isError || !todayRows.length}
             onClick={() => { if (today.data?.token) void start(undefined, today.data.token) }}>
             <RotateCcw /> 重试{todayRows.length > 0 ? ' ' + todayRows.length + ' 条' : ''}
           </Button>

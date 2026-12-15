@@ -220,6 +220,8 @@ export const api = {
   health: () => get<HealthStatus>('/api/health'),
   snapshot: () => get<{ snapshot: Snapshot }>('/api/snapshot').then((r) => r.snapshot),
   patrolToday: () => request<{
+    map_id: string
+    route_status: Record<string, 'complete' | 'failed'>
     day: string
     token: string
     routes: { id: string; name: string; map_name: string; failed: boolean; selected: boolean }[]

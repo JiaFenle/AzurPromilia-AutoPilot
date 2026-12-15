@@ -46,6 +46,20 @@ class TodayRetryTests(TestCase):
         self.report('fixed', 'a', ['failed'])
         self.assertNotEqual(self.plan()['token'], plan['token'])
 
+    def test_route_indicators_use_current_map_and_success_overrides_failure(self):
+        self.report('old', 'a', ['new'], days=1)
+        self.report('other-map', 'b', ['same', 'new'])
+        self.report('first', 'a', ['done'], ['same'], stopped='failed')
+        plan = self.plan()
+        self.assertEqual(plan['map_id'], 'a')
+        self.assertEqual(plan['route_status'], {'done': 'complete', 'same': 'failed', 'failed': 'failed'})
+        self.report('retried', 'a', ['same'])
+        self.assertEqual(self.plan()['route_status']['same'], 'complete')
+        self.assertEqual(self.plan()['routes'][0]['id'], 'new')
+        self.selected = {'b': ['same']}
+        other = build_today_plan(self.root, 'b', self.selected, self.maps, lambda mid: self.routes)
+        self.assertEqual(other['route_status'], {'same': 'complete', 'new': 'complete'})
+
     def test_no_implicit_run_all_and_no_replay_of_deleted_or_farm(self):
         self.selected = {}
         self.routes.append(dict(id='farm', route_kind='farm'))

@@ -58,7 +58,10 @@ def build_today_plan(root, current_mid, selected, maps, load_routes, *, day=None
                              failed=(mid, rid) in failed, selected=rid in checked))
     body = dict(day=day.isoformat(), routes=rows)
     token = sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    return dict(body, token=token)
+    # 圆点只反映当前地图的实绩，不从重试队列反推完成情况，也不参与启动校验。
+    status = {rid: 'complete' for mid, rid in completed if mid == current_mid}
+    status.update({rid: 'failed' for mid, rid in failed if mid == current_mid})
+    return dict(body, token=token, map_id=current_mid, route_status=status)
 
 
 def retry_queue(plan):

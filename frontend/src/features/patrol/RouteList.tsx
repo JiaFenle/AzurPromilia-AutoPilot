@@ -64,7 +64,13 @@ const isQuickScanId = (id: string) => id.startsWith('qs-')
 const isClassicStandardId = (id: string) => /^\d+$/.test(id)
 
 /** 航线勾选：快扫78m / 标准45m 自动分流，支持全选/全不选、已勾选计数、排序与隐藏。 */
-export function RouteList({ locked, following = false, purpose = 'patrol', topSlot }: { locked: boolean; following?: boolean; purpose?: 'patrol' | 'farm'; topSlot?: ReactNode }) {
+export function RouteList({ locked, following = false, purpose = 'patrol', topSlot, todayStatus }: {
+  locked: boolean
+  following?: boolean
+  purpose?: 'patrol' | 'farm'
+  topSlot?: ReactNode
+  todayStatus?: Record<string, 'complete' | 'failed'>
+}) {
   const item = useConfigItem(ROUTE_KEY)
   const quickScanItem = useConfigItem('快速扫描刷新')
   const quickScanOn = quickScanItem?.value === true
@@ -185,15 +191,6 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
 
   const visiblePurposeOptions = purposeOptions.filter((id) => !hiddenSet.has(id))
   const hiddenPurposeOptions = purposeOptions.filter((id) => hiddenSet.has(id))
-
-  // 按文件夹统计数量（基于当前用途下的可见列表）
-  const folderCounts = new Map<string, number>()
-  let defaultFolderCount = 0
-  for (const id of visiblePurposeOptions) {
-    const f = folderOf(id)
-    if (!f) defaultFolderCount += 1
-    else folderCounts.set(f, (folderCounts.get(f) ?? 0) + 1)
-  }
 
   const visibleOptions = visiblePurposeOptions
   const visibleSet = new Set(visibleOptions)
@@ -443,6 +440,7 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
         const renderRouteCard = (id: string, idx: number, scopeList: string[]) => {
           const route = byId.get(id)
           const on = selected.has(id)
+          const status = on && purpose === 'patrol' && todayStatus ? todayStatus[id] ?? 'unrun' : null
           const name = route?.name.replace(/^\d+\s*·\s*/, '') ?? '未保存的航线'
           const shortId = shortRouteId(id)
           const duration = route?.input_track?.duration
@@ -569,7 +567,17 @@ export function RouteList({ locked, following = false, purpose = 'patrol', topSl
                   </div>
                 )}
               </div>
-              <div className="flex items-center gap-1.5 pl-6 text-[11px] text-muted-foreground tabular-nums">
+              <div className="relative flex items-center gap-1.5 pl-6 text-[11px] text-muted-foreground tabular-nums">
+                {status && (
+                  <span
+                    role="img"
+                    aria-label={status === 'failed' ? '今日异常' : status === 'complete' ? '今日正常完成' : '今日未跑'}
+                    className={cn(
+                      'absolute left-0.5 size-3 rounded-full',
+                      status === 'failed' ? 'bg-red-500' : status === 'complete' ? 'bg-green-600' : 'border-2 border-green-600',
+                    )}
+                  />
+                )}
                 <span title={`完整编号：${id}`} className="rounded bg-muted/80 px-1.5 py-px font-mono text-[10px] text-muted-foreground">
                   {shortId}
                 </span>
