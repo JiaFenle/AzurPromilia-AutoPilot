@@ -115,3 +115,13 @@ class EggRangeLimitTests(unittest.TestCase):
         journal.eggs.append(dict(source='minimap', id='pending', capture_timestamp=10.))
         journal.accept_world_range(result)
         self.assertEqual(row['fixed_site_binding']['site_id'], 'egg0')
+        self.assertFalse(row.get('world_3d_history'))
+        self.assertNotIn('ocr_distance_m', row)
+
+    def test_untrusted_reading_cannot_revoke_catalog_through_recent_match(self):
+        from dataclasses import replace
+        journal, result, row = self.journal_and_result()
+        journal.accept_world_range(replace(result, readings=[replace(result.readings[0], confidence=.4)]))
+        self.assertEqual(row['fixed_site_binding']['site_id'], 'egg0')
+        self.assertFalse(row.get('world_3d_history'))
+        self.assertNotIn('ocr_distance_m', row)

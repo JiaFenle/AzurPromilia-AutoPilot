@@ -1,5 +1,5 @@
 import { patrolVisitProblem, usePatrolStart, usePatrolVisit } from '../workflow/patrolPage'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { type UseQueryResult, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CircleHelp, MapPin, Pause, Play, RotateCcw, Settings, SlidersHorizontal, Square } from 'lucide-react'
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
@@ -61,7 +61,9 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   const health = useHealth()
   const mode = runtimePresentation(health.data?.simulate)
   const snapshot = useEngine((s) => s.snapshot)
+  const connected = useEngine((s) => s.connected)
   const { mapId } = useUi()
+  const mapPending = useMapPending()
   const uiPrefsQuery = useUiPreferences()
   const uiPrefs = uiPrefsQuery.data?.preferences
   const uiPrefsWrite = useUiPreferencesSet()
@@ -85,7 +87,9 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   if (quickScan !== undefined) lastQuickScanRef.current = quickScan.value === true
   const quickScanOn = quickScan !== undefined ? quickScan.value === true : (lastQuickScanRef.current ?? false)
   const routeItem = useConfigItem(ROUTE_KEY)
-  const storedRoutes = useRoutes(schema.data?.map_id ?? mapId).data?.route_store?.routes ?? []
+  const activeMapId = schema.data?.map_id ?? mapId
+  const library = useRoutes(activeMapId)
+  const storedRoutes = library.data?.route_store?.routes ?? []
   const hudWrite = useConfigSet(), configPending = useConfigPending()
   const readonly = health.data?.readonly !== false || schema.data?.readonly !== false
   const active = isTaskActive(snapshot) || snapshot.recording_active === true
@@ -100,6 +104,18 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   const canForce = purpose === 'patrol' && flightMode !== 'recorded_follow' && mode.kind !== 'demo'
   const forcedRounds = canForce && forceOn ? Number(rounds || '1') : undefined
   const locked = active || preparing || followPending
+  // 航线圆点和重试按钮共用一次查询。切换航线或结束巡航后重新读取报告。
+  const today = useQuery({
+    queryKey: ['patrol-retry-today', activeMapId, schema.dataUpdatedAt, library.dataUpdatedAt,
+      active ? snapshot.info?.['航线进度'] ?? 'running' : 'idle'],
+    queryFn: api.patrolToday,
+    // 写入勾选时沿用同一张地图的圆点，重试仍需等待新队列。
+    placeholderData: (previous) => previous?.map_id === activeMapId ? previous : undefined,
+    enabled: purpose === 'patrol' && mode.kind === 'real' && connected && schema.data?.ready === true &&
+      !configPending && !mapPending && !preparing,
+    retry: false,
+    refetchInterval: 60_000,
+  })
   const quickScanDisabled = locked || readonly || configPending || !quickScan
   const conversionProblem = conversion?.converting ? '正在切换为航线巡航，请稍候' : (conversion?.error ?? '')
   // 点开始巡航后自动把面板滑到顶部，露出实时状态卡片。
@@ -303,7 +319,7 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
       <Panel
         showCollapse={false}
         footer={
-          <ActionBar forcedRounds={forcedRounds} conversionProblem={conversionProblem} preparing={preparing} followPending={followPending}
+          <ActionBar today={today} forcedRounds={forcedRounds} conversionProblem={conversionProblem} preparing={preparing} followPending={followPending}
             flightMode={flightMode} onPreparingChange={setPreparing} settings={settings} />
         }
       >
@@ -330,6 +346,7 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
             {active && <LiveStatus />}
             <RouteList
               purpose={purpose}
+              todayStatus={today.isSuccess && today.data.map_id === activeMapId ? today.data.route_status : undefined}
               locked={locked || conversion?.converting === true}
               topSlot={<PatrolMapDropdown locked={locked || readonly} />}
             />
@@ -837,6 +854,7 @@ function startNoticeScope(token: string, recovery?: ReturnType<typeof patrolReco
 }
 
 function ActionBar({
+  today,
   forcedRounds,
   conversionProblem,
   preparing,
@@ -845,6 +863,7 @@ function ActionBar({
   onPreparingChange,
   settings,
 }: {
+  today: UseQueryResult<Awaited<ReturnType<typeof api.patrolToday>>>
   forcedRounds?: number
   conversionProblem: string
   preparing: boolean
@@ -954,11 +973,12 @@ function ActionBar({
     })]
     return () => unsubscribe.forEach((stop) => stop())
   }, [qc, readCurrent, startNotice])
-  const start = async (recoveryKey?: string) => {
+  const start = async (recoveryKey?: string, todayToken?: string) => {
+    if (todayToken && (visit || following || recoveryKey)) return
     if (inFlight.current || preparing) return
     const initialContext = readCurrent()
     if (initialContext.flightMode !== flightMode || (following && recoveryKey !== undefined)) return
-    const initial = patrolStartState(initialContext)
+    const initial = patrolStartState(initialContext, {}, Boolean(todayToken))
     // 未提交的门控由下方常规提示说明，不作为请求失败。过时的点击不能启动另一条航线。
     if (initial.problem || initial.token !== state.token) return
     if (visit) {
@@ -1045,7 +1065,7 @@ function ActionBar({
       }
       ensureCurrent()
       const currentContext = readCurrent()
-      const current = patrolStartState(currentContext, ownWrites)
+      const current = patrolStartState(currentContext, ownWrites, Boolean(todayToken))
       const currentItems = currentContext.schema.data?.categories?.flatMap((category) => category.items) ?? []
       const confirmedWrites = Object.entries(ownWrites).every(([key, write]) =>
         JSON.stringify(currentItems.find((item) => item.key === key)?.value) === JSON.stringify(write.after))
@@ -1063,14 +1083,16 @@ function ActionBar({
       }
       phase = retry ? '恢复失败' : '启动失败'
       const recoveryToken = retry?.recovery?.token
-      const force = !retry && forcedRounds !== undefined
-      return await cmd.mutateAsync(force || recoveryToken || current.perceptionFingerprint ? {
+      const force = !retry && !todayToken && forcedRounds !== undefined
+      return await cmd.mutateAsync(force || recoveryToken || todayToken || current.perceptionFingerprint ? {
+        ...(todayToken ? { retry_today: todayToken } : {}),
         ...(force ? { forced_rounds: forcedRounds } : {}),
         action: 'start',
         ...(current.perceptionFingerprint ? { expected_perception: current.perceptionFingerprint } : {}),
         ...(recoveryToken ? { recovery_token: recoveryToken } : {}),
       } : 'start')
     } catch (error) {
+      if (todayToken) void qc.invalidateQueries({ queryKey: ['patrol-retry-today'] })
       visit?.cancel(error instanceof Error ? error.message : '巡航启动失败')
       observe()
       const current = readCurrent()
@@ -1092,6 +1114,8 @@ function ActionBar({
   }
 
   const visit = usePatrolVisit()
+  const showToday = !visit && !following && context.page === 'patrol' && state.mode.kind === 'real' &&
+    health.data?.readonly !== true && !isTaskActive(snapshot)
   const launch = usePatrolStart(start, schema.isPending || !schema.data?.ready || health.isPending ||
     routes.isPending || maps.isPending || gates.isPending || perceptionModels.isFetching ||
     routes.isFetching || schema.isFetching || health.isFetching || maps.isFetching || gates.isFetching ||
@@ -1142,6 +1166,12 @@ function ActionBar({
     : state.problem
   // 「未勾选航线」只影响开始按钮的禁用态，不再在底部重复文案。
   const problemHint = problem === '请先勾选至少一条航线' ? '' : problem
+  const todayRows = today.data?.routes ?? []
+  const failedCount = todayRows.filter((row) => row.failed).length
+  const retryProblem = patrolStartState(context, {}, true).problem
+  const todayTitle = todayRows.map((row) =>
+    [row.map_name, row.name, row.failed ? '失败或中断' : '未执行', row.selected ? '' : '未勾选'].filter(Boolean).join(' · '),
+  ).join('\n')
   const recoveryProblem = recoveryState.problem
   const canRecover = !visit && !following && Boolean(recovery && !recoveryProblem && recoveryState.key)
   const description = state.mode.kind === 'demo' ? '演示模式：仅用于界面预览，不会执行线路。'
@@ -1186,13 +1216,28 @@ function ActionBar({
         </Button>}
         {settings}
       </div>
+      {showToday && (
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="outline" className="shrink-0" title={retryProblem || todayTitle}
+            disabled={busy || preparing || !!retryProblem || today.isPlaceholderData || today.isFetching || today.isError || !todayRows.length}
+            onClick={() => { if (today.data?.token) void start(undefined, today.data.token) }}>
+            <RotateCcw /> 重试{todayRows.length > 0 ? ' ' + todayRows.length + ' 条' : ''}
+          </Button>
+          <span className="min-w-0 text-xs leading-relaxed text-muted-foreground" title={todayTitle}>
+            {today.isError ? today.error.message : today.isPending ? '正在核对今日记录…'
+              : todayRows.length ? '今日失败或中断 ' + failedCount + ' 条，已选未跑 ' + (todayRows.length - failedCount) + ' 条。仅跑一轮'
+              : '今日没有失败或勾选后未跑的航线'}
+            {todayRows.some((row) => !row.selected) && <strong className="block text-warning">包含已取消勾选的失败航线</strong>}
+          </span>
+        </div>
+      )}
       {(problemHint || description) && <p className="text-center text-xs text-muted-foreground">{problemHint || description}</p>}
       {sessionOnly && (
         <p role="status" className="text-center text-xs text-muted-foreground">
           只读模式：已确认配置仅对当前会话生效，未写盘。
         </p>
       )}
-      {noticeMatches && (startNotice.kind === 'failure' ? !problem && (
+      {noticeMatches && (startNotice.kind === 'failure' ? !problemHint && (
         <p role="alert" className="text-center text-xs text-destructive">{startNotice.message}</p>
       ) : (
         <p role="status" className="text-center text-xs text-muted-foreground">{startNotice.message}</p>

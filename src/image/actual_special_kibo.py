@@ -1,4 +1,4 @@
-"""特殊奇波图像入口：优先独立 CNN，缺少权重或显式回退时保留8×8布局基线。
+"""特殊奇波图像入口：CNN 提名后在候选附近复核 8×8 布局，也支持单独运行布局检测。
 
 坐标仅为屏幕像素；调用方须先确认世界HUD，损坏模型不会静默转回颜色规则。
 
@@ -173,16 +173,15 @@ class IconObservation:
 
 
 class ActualSpecialKiboDetector:
-    """统一特殊图标入口；旧8×8基线仅用于缺权重或明确回退。
-
-    CNN确认类别与旧布局匹配分别报告来源，均只提供屏幕图标证据。
-    """
+    """小地图特殊图标检测与局部模板复核。"""
     MAX_ERROR = .035  # 适度放宽容差以适应呼吸闪烁（由底部金橙底座强拓扑排除蓝羽西格尼）
     MAX_YELLOW_FRACTION = 12 / 64
 
-    def __init__(self, template_path=None, *, model_path=None, variant=None):
+    def __init__(self, template_path=None, *, model_path=None, variant=None, offline=False):
         path = Path(template_path) if template_path else ASSET_DIR / "special_kibo_core8_source.png"
-        self.template = None
+        self.template = read_image(path)
+        if self.template is not None and (self.template.shape != (8, 8, 3) or self.template.dtype != np.uint8):
+            self.template = None
         self._templates = {}
         self._cnn = None
         self.cnn_enabled = False
@@ -196,15 +195,14 @@ class ActualSpecialKiboDetector:
         self.variant = requested
         self._effective = "legacy_color+core8"
         # 显式存在的旧8×8模板若损坏，不能被程序权重静默顶替。
-        if not rollback and template_path is not None and model_path is None and path.exists():
-            probe = read_image(path)
-            if probe is None or probe.shape != (8, 8, 3) or probe.dtype != np.uint8:
-                raise ValueError(f"特殊奇波8×8 BGR模板不可用，检测已禁用：{path}")
+        if (not rollback and template_path is not None and model_path is None
+                and path.exists() and self.template is None):
+            raise ValueError(f"特殊奇波8×8 BGR模板不可用，检测已禁用：{path}")
         weights = Path(model_path) if model_path not in (None, False) else path.with_name("special_kibo_cnn.npz")
         self.cnn_status = dict(state="legacy_requested" if rollback else "weights_missing",
             enabled=False, selected=False, effective="legacy_color+core8",
             model_path=str(weights), model_sha256=None, version="special-icon-cnn-v1",
-            requested_variant=requested)
+            requested_variant=requested, template_available=self.template is not None)
         if rollback:
             if requested == "legacy" and variant is None and model_path is not False:
                 self.cnn_status["reason"] = "环境变量指定 legacy 回退"
@@ -214,13 +212,17 @@ class ActualSpecialKiboDetector:
             self._load_experimental_int8(path)
         if not self.cnn_selected and not rollback:
             self._load_existing(path, model_path)
+        if self.cnn_enabled:
+            self.cnn_status["layout_verification"] = "core8"
+            if offline and self._effective in ("minimap_icon_v2", "minimap_icon_v2_int8"):
+                # 归档原图相隔数十米，逐张复检时禁止按推理耗时跳帧。
+                self._cnn.min_interval_seconds = 0.
         if not self.cnn_selected:
             if requested == "experimental":
                 self.cnn_status["reason"] = "实验模型不可用且现有模型缺失，已回退legacy"
             elif requested == "experimental_int8":
                 self.cnn_status["reason"] = "INT8 模型不可用且现有模型缺失，已回退legacy"
-            self.template = read_image(path)
-            if self.template is None or self.template.shape != (8, 8, 3) or self.template.dtype != np.uint8:
+            if self.template is None:
                 raise ValueError(f"特殊奇波8×8 BGR模板不可用，检测已禁用：{path}")
 
     @staticmethod
@@ -249,8 +251,8 @@ class ActualSpecialKiboDetector:
                                    experimental_error=message, error=message)
             return False
         try:
-            from src.perception.minimap_icon_v2 import get_shared_v2_detector
-            detector = get_shared_v2_detector(xml, precision="f32")
+            from src.perception.minimap_icon_v2 import MinimapIconV2Detector
+            detector = MinimapIconV2Detector(xml, verify_layout=self._verify_layout)
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             self.cnn_status.update(state="v2_load_error",
@@ -287,8 +289,8 @@ class ActualSpecialKiboDetector:
                                    experimental_error=message, error=message)
             return False
         try:
-            from src.perception.minimap_icon_v2 import get_shared_v2_detector
-            detector = get_shared_v2_detector(xml, precision="int8")
+            from src.perception.minimap_icon_v2 import MinimapIconV2Detector
+            detector = MinimapIconV2Detector(xml, precision="int8", verify_layout=self._verify_layout)
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
             self.cnn_status.update(state="v2_int8_load_error",
@@ -334,7 +336,8 @@ class ActualSpecialKiboDetector:
                 from src.perception.special_icon_cnn import SpecialIconCnnDetector
                 self.cnn_status["model_sha256"] = hashlib.sha256(weights.read_bytes()).hexdigest()
                 classifier = IconCnn4Classifier.load(weights)
-                self._cnn = SpecialIconCnnDetector(classifier, model_sha256=self.cnn_status["model_sha256"])
+                self._cnn = SpecialIconCnnDetector(classifier, model_sha256=self.cnn_status["model_sha256"],
+                                                   verify_layout=self._verify_layout)
                 self.cnn_enabled = True
                 self._effective = "cnn4_special_only"
                 self.cnn_status.update(state="ready", enabled=True, effective="cnn4_special_only",
@@ -414,12 +417,23 @@ class ActualSpecialKiboDetector:
                 return []
         if not world_visible or frame is None or frame.ndim != 3 or frame.shape[2] < 3:
             return []
+        return self._detect_layout(frame)
+
+    def _verify_layout(self, frame, center):
+        return self.template is not None and bool(self._detect_layout(frame, center))
+
+    def _detect_layout(self, frame, candidate=None):
         height, width = frame.shape[:2]
         scale = height / 1080
         (cx, cy), radius = minimap_icon_geometry(width, height)
         padding = 22 * scale
         x0, y0 = max(0, int(cx-radius-padding)), max(0, int(cy-radius-padding))
         x1, y1 = min(width, math.ceil(cx+radius+padding)), min(height, math.ceil(cy+radius+padding))
+        if candidate is not None:
+            # 留出底座校验所需的上下文，只接受靠近 CNN 候选本身的模板命中。
+            pad = 42 * scale
+            x0, y0 = max(x0, math.floor(candidate[0]-pad)), max(y0, math.floor(candidate[1]-pad))
+            x1, y1 = min(x1, math.ceil(candidate[0]+pad)), min(y1, math.ceil(candidate[1]+pad))
         roi = np.ascontiguousarray(frame[y0:y1, x0:x1, :3])
         template = self._scaled(scale)
         th, tw = template.shape[:2]
@@ -464,6 +478,8 @@ class ActualSpecialKiboDetector:
             if correlation < .65:
                 continue
             px, py = x+x0+tw/2+scale, y+y0+th/2-scale
+            if candidate is not None and math.dist((px, py), candidate) > 12 * scale:
+                continue
             dx, dy = px-cx, py-cy
             radial = math.hypot(dx, dy)
             if radial > radius + 5*scale:
@@ -488,7 +504,7 @@ class ActualSpecialKiboDetector:
             # The tiny patch is a sentinel, not class identity. Never let a
             # clear enclosing egg shell or white puzzle rabbit become SPECIAL.
             # Ambiguous/partly obscured purple stays eligible (recall priority).
-            if can_exclude_special_minimap(frame, (px, py), world_visible=world_visible):
+            if can_exclude_special_minimap(frame, (px, py), world_visible=True):
                 continue
             edge = minimap_icon_edge_clamped((dx, dy), scale=scale)
             confidence = float((1-error) * max(0, correlation) * np.mean(valid))

@@ -367,7 +367,8 @@ class TestV81SmoothFrameMiss(unittest.TestCase):
         from src.tasks.onetime.special_kibo_scan_task import SpecialKiboScanTask
 
         task = object.__new__(SpecialKiboScanTask)
-        task._flight = SimpleNamespace(release_all=Mock(return_value=True), _held_keys=set())
+        task.enabled = True
+        task._flight = SimpleNamespace(release_all=Mock(return_value=True), _held_keys=set(), interruption_reason=None)
         task._special_motion = None
         task._special_flush = Mock()
         task._patrol_close_wasd_b = Mock(return_value=True)

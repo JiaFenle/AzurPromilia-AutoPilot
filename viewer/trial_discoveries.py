@@ -76,7 +76,12 @@ def _map_matches(row, report, names, run_id):
 
 
 def _image_path(root, run_id, kind, row):
-    if kind == 'special':
+    if kind == 'minimap':
+        reference = row.get('image')
+        if not isinstance(reference, str) or not re.fullmatch(r'minimap_\d{6}\.png', reference):
+            raise ValueError('复检原图引用无效')
+        relative = Path('minimap_review') / reference
+    elif kind == 'special':
         images = row.get('images') if isinstance(row.get('images'), dict) else {}
         reference = images.get('minimap') or images.get('world')
         if not isinstance(reference, str):
@@ -170,6 +175,8 @@ def _image_id(mid, run_id, kind, index, row):
         keys = ('frame_id', 'captured_at', 'observation_time', 'route_id', 'epoch', 'evidence')
     elif kind == 'special':
         keys = ('id', 'first_seen', 'image_timestamp', 'images')
+    elif kind == 'minimap':
+        keys = ('frame_id', 'route_id', 'captured_at', 'image')
     else:
         keys = ('id', 'first_seen', 'image_timestamp', 'image')
     binding = [mid, run_id, kind, index, row.get('run_id'), row.get('map_id'), *[row.get(k) for k in keys]]
@@ -314,7 +321,7 @@ def trial_discoveries(root, cache, mid, names):
 
 def evidence_image(root, cache, mid, names, run_id, kind, source_id):
     """每次重验服务器引用；返回有界字节，避免FileResponse稍后再打开另一个文件。"""
-    if not _identifier(run_id) or kind not in ('trial', 'egg', 'special'):
+    if not _identifier(run_id) or kind not in ('trial', 'egg', 'special', 'minimap'):
         raise ValueError('证据来源无效')
     match = re.fullmatch(r'(0|[1-9][0-9]{0,6})-[0-9a-f]{24}', source_id)
     if match is None:
@@ -325,9 +332,10 @@ def evidence_image(root, cache, mid, names, run_id, kind, source_id):
     if not _run_matches(report, run_id):
         raise ValueError('会话来源不匹配')
     doc_rel = ('perception_trial/summary.json' if kind == 'trial'
+               else 'minimap_review/results.json' if kind == 'minimap'
                else 'special_icons/sightings.json' if kind == 'special'
                else 'eggs.json')
-    row_key = 'events' if kind == 'trial' else 'sightings' if kind == 'special' else 'eggs'
+    row_key = {'trial':'events', 'special':'sightings', 'minimap':'frames', 'egg':'eggs'}[kind]
     document = _read(root, cache, run / doc_rel)
     rows = document.get(row_key)
     if not isinstance(rows, list) or index >= len(rows):

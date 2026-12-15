@@ -34,9 +34,7 @@ class _DummyClock:
 def _make_journal(now_ts: float = 1700000000.0) -> DiscoveryJournal:
     j = object.__new__(DiscoveryJournal)
     j._shared_runtime = types.SimpleNamespace(
-        lock=threading.RLock(),
-        source_lock=threading.Lock(),
-        range_sources=OrderedDict(),
+        lock=threading.RLock(), source_lock=threading.Lock(),
         sources={
             now_ts: {
                 'frame_id': 24703,
@@ -116,6 +114,9 @@ def test_same_frame_dual_egg_buoys_keep_two_records():
         'edge_clamped': False,
         'bearing_track': [{'t': now_ts - 0.2, 'apparent_m': 40.0, 'edge_clamped': False}],
     })
+    # dev 仅保留小地图已发现的蛋。两个独立观测都要保留同帧互斥键。
+    j.eggs.append(dict(j.eggs[0], id='egg_0002', edge_clamped=True,
+                       bearing_track=[dict(t=now_ts-.2, apparent_m=60., edge_clamped=True)]))
     readings = [
         types.SimpleNamespace(category='egg', icon_center=(320.0, 500.0), text_box=(305, 520, 30, 14), text='75m', distance_m=75, confidence=0.91),
         types.SimpleNamespace(category='egg', icon_center=(710.0, 620.0), text_box=(695, 640, 30, 14), text='42m', distance_m=42, confidence=0.94),
@@ -126,7 +127,9 @@ def test_same_frame_dual_egg_buoys_keep_two_records():
         status='ok', icon_counts={'special': 0, 'egg': 2}, readings=readings,
     )
     j.accept_world_range(res)
-    assert len(j.eggs) == 1
+    assert {e['id'] for e in j.eggs} == {'egg_0001', 'egg_0002'}
+    assert all(24703 in e['co_frame_buoy_ids'] for e in j.eggs)
+    assert all(not e.get('world_3d_history') for e in j.eggs)
 
 
 def test_co_frame_dual_buoys_not_collapsed_by_regional_merge():
@@ -192,10 +195,29 @@ class WorldFallbackTests(unittest.TestCase):
         self.assertTrue(all(item['raw_record']['player_pose'] for item in result['sightings']))
 
     def test_egg_fallback_replay_stays_unconfirmed(self):
+        from src.map.special_kibo_sightings import egg_category_confirmed
         self.observe('egg')
         self.observe('egg')
         self.observe('egg', 1., 24704)
-        self.assertEqual(len(self.journal.eggs), 0)
+        self.assertEqual(self.journal.eggs, [])
+        # 已有历史档案也不能由重复读数变成已确认的蛋。
+        self.assertFalse(egg_category_confirmed(dict(source='world_marker_fallback',
+                                                   observations=2, ocr_distance_m=80)))
+
+    def test_pending_dual_review_is_requested_once_per_distinct_world_marker(self):
+        requests = []
+        def request(row):
+            row['first_review'] = dict(status='pending')
+            requests.append(row['id'])
+        self.journal.sightings.require_first_review = True
+        self.journal.sightings.request_first_review = request
+        self.observe('special')
+        self.observe('special', 1., 24704)
+        rows = self.journal.sightings.records
+        self.assertEqual(requests, ['world_sp_0001','world_sp_0002'])
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row['first_review']['status'] == 'pending' for row in rows))
+        self.assertTrue(all(row['observations'] == 2 for row in rows))
 
     def test_fallback_does_not_cross_route_or_refresh(self):
         self.wall = kibo_cycle_start(self.wall) - .5

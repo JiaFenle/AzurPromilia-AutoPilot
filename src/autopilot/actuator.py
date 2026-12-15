@@ -192,19 +192,18 @@ class Actuator:
         self.flight.release_all()
 
     def brake(self, *, seconds=None) -> bool:
-        """松 W 后短间隔点按 W 刹停（避免点 S 导致人物转身偏移箭头）；守卫不新鲜时只松键滑行。"""
+        """松 W 后点按 S 解除自动前进。守卫不新鲜时只松键滑行。"""
         duration = self.brake_seconds if seconds is None else seconds
         if type(duration) not in (int,float) or not math.isfinite(duration) or not .05 <= duration <= .3:
             raise ActuatorError('刹车点按时长无效')
         self.flight.release_all()
-        self.clock.sleep(0.10)
+        self.clock.sleep(0.06)
         if not (self.input_allowed(self.task) and self.strict()):
             self.stats["brakes_skipped"] += 1
             return False
-        pulse = self.flight.cardinal_pulse("W", duration, max_wall_seconds=0.5,
+        pulse = self.flight.cardinal_pulse("S", duration, max_wall_seconds=0.5,
                                            screen_guard=self.guard)
-        if pulse is None:
-            self._soft_reset_cancel()
+        if pulse is None or not pulse.release_confirmed or pulse.interruption_reason:
             self.stats["brakes_skipped"] += 1
             return False
         self.stats["brakes"] += 1

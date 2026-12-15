@@ -7,6 +7,15 @@ import os
 from pathlib import Path
 import tempfile
 
+# 仅随包导航图可以使用 APGR 格式，不放宽下载资源的路径规则。
+_BUNDLED_NAV_GRAPHS = frozenset(
+    f'assets/map/nav_exp/nav_graph_{map_id}.apgr' for map_id in (100, 101, 200)
+)
+_USER_MAPS = frozenset(
+    f'assets/map/{mid}{suffix}' for mid in ('felis', 'sprout_valley') for suffix in ('.png', '_display.png')
+)
+
+
 def ensure_builtin_resources(root, resources):
     root, resources = Path(root).resolve(), Path(resources).resolve()
     if not (resources / 'builtin-resource-manifest.json').is_file():
@@ -27,7 +36,8 @@ def ensure_builtin_resources(root, resources):
         if not isinstance(entry, dict) or not isinstance(entry.get('path'), str):
             raise ValueError('内置资源条目无效')
         name = entry['path']
-        if not install_path(name) or name in {f'assets/map/{mid}{suffix}' for mid in ('felis', 'sprout_valley') for suffix in ('.png', '_display.png')}:
+        if (name in _USER_MAPS or not install_path(name)
+                or (Path(name).suffix.lower() == '.apgr' and name not in _BUNDLED_NAV_GRAPHS)):
             raise ValueError('非通用资源不能自动部署')
         if name.casefold() in seen:
             raise ValueError('内置资源目标重复')

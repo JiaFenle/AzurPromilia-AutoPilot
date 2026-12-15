@@ -33,6 +33,39 @@ class DiscoveryEvidenceContracts(unittest.TestCase):
         self.assertEqual(source['json_pointer'],'/sightings/0/classification')
         self.assertIsNone(source['sidecar'])
 
+    def test_today_groups_only_contain_today_members_including_repeat_sites(self):
+        from viewer.data import kibo_cycle_start
+        base = self.root/'checkpoints/short_full_patrol/g11-island-0'
+        egg = json.loads((base/'eggs.json').read_bytes())['eggs'][0]
+        cycle = kibo_cycle_start(egg['last_seen']) + 86400
+        # 新版蛋坐标要求位姿已验证且误差已知，历史和当日的同址点都要能参与分组。
+        for i in (-1, 1, 2):
+            record = {**egg, 'first_seen': cycle+i, 'last_seen': cycle+i, 'observations': 3,
+                      'player_pose_verified': True, 'pose_error': 0,
+                      'fixed_site_binding': {'status':'associated', 'site_id':'repeat-site',
+                                             'total_candidates':1, 'catalog_position':[31,20]}}
+            folder = 'checkpoints/short_full_patrol/' + ('previous-day' if i < 0 else f'today-{i}')
+            write_json(self.root, folder+'/eggs.json', {'map_id':'island','eggs':[record]})
+            write_json(self.root, folder+'/special_icons/sightings.json', {'map_id':'island',
+                'sightings':[{**record, 'classification':'special'}]})
+        app, runtime = create_ui_app(self.root, token='day', readonly=True, static_dir=self.root/'no-build')
+        self.addCleanup(runtime.shutdown)
+        with TestClient(app, base_url='http://127.0.0.1') as client:
+            for kind in ('eggs','sightings'):
+                url = '/api/maps/island/' + kind
+                def read(suffix):
+                    return client.get(url+suffix).json()['data']
+                before = read('')
+                self.assertIn('previous-day', {m['run_id'] for g in before['groups'] for m in g['members']})
+                day = read(f'?cycle={cycle}')
+                self.assertEqual(len(day['groups']), 1)
+                group = day['groups'][0]
+                self.assertEqual({m['run_id'] for m in group['members']}, {'today-1','today-2'})
+                self.assertEqual(group['observations'], 6)
+                self.assertEqual(group['cycle_start'], cycle)
+                self.assertEqual(read(f'?cycle={cycle+86400}')['groups'], [])
+                self.assertEqual(read('')['groups'], before['groups'])
+
     def test_unknown_sidecar_retains_evidence_but_does_not_override(self):
         record=self.record('g13-peer')
         self.assertEqual(record['classification'],'special')

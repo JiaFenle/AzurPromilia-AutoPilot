@@ -815,8 +815,8 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
   // 与航线库共用缓存：保存回执即为新版本，不等待下一轮 viewer 聚合刷新。
   const savedStore = useRoutes(geometry.id).data?.route_store
   const schema = useConfigSchema()
-  const sightings = useSightings(geometry.id)
-  const eggs = useEggs(geometry.id)
+  const sightings = useSightings(geometry.id, true)
+  const eggs = useEggs(geometry.id, true)
   const discoveryReviews = useDiscoveryReviews(geometry.id)
   const setDiscoveryReview = useSetDiscoveryReview(geometry.id)
   const setDiscoveryReviewRef = useRef(setDiscoveryReview)
@@ -1919,7 +1919,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
 
         const evId = item.evidence_image?.status === 'available' ? item.evidence_image.id : null
         const evRunId = item.evidence_run_id ?? item.run_id
-        const evKind: 'egg' | 'special' = item.evidence_image_kind ?? (key === 'eggs' ? 'egg' : 'special')
+        const evKind = item.evidence_image_kind ?? (key === 'eggs' ? 'egg' : 'special')
         let imgSlot: HTMLDivElement | null = null
         let loadedEv = false
         if (evId && evRunId) {
@@ -1962,7 +1962,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
               }
               return
             }
-            useUi.getState().selectDiscovery(`${key}:${item.group_id ?? item.ref}`, { expand: false })
+            useUi.getState().selectDiscovery(`${key}:${item.group_id ?? item.ref}`, { expand: false, scope: 'today' })
           })
           .on('contextmenu', (event: L.LeafletMouseEvent) => {
             L.DomEvent.preventDefault(event.originalEvent)

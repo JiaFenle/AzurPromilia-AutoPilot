@@ -180,10 +180,16 @@ class AASessionTests(unittest.TestCase):
 
     def test_revoked_draft_cannot_consume_special_notification(self):
         notice = dict(run_id='run-test', map_id='map-a', frame_id=1, fixed_site_id='site')
+        self.journal._world_buoy_fallback_buf = [dict(count=1)]
+        self.journal._suspected_special_buf = [dict(emitted=False)]
         draft = self.session._view(self.journal)
+        draft._world_buoy_fallback_buf[0]['count'] += 1
+        draft._suspected_special_buf[0]['emitted'] = True
         self.assertTrue(draft._special_notices.accept(notice, 100., 1.))
         self.journal._shared_runtime.epoch += 1
         self.assertFalse(self.session._commit_capture(self.journal, draft))
+        self.assertEqual(self.journal._world_buoy_fallback_buf[0]['count'], 1)
+        self.assertFalse(self.journal._suspected_special_buf[0]['emitted'])
         accepted = self.session._view(self.journal)
         self.assertTrue(accepted._special_notices.accept(dict(notice, frame_id=2), 101., 1.))
         self.assertTrue(self.session._commit_capture(self.journal, accepted))

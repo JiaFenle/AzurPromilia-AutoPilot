@@ -219,6 +219,13 @@ export const api = {
   restartApp: () => post<{ ok: boolean; restarting?: boolean; message?: string }>('/api/app/restart'),
   health: () => get<HealthStatus>('/api/health'),
   snapshot: () => get<{ snapshot: Snapshot }>('/api/snapshot').then((r) => r.snapshot),
+  patrolToday: () => request<{
+    map_id: string
+    route_status: Record<string, 'complete' | 'failed'>
+    day: string
+    token: string
+    routes: { id: string; name: string; map_name: string; failed: boolean; selected: boolean }[]
+  }>('/api/patrol/retry-today', { cache: 'no-store' }),
   command: (command: EngineCommand) => {
     const { action, ...body } = typeof command === 'string' ? { action: command } : command
     return post<{ ok: boolean; snapshot: Snapshot; error?: string }>(`/api/engine/${action}`, body)
@@ -251,7 +258,7 @@ export const api = {
     get<{ state: ViewerState }>(`/api/maps/${mid}/viewer${run ? `?run=${encodeURIComponent(run)}` : ''}`).then(
       (r) => r.state,
     ),
-  sightings: (mid: string) => get<{ data: DiscoveryData }>(`/api/maps/${mid}/sightings`).then((r) => r.data),
+  sightings: (mid: string, cycle?: number) => get<{ data: DiscoveryData }>(`/api/maps/${mid}/sightings${cycle === undefined ? '' : `?cycle=${cycle}`}`).then((r) => r.data),
   officialPoints: (mid: string) =>
     get<{
       data: {
@@ -285,7 +292,9 @@ export const api = {
   trialDiscoveries: (mid: string) =>
     request<{ data: TrialDiscoveries }>(`/api/maps/${encodeURIComponent(mid)}/trial-discoveries`, { cache: 'no-store' })
       .then((result) => result.data),
-  discoveryImage: async (mid: string, runId: string, kind: 'trial' | 'egg' | 'special', sourceId: string, signal?: AbortSignal) => {
+  replayMinimaps: (mid: string, runId: string) =>
+    post<{ data: { reviewed: number; saved: number } }>(`/api/maps/${encodeURIComponent(mid)}/minimap-review/${encodeURIComponent(runId)}`).then((r) => r.data),
+  discoveryImage: async (mid: string, runId: string, kind: 'trial' | 'egg' | 'special' | 'minimap', sourceId: string, signal?: AbortSignal) => {
     const path = `/api/maps/${encodeURIComponent(mid)}/discovery-images/${encodeURIComponent(runId)}/${kind}/${encodeURIComponent(sourceId)}`
     const response = await fetch(path, { headers: { 'X-Kibo-Token': token }, cache: 'no-store', signal })
     if (!response.ok) throw new ApiError(response.status, '此来源图片缺失、已变化或不可读取')
@@ -304,7 +313,7 @@ export const api = {
       throw new ApiError(response.status, '图标格式或大小不符')
     return blob
   },
-  eggs: (mid: string) => get<{ data: DiscoveryData }>(`/api/maps/${mid}/eggs`).then((r) => r.data),
+  eggs: (mid: string, cycle?: number) => get<{ data: DiscoveryData }>(`/api/maps/${mid}/eggs${cycle === undefined ? '' : `?cycle=${cycle}`}`).then((r) => r.data),
   eggThiefCandidates: (mid: string, includeSuspected: boolean, signal?: AbortSignal) =>
     request<EggThiefCandidates>(`/api/maps/${encodeURIComponent(mid)}/egg-thief/candidates?include_suspected=${includeSuspected}`, { signal, cache: 'no-store' }),
   eggThiefPreview: (mid: string, targetIds: string[], includeSuspected: boolean) =>

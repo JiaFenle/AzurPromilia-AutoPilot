@@ -513,7 +513,13 @@ class EngineRuntime:
             if self._patrol_loop is loop:
                 self._patrol_loop = None
 
-    def start(self, *, patrol_loop=None, guard=None, perception_snapshot=None, recovery=None, recorded_follow=None, egg_thief=None):
+    def start(self, *, patrol_loop=None, guard=None, perception_snapshot=None, recovery=None, recorded_follow=None,
+              egg_thief=None, today_plan=None):
+        if today_plan is not None:
+            from src.map.patrol_today import retry_queue
+            if (not callable(guard) or any(v is not None for v in (patrol_loop, recovery, recorded_follow, egg_thief))):
+                raise ValueError('今日重试不能与其他启动方式混用')
+            retry_queue(today_plan)
         if egg_thief is not None:
             from src.map.egg_thief_plan import SUPPORTED_MAPS
             if (recovery is not None or recorded_follow is not None or not callable(guard)
@@ -533,10 +539,11 @@ class EngineRuntime:
             if not current():
                 return False
             return self._start_after_observation(patrol_loop=patrol_loop, guard=current, perception_snapshot=perception_snapshot,
-                                                 recovery=recovery, recorded_follow=recorded_follow, egg_thief=egg_thief)
+                                                 recovery=recovery, recorded_follow=recorded_follow, egg_thief=egg_thief,
+                                                 today_plan=today_plan)
 
     def _start_after_observation(self, *, patrol_loop=None, guard=None, perception_snapshot=None, recovery=None, recorded_follow=None,
-                                 egg_thief=None):
+                                 egg_thief=None, today_plan=None):
         """先登记准备状态，再锁外验证感知选择；模型初始化留给 task.run。"""
         with self._lock:
             if self._shutting_down:
@@ -557,6 +564,8 @@ class EngineRuntime:
                 raise RuntimeError('任务正在准备启动，请等待完成或先停止')
             if recovery is not None and self._recovery_pending()[:1] != (recovery.candidate,):
                 raise ValueError('上次失败航线的恢复机会已失效')
+            if today_plan is not None and (self.task.enabled or self.task.paused or getattr(self.runner, 'stopping', False)):
+                raise ValueError('请先结束当前巡航')
             if recorded_follow is not None and (self.task.enabled or self.task.paused):
                 raise ValueError('录制跟飞只能在任务停止后开始，不能继续已暂停的巡航')
             if egg_thief is not None and (self.task.enabled or self.task.paused or getattr(self.runner, 'stopping', False)):
@@ -572,7 +581,7 @@ class EngineRuntime:
             task, runner = self.task, self.runner
             resuming = bool(task.enabled and task.paused)
             cfg = getattr(task, 'config', {})
-            shutdown_enabled = (not resuming and egg_thief is None and recorded_follow is None
+            shutdown_enabled = (not resuming and today_plan is None and egg_thief is None and recorded_follow is None
                                 and recovery is None and cfg.get('循环完成后自动关机') is True
                                 and cfg.get('运行模式') == '全地图巡航'
                                 and cfg.get('扫描方式') in ('航点位巡航', '航线巡航'))
@@ -648,7 +657,7 @@ class EngineRuntime:
                     if egg_thief is not None and (task.enabled or task.paused or getattr(runner, 'stopping', False)):
                         raise ValueError('请先停止当前任务，再启动偷蛋')
                     if task.enabled and task.paused:
-                        if recovery is None and recorded_follow is None and runner.resume():
+                        if today_plan is None and recovery is None and recorded_follow is None and runner.resume():
                             self._running_since = time.monotonic()
                         return
                     if task.enabled or resuming:
@@ -669,6 +678,7 @@ class EngineRuntime:
                         task._patrol_recovery_launch = recovery
                         task._patrol_recovery_guard = self.start_guard()
                         # 只在任务接管前交付，排队/被取消的请求不能污染下一次普通巡航。
+                        task._patrol_today_once = deepcopy(today_plan)
                         task._recorded_follow_once = recorded_follow
                         task._egg_thief_once = egg_thief
                         task._forced_patrol_round = patrol_loop is not None
@@ -680,6 +690,7 @@ class EngineRuntime:
                         handed_off = True
                     finally:
                         if not started:
+                            task._patrol_today_once = None
                             task._recorded_follow_once = None
                             task._egg_thief_once = None
                             task._patrol_recovery_launch = None

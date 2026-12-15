@@ -2458,8 +2458,9 @@ export function Terrain3DPage() {
   const routesQuery = useRoutes(mapId)
   const reportsQuery = useReports(mapId)
   const viewerQuery = useViewer(mapId, selectedRunId)
-  const sightingsQuery = useSightings(mapId)
-  const eggsQuery = useEggs(mapId)
+  const [showAllToday, setShowAllToday] = useState(true)
+  const sightingsQuery = useSightings(mapId, showAllToday)
+  const eggsQuery = useEggs(mapId, showAllToday)
   const officialPointsQuery = useOfficialPoints(mapId, true)
   const quickScanItem = useConfigItem('快速扫描刷新')
   const quickScanOn = quickScanItem?.value === true
@@ -2817,7 +2818,6 @@ export function Terrain3DPage() {
 
   // 飞行复现几何诊断数据：2D 交会射线、±18° 方向扇区、3D 浮标射线与确认/疑似点
   const refreshCycle = cycleStart()
-  const [showAllToday, setShowAllToday] = useState(true)
   const diagnostics: ReplayDiagnostics = useMemo(() => {
     const empty: ReplayDiagnostics = { rays2D: [], rays3D: [], points: [] }
     if (!mesh) return empty

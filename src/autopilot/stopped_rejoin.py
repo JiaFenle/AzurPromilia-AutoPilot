@@ -52,7 +52,7 @@ def rejoin_route(plan, progress, old_owner, observer, base, latest, *, phase, ne
                   origin_distance_m=progress.distance/units, searches=0, turns=[])
     # 距离窗在松键时冻结；留足松键后刹停滑行余量（+12m），避免高速巡航松键滑出 5m 就误判越窗而开大地图。
     reach = max(18.*units,18.*units*max(0.,released_at-base.stamp)+base.sigma+14.*units)
-    lower = max(0.,progress.distance-2.*units)
+    lower = max(0., progress.distance-2.*units, getattr(plan, 'minimum_resume_distance', 0.))
     target = plan.distance_at(plan.walk.until)
     upper = min(target,progress.distance+reach)
     if next_action < len(plan.vertical):
@@ -155,14 +155,20 @@ def rejoin_route(plan, progress, old_owner, observer, base, latest, *, phase, ne
         row = record['brake'] = dict(state='preparing',captured_at=fix.stamp,frame_seq=fix.frame_seq)
         record.setdefault('brakes',[]).append(row)
         at = clock()
-        wait(0.04)
-        at = clock()
-        send(active,Edge(0.,'down','W',until=.12),at,row,lambda:fresh(fix) and not active.held)
-        end = at+.12
-        wait(max(0.,end-clock()))
-        active.check()
-        up = {}
-        active.release_receipt('W',up,end)
+        if ready_without_w:
+            # 普通巡航的长按前进会锁定。用另一方向解除，不能再派发一次前进。
+            row['key'] = 'S'
+            send(active, Edge(0., 'down', 'S', until=.10), at, row, lambda: fresh(fix) and not active.held)
+            up = active.releases.get('S', {})
+        else:
+            wait(0.04)
+            at = clock()
+            send(active,Edge(0.,'down','W',until=.12),at,row,lambda:fresh(fix) and not active.held)
+            end = at+.12
+            wait(max(0.,end-clock()))
+            active.check()
+            up = {}
+            active.release_receipt('W',up,end)
         require(up.get('state')=='sent', '接回刹车未确认松开')
         row.update(state='released',release_at=up['send_at'],release_receipt_at=up['receipt_at'])
         after_input = up['receipt_at']

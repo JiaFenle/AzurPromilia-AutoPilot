@@ -14,7 +14,7 @@ export function extractOverlayFromRecord(
   record: Discovery | null | undefined,
   kind: 'trial' | 'egg' | 'special' | 'sightings' | 'eggs',
 ): EvidenceOverlay | null {
-  if (!record) return null
+  if (!record || record.evidence_image_kind === 'minimap') return null
   const raw = (record.raw_record ?? {}) as Record<string, unknown>
   const geo = (raw.minimap_geometry ?? null) as Record<string, unknown> | null
   let box: [number, number, number, number] | null = null
@@ -60,7 +60,7 @@ const toneBorder: Record<'red' | 'orange' | 'yellow', string> = {
 export function EvidenceImage({ mid, runId, kind, image, caption, compact = false, overlay = null }: {
   mid: string
   runId: string
-  kind: 'trial' | 'egg' | 'special'
+  kind: 'trial' | 'egg' | 'special' | 'minimap'
   image?: DiscoveryImage
   caption?: string
   compact?: boolean

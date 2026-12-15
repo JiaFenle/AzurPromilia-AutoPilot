@@ -232,7 +232,7 @@ export interface PatrolStartWrite {
 }
 
 /** 只归一化本次已明确请求的写入；不以新的token覆盖初始上下文。 */
-export function patrolStartState(context: PatrolStartContext, ownWrites: Record<string, PatrolStartWrite> = {}) {
+export function patrolStartState(context: PatrolStartContext, ownWrites: Record<string, PatrolStartWrite> = {}, retryToday = false) {
   const { snapshot, connected, mapId, schema, health, maps, routes, gates } = context
   const items = schema.data?.categories?.flatMap((category) => category.items) ?? []
   const item = (key: string) => items.find((entry) => entry.key === key)
@@ -295,7 +295,7 @@ export function patrolStartState(context: PatrolStartContext, ownWrites: Record<
         return '录制跟飞只支持全地图的航点位巡航模式，请先切换为航线巡航'
       if (item(PATROL_BACKGROUND_KEY)?.value === true) return '录制跟飞只支持前台，请关闭后台运行'
       if (follow?.problem) return follow.problem
-    } else if (selection.error) return selection.error
+    } else if (selection.error && !(retryToday && selection.error === '请先勾选至少一条航线')) return selection.error
     const navigationProblem = patrolNavigationProblem(item(PATROL_STEER_KEY), item(PATROL_SCHEME_KEY), item(PATROL_LEGACY_KEY)?.value === true,
       { background: item(PATROL_BACKGROUND_KEY)?.value, twoStage: item(PATROL_TWO_STAGE_KEY)?.value,
         recovery: item(PATROL_RECOVERY_KEY)?.value, calibration })

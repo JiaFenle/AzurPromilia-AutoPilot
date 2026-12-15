@@ -75,10 +75,11 @@ from src.interaction.flight import TAKEOFF_DOUBLE_PRESS, TAKEOFF_HOLD, FlightCon
 from src.map.map_data import MapDataError, MapRegistry
 from src.map.bigmap_registrar import BigMapRegistrar
 from src.map.planner import PlanError, plan_cruise
-from src.map.patrol_routes import LANDING_SECONDS_MAX, consume_departure, effective_altitude_mode, plan_authored_departure
+from src.map.patrol_routes import LANDING_SECONDS_MAX, consume_departure, departure_count, effective_altitude_mode, plan_authored_departure
 from src.map.patrol_recovery import (Candidate, ESC_RECOVERY_KEY, ESC_BYPASS_KEY, PatrolDepartureError, PatrolLandingError,
                                      PatrolObservationError, POLICY_KEY, POLICY_LABELS, Policy, RouteExecutionFailure,
-                                     policy_for, policy_steps)
+                                     DEFAULT_ROUTE_RETRIES, MAX_ROUTE_RETRIES, RETRY_LIMIT_KEY,
+                                     policy_for, policy_steps, route_retry_limit)
 from src.autopilot import (BACKGROUND_CONFIG_KEY, CAMERA_COURSE_CONFIG_KEY, HUD_CONFIG_KEY,
                            LEGACY_SCHEME_CONFIG_KEY, MAP_EXPLORATION_CONFIG_KEY, PIVOT_TAP_SCALE_CONFIG_KEY,
                            RECOVERY_CONFIG_KEY, SCHEME_A, SCHEME_AA, SCHEME_DEFAULT, SCHEME_LEGACY, SCHEME_RESERVED,
@@ -372,7 +373,7 @@ class SpecialKiboScanTask(BaseGameTask):
         self.name = "特殊奇波扫描"
         self.description = self.tr(
             "全地图巡航：按航线库 ID 顺序逐条巡航已存航线（可在地图工作台编辑）；"
-            "无已存航线时退回短程规划；单条航线失败即停。"
+            "无已存航线时退回短程规划。默认从起点重试失败航线，次数用尽后继续下一条。"
         )
         self.description += self.tr("录制模式：保守巡航（最多 5 站、10 分钟），"
                                  "运行报告可在地图工作台『从报告载入』为航线草稿。"
@@ -480,6 +481,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "巡航航线": [],
             "巡航循环次数": 1,
             "循环完成后自动关机": False,
+            "小地图留图间距(米)": 50,
             DAILY_CLAIM_HOUR_KEY: f"{DAILY_CLAIM_DEFAULT_HOUR}点",
             "_全图巡航时长上限(秒)": 7200,
             "急停热键": "",
@@ -494,13 +496,15 @@ class SpecialKiboScanTask(BaseGameTask):
             "按键_星决技": "r",
             "按键_奇波技能": "q",
             "按键_冲刺": "shift",
-            POLICY_KEY: '',  # 空值只用于兼容旧保存；没有旧选择时默认按「失败原地接回 → 再失败跳过本线」执行。
+            POLICY_KEY: '',
+            RETRY_LIMIT_KEY: DEFAULT_ROUTE_RETRIES,
             ESC_RECOVERY_KEY: False,
             ESC_BYPASS_KEY: False,
             '看门狗自恢复次数': 4,
             "小地图朝向算法": "legacy",
         }
         self.config_description = {
+            "小地图留图间距(米)": "每段起点及累计移动指定距离后保存当前小地图原图和玩家坐标，巡航结束后逐图复检特殊奇波和奇波蛋。",
             GAME_LANGUAGE_KEY: "选择游戏客户端语言。繁体中文时，OCR 结果会先转成简体再匹配界面与地名，无需改动其他设置；命令行 --game-locale 优先于此处。",
             DAILY_CLAIM_HOUR_KEY: "按本机电脑时间整点前后 5 分钟内自动点击月卡/每日领取弹窗（默认 4点，即本机 03:55–04:05）；不同地区或区服可直接改为对应本机整点。",
             "3D地形防触底抬升": "巡航期间根据 3D 地形高度预判贴地时自动边飞边抬升；默认关闭，避免经过山洞或贴地低空航段时被误抬升。",
@@ -603,7 +607,8 @@ class SpecialKiboScanTask(BaseGameTask):
             "按键_星决技": "角色星决技 / 大招按键（默认 R）。",
             "按键_奇波技能": "奇波技能按键（默认 Q）。",
             "按键_冲刺": "陆行与飞行冲刺按键（默认 Shift）。",
-            POLICY_KEY: '仅对停稳且输入释放已确认的航线取证失败生效。前两项停止后手动继续；近场接回未获安全验证时改走起点传送。第三项先执行剩余计划，失败项不记完成。',
+            POLICY_KEY: '路径移动失败时，默认回到起点重试，次数用尽后跳过本线。手动停止或未确认松键时停止巡航。',
+            RETRY_LIMIT_KEY: '起点重跑策略下每条航线每轮单独计数，不含首次执行。默认 2 次，设为 0 则不重试。',
             ESC_BYPASS_KEY: '实验性功能。Esc 校验未通过时仍按原传送故障策略处理。',
             ESC_RECOVERY_KEY: '已保存航线遇到部分传送故障时，确认 Esc 菜单开关正常后才允许重试或跳过本线。',
             "小地图朝向算法": '选择现有朝向识别、实验识别或仅记录差异的影子对照。',
@@ -630,6 +635,7 @@ class SpecialKiboScanTask(BaseGameTask):
             PIVOT_TAP_SCALE_CONFIG_KEY: {"type": "float", "min": 0.60, "max": 1.60, "step": 0.05},
             POLICY_KEY: {'type': 'drop_down', 'options': list(POLICY_LABELS), 'option_labels': POLICY_LABELS},
             ESC_RECOVERY_KEY: {'type': 'bool'},
+            RETRY_LIMIT_KEY: {'type': 'int', 'min': 0, 'max': MAX_ROUTE_RETRIES, 'step': 1},
             ESC_BYPASS_KEY: {'type': 'bool'},
             '看门狗自恢复次数': {'type': 'int', 'min': 0, 'max': 10},
             "小地图朝向算法": {"type": "drop_down", "options": ["legacy", "experimental", "shadow"]},
@@ -686,6 +692,7 @@ class SpecialKiboScanTask(BaseGameTask):
             '_起飞方式已确认': {"hidden": True},
             "巡航航线": {"type": "multi_selection", "options": route_options or ["（航线库为空）"]},
             "巡航循环次数": {"min": 0, "max": 999, "step": 1},
+            "小地图留图间距(米)": {"min": 1, "max": 10000, "step": 1},
             DAILY_CLAIM_HOUR_KEY: {"type": "drop_down", "options": list(DAILY_CLAIM_HOUR_OPTIONS)},
             "急停热键": {"type": "hotkey"},
             "启动热键": {"type": "hotkey"},
@@ -968,6 +975,10 @@ class SpecialKiboScanTask(BaseGameTask):
                 self._perception_preparing = False
 
     def _perception_reset(self, reason):
+        review = getattr(self, '_minimap_review', None)
+        if review is not None and reason in ('teleport', 'map_switch', 'route_changed', 'route_or_map_changed',
+                                              'localization_reset', 'paused_or_stopped'):
+            review.reset_segment(time.perf_counter())
         journal = getattr(self, '_discoveries', None)
         if journal is not None:
             journal.reset_shared_icon_tracking(reason)
@@ -1325,6 +1336,8 @@ class SpecialKiboScanTask(BaseGameTask):
         self._minimap_no_confirm_logged = False
 
     def run(self):
+        today_plan = getattr(self, '_patrol_today_once', None)
+        self._patrol_today_once = None
         egg_thief = getattr(self, '_egg_thief_once', None)
         self._egg_thief_once = None
         egg_handed_off = False
@@ -1345,6 +1358,8 @@ class SpecialKiboScanTask(BaseGameTask):
             mode = self.config.get("运行模式", "全地图巡航")
             if getattr(self, '_patrol_recovery_launch', None) is not None and mode != '全地图巡航':
                 raise NavigationError('巡航模式已变化，不能恢复')
+            if today_plan is not None and mode != '全地图巡航':
+                raise NavigationError('巡航模式已变化，取消今日重试')
             if mode == "录制模式":
                 self._run_short_patrol()
                 return
@@ -1357,7 +1372,16 @@ class SpecialKiboScanTask(BaseGameTask):
                 or self.config.get("扫描方式", "航点位巡航") not in ("航点位巡航", "航线巡航")
             )
             map_queue: list[tuple[str | None, str, list[str]]] = []
-            if not is_single_override and isinstance(multi_raw, dict):
+            if today_plan is not None:
+                from src.map.patrol_today import retry_queue
+                if is_single_override:
+                    raise NavigationError('请切换到普通航线巡航后重试')
+                try:
+                    map_queue = retry_queue(today_plan)
+                except ValueError as exc:
+                    raise NavigationError(str(exc)) from exc
+                self.log_info(f"今日重试共 {len(today_plan['routes'])} 条航线，仅运行一轮")
+            elif not is_single_override and isinstance(multi_raw, dict):
                 cur_map_name = str(self.config.get("地图") or "")
                 cur_routes = list(self.config.get("巡航航线") or [])
                 cur_mid = None
@@ -1375,7 +1399,7 @@ class SpecialKiboScanTask(BaseGameTask):
                         continue
                     map_queue.append((mid, target_name, [str(r) for r in rids if isinstance(r, str) and r]))
             raw_loop = 1 if getattr(self, "_forced_patrol_round", False) else self.config.get("巡航循环次数", 1)
-            if is_single_override or type(raw_loop) is bool:
+            if today_plan is not None or is_single_override or type(raw_loop) is bool:
                 loop_count = 1
             else:
                 try:
@@ -1386,7 +1410,7 @@ class SpecialKiboScanTask(BaseGameTask):
             is_multi_map = len(map_queue) >= 2
             is_looping = (loop_count == 0 or loop_count > 1) and not is_single_override
             orig_map = self.config.get("地图")
-            use_map_queue = is_multi_map or (len(map_queue) == 1 and map_queue[0][1] != orig_map)
+            use_map_queue = today_plan is not None or is_multi_map or (len(map_queue) == 1 and map_queue[0][1] != orig_map)
             orig_routes = list(self.config.get("巡航航线") or [])
             orig_mask = self.config.get("小地图图标遮挡掩膜", False)
             exp_prefs = self.config.get("_地图探索偏好")
@@ -1398,6 +1422,10 @@ class SpecialKiboScanTask(BaseGameTask):
             self._shiny_has_other_routes = False
             prev_round_started = time.perf_counter()
             first_map_id = map_queue[0][0] if map_queue else None
+            saved_config = self.config
+            if today_plan is not None:
+                # 原配置是写入即保存的 Config。即使进程在跨图时退出，也不能落盘临时列表。
+                self.config = dict(saved_config)
             try:
                 while True:
                     if self.exit_event.is_set() or not getattr(self, 'enabled', True) or getattr(self, '_shiny_stop_all', False):
@@ -1493,9 +1521,12 @@ class SpecialKiboScanTask(BaseGameTask):
                     if loop_count > 0 and round_num >= loop_count:
                         break
             finally:
-                self.config["地图"] = orig_map
-                self.config["巡航航线"] = orig_routes
-                self.config["小地图图标遮挡掩膜"] = orig_mask
+                if today_plan is not None:
+                    self.config = saved_config
+                else:
+                    self.config["地图"] = orig_map
+                    self.config["巡航航线"] = orig_routes
+                    self.config["小地图图标遮挡掩膜"] = orig_mask
                 self.info.pop("循环轮次", None)
         except NavigationError as exc:
             egg_failure = str(exc)
@@ -2239,10 +2270,6 @@ class SpecialKiboScanTask(BaseGameTask):
             pose_verified = False
         error = (getattr(self, '_special_pose_error', 0.)
                  if pose_error is None and trial is None and not shared else pose_error)
-        if trial is None and not shared:
-            journal.capture(frame, force=force, pose=pose, pose_error=error,
-                            pose_verified=pose_verified, frame_stamp=frame_stamp)
-            return
         if shared and source_context is None:
             source_context = self._special_frame_source(frame, frame_stamp)
             if frame_stamp is None:
@@ -2264,7 +2291,7 @@ class SpecialKiboScanTask(BaseGameTask):
                     journal.report[key]['diagnostics'] = {'status': 'source_context_mismatch'}
                 return
             frame_id = source_context.get('frame_id')
-        else:
+        elif trial is not None or shared:
             metadata = self.metadata_for_frame(frame)
             if metadata is not None:
                 frame_id = f'{self._first_out.name}:{metadata.sequence}'
@@ -2272,6 +2299,14 @@ class SpecialKiboScanTask(BaseGameTask):
                     frame_stamp = metadata.timestamp
                 elif metadata.timestamp != frame_stamp:
                     frame_id = None
+        review = getattr(self, '_minimap_review', None)
+        if review is not None and frame_stamp is not None and pose is not None:
+            review.capture(frame, pose=pose, stamp=frame_stamp, timestamp=time.time()-(time.perf_counter()-frame_stamp),
+                           route_id=route_id, frame_id=frame_id, verified=pose_verified, pose_error=error)
+        if trial is None and not shared:
+            journal.capture(frame, force=force, pose=pose, pose_error=error,
+                            pose_verified=pose_verified, frame_stamp=frame_stamp)
+            return
         if trial is None:
             journal.capture(frame, force=force, pose=pose, pose_error=error,
                 pose_verified=pose_verified, frame_stamp=frame_stamp, frame_id=frame_id,
@@ -2283,6 +2318,44 @@ class SpecialKiboScanTask(BaseGameTask):
         status = trial.diagnostics(full=False)
         self.info_set('发现识别', '试验蛋识别不可用' if status['status'] == 'unavailable'
                       else PERCEPTION_LABELS[trial.mode]+' · CPU开发候选')
+
+    def _review_first_sightings(self, *, clock=time, brake=False, nav=None, rescan=None):
+        journal = getattr(self, '_discoveries', None)
+        if rescan is None and getattr(getattr(journal, 'sightings', None), 'review_requested', False) is not True:
+            return
+        from src.map.first_sighting_review import cancel_auto_move, review_stationary
+        if brake:
+            cancel_auto_move(self, clock=clock)
+        trial = getattr(self, '_perception_trial', None)
+        if callable(getattr(trial, 'quiesce', None)) and not trial.quiesce(timeout=1.):
+            raise NavigationError('首次复检：后台发现识别未能暂停')
+        from src.map.review_motion import wait_for_rest, face_target, review_groups
+        motion = wait_for_rest(self, nav, clock=clock)
+        settled = clock.perf_counter()
+        with journal._shared_runtime.lock:
+            pending = [r for r in journal.sightings.records if r.get('first_review', {}).get('status') == 'pending']
+        for direction, group in review_groups(pending):
+            with face_target(self, nav, direction, clock=clock) as camera:
+                review_stationary(self, journal, clock=clock, records=group, motion=motion, camera=camera, nav=nav)
+        if rescan is not None:
+            from src.map.patrol_rescan import confirmed_near, target_row
+            from viewer.data import kibo_cycle_start
+            store = journal.sightings
+            target = target_row(rescan, motion['position'], store)
+            if rescan['cycle'] != kibo_cycle_start(clock.time()):
+                rescan['status'] = 'expired'
+            elif confirmed_near(store.records, rescan, store.units):
+                rescan['status'] = 'confirmed_on_approach'
+            elif target is None:
+                rescan['status'] = 'no_verified_viewpoint'
+                self.log_info('补扫到达后未能核实观测位置，不使用推算坐标确认目标')
+            else:
+                for direction, group in review_groups([target]):
+                    with face_target(self, nav, direction, clock=clock) as camera:
+                        review_stationary(self, journal, clock=clock, records=group, motion=motion,
+                                          camera=camera, nav=nav)
+        self._special_flush()
+        return settled
 
     def _special_flush(self):
         held = getattr(self._flight, "_held_keys", set())
@@ -3101,6 +3174,8 @@ class SpecialKiboScanTask(BaseGameTask):
         frame, _ = self._first_fresh_frame()
         if self._diagnostic_screen(frame) == "world":
             self._special_capture(frame, force=True)
+            if getattr(getattr(getattr(self, '_discoveries', None), 'sightings', None), 'review_requested', False) is True:
+                self._review_first_sightings(brake=True)
         self._special_flush()  # world evidence must survive the map transition
         self._first_transition("bigmap")
         self._perception_reset('map_calibration')
@@ -3442,7 +3517,7 @@ class SpecialKiboScanTask(BaseGameTask):
                 self.log_info(f"TP 小地图直定未命中，回退大地图兜底（{elapsed*1000:.0f}ms）")
                 return None
             sigma = float(fix.sigma)
-            if not math.isfinite(sigma) or sigma > 4.0 * self._patrol_units:
+            if not math.isfinite(sigma) or not 0 <= sigma <= 4.0 * self._patrol_units:
                 self.log_info(f"TP 小地图直定精度不足（sigma={sigma/max(1e-6,self._patrol_units):.1f}m），回退大地图兜底")
                 return None
             pt = Point(float(fix.position[0]), float(fix.position[1]))
@@ -3450,7 +3525,17 @@ class SpecialKiboScanTask(BaseGameTask):
             if dist_u + sigma > tp_max_landing_units:
                 self.log_info(f"TP 小地图直定偏离过大（{dist_u/max(1e-6,self._patrol_units):.1f}m），回退大地图兜底")
                 return None
+            from src.image.flight_pixel_detector import detect_flight_pixels
+            from src.map.tp_arrival import MinimapArrival
+            phase = detect_flight_pixels(frame).status
+            heading = self._patrol_arrival_heading
+            if (phase not in ('ground', 'airborne') or fix.captured_at != stamp
+                    or not 0 <= time.perf_counter() - stamp <= .75
+                    or not all(math.isfinite(v) for v in (pt.x, pt.y, heading))):
+                return None
             measurement = Measurement(pt, stamp, str(stamp), self._wasd_context, verified=True, source='minimap_tp_arrival')
+            registration = MinimapArrival(mid, (tx, ty), measurement.frame_id, stamp, stamp,
+                                          heading, 'air' if phase == 'airborne' else 'ground', None)
             self._first_report["observations"].append({
                 "label": "teleport_arrival", "measurement": asdict(measurement),
                 "uncertainty_world": sigma, "snapshot_count": 1, "source": "minimap_tp_arrival",
@@ -3467,6 +3552,7 @@ class SpecialKiboScanTask(BaseGameTask):
                 {"label": "teleport_arrival", "elapsed_seconds": elapsed, "movement_released": True, "source": "minimap"})
             self.log_info(f"TP 落地小地图直定成功（跳过大地图）：偏离 {dist_u/max(1e-6,self._patrol_units):.1f}m，"
                           f"耗时 {elapsed*1000:.0f}ms")
+            self._first_report['teleport']['minimap_registration'] = registration.to_dict()
             return measurement, sigma
         except Exception as exc:
             self.log_info(f"TP 小地图直定异常（{exc}），回退大地图兜底")
@@ -8475,6 +8561,35 @@ class SpecialKiboScanTask(BaseGameTask):
         publish('已确认游戏在前台，正在准备跟飞。')
         return route, plan
 
+    def _finish_minimap_review(self, report, *, routes=None, world=None):
+        review = getattr(self, '_minimap_review', None)
+        if review is None:
+            return []
+        self._minimap_review = None
+        try:
+            from src.image.actual_special_kibo import ActualSpecialKiboDetector
+            self.info_set('小地图复检', '正在读取巡航小地图原图')
+            detector = ActualSpecialKiboDetector(
+                self.storage_root / 'assets/map/special_kibo_core8_source.png', offline=True)
+            stats = report['minimap_review'] = review.finish(detector)
+            self.info_set('小地图复检', f"{stats['reviewed']}/{stats['saved']} 张完成")
+        except Exception as exc:
+            report['minimap_review'] = dict(error=str(exc))
+            self.log_info(f'巡航小地图复检失败：{exc}')
+            return []
+        if not routes or stats['special_frames'] < 2:
+            return []
+        from src.map.patrol_rescan import plan_rescans
+        frames = json.loads((review.directory/'results.json').read_bytes())['frames']
+        plans = plan_rescans(frames, self._discoveries.sightings, routes, world,
+                             self._first_out.name, time.time())
+        report['rescan_targets'] = [p['rescan'] for p in plans]
+        if plans:
+            review.resume_sampling()
+            self._minimap_review = review
+            self.log_info(f'小地图复检发现 {len(plans)} 个未确认的高置信目标，沿原航线返回补扫', notify=True)
+        return plans
+
     def _run_short_patrol(self, full_map=False):
         follow_request = getattr(self, '_recorded_follow_once', None)
         self._recorded_follow_once = None
@@ -8500,6 +8615,7 @@ class SpecialKiboScanTask(BaseGameTask):
         self._patrol_failure_evidence = None
         self._patrol_failure_following = False
         self._patrol_active_route_id = None
+        self._patrol_rescan = None
         self._patrol_resolution_required = True
         self._patrol_resolution_checked = False
         self._patrol_resolution_failure = None
@@ -8514,6 +8630,7 @@ class SpecialKiboScanTask(BaseGameTask):
                 and self._patrol_strategy_config()['strategy'] == CALIBRATION_STRATEGY_BIGMAP_ONLY):
             raise NavigationError('镜头转向需要小地图反馈；请选择混合或小地图校准')
         self._discoveries = None
+        self._minimap_review = None
         self._special_motion = None
         if hasattr(self, "_patrol_store"):
             del self._patrol_store
@@ -8667,6 +8784,7 @@ class SpecialKiboScanTask(BaseGameTask):
                 )
             sightings = SpecialKiboSightings(self._first_out / "special_icons",
                 map_id=self._patrol_map_id, units_per_meter=self._patrol_units,
+                require_first_review=True,
                 radius_m=self._patrol_minimap_radius_m,
                 candidates=list(self._patrol_catalog.points))
             self._discoveries = DiscoveryJournal(
@@ -8677,6 +8795,9 @@ class SpecialKiboScanTask(BaseGameTask):
                 radius_m=self._patrol_minimap_radius_m, report=report, log=self.log_info, ocr=self.ocr,
                 discover_m=world_map.minimap.discover_m, max_range_m=world_map.minimap.forget_m,
                 show_count=lambda count, path: self.info_set(self.tr("Special icon sightings"), f"{count} | {path}"))
+            from src.map.patrol_minimap_review import PatrolMinimapReview
+            self._minimap_review = PatrolMinimapReview(self._first_out, self._patrol_map_id,
+                self._patrol_units, self.config.get('小地图留图间距(米)', 50))
             if not self._diagnostic_images_enabled() and getattr(self._discoveries, "snapshots", None) is not None:
                 self._discoveries.snapshots.directory = None
             self._shared_icon_source_context = None
@@ -8821,6 +8942,9 @@ class SpecialKiboScanTask(BaseGameTask):
             last_fix = (origin, error)
             route_index = 0
             route_retries = {}
+            retry_limit = route_retry_limit(self.config)
+            report['task_config']['route_retry_limit'] = retry_limit
+            report['task_config']['route_failure_policy'] = policy.value
             route_rejoins = {}
             esc_departure_retries = set()
             rejoin_route_override = {}
@@ -8830,20 +8954,48 @@ class SpecialKiboScanTask(BaseGameTask):
             smooth_recovery_require_verified_tp = False
             farm_batch_round_started = time.perf_counter()
             farm_batch_rounds = 0
-            while route_index < len(multi_routes):
+            rescan_sources = {}
+            rescan_planned = False
+            while True:
+                if route_index >= len(multi_routes):
+                    if rescan_planned or not rescan_sources or deferred or local_failures:
+                        break
+                    self._patrol_budget()
+                    rescan_planned = True
+                    extra = self._finish_minimap_review(report, routes=rescan_sources, world=world_map)
+                    if not extra:
+                        break
+                    multi_routes = [*multi_routes, *extra]
+                    self._patrol_route_total = len(multi_routes)
                 self._clear_patrol_live_plan(clear_pulses=False)
                 report['current_target'] = None
                 if launch is not None or deferred:
                     self._patrol_no_refocus = True
                     self._patrol_check_retry_input()
+                elif smooth_recovery_require_verified_tp:
+                    self._patrol_check_retry_input()
                 self._patrol_budget()
                 planned = multi_routes[route_index]
+                self._patrol_rescan = planned.get('rescan') if isinstance(planned, dict) else None
+                if self._patrol_rescan:
+                    from src.map.patrol_rescan import confirmed_near
+                    from viewer.data import kibo_cycle_start
+                    target = self._patrol_rescan
+                    if kibo_cycle_start(time.time()) != target['cycle']:
+                        target['status'] = 'expired'
+                    elif confirmed_near(self._discoveries.sightings.records, target, self._patrol_units):
+                        target['status'] = 'already_confirmed'
+                    if target['status'] not in ('queued', 'en_route'):
+                        route_index += 1
+                        continue
+                    target['status'] = 'en_route'
+                    self.info_set('小地图复检', planned['name'])
                 self._patrol_retry_suppress = (launch.candidate.suppress_altitude if launch is not None else frozenset())
                 self._patrol_retry_action_suppress = (launch.candidate.suppress_actions if launch is not None else frozenset())
                 altitude_offset = len(report.get('altitude_actions', ()))
                 independent_offset = len(report.get('route_actions', ()))
                 use_route_objects = not isinstance(planned, dict)
-                authored_route = planned if use_route_objects else edited_route
+                authored_route = planned if use_route_objects else (None if self._patrol_rescan else edited_route)
                 self._patrol_recorded_path = bool(authored_route and authored_route.recorded_path)
                 track = getattr(authored_route, 'input_track', None)
                 macro_track = getattr(authored_route, 'macro_track', None)
@@ -8863,6 +9015,8 @@ class SpecialKiboScanTask(BaseGameTask):
                     self._perception_reset('route_changed')
                     self._shared_icon_source_context = None
                 self._patrol_failure_following = False
+                report['run_passed'] = []
+                report['route_cursor'] = 0
                 if self._patrol_failure_evidence is not None:
                     self._patrol_failure_evidence.reset()
                 self.info_set("当前航线", str(self._patrol_active_route_id))
@@ -8949,7 +9103,10 @@ class SpecialKiboScanTask(BaseGameTask):
                     tp_started_at = time.perf_counter()
                     report.pop('teleport', None)
                     try:
-                        self._patrol_esc_tp_active = esc_tp_recovery
+                        recovering_movement = (smooth_recovery_require_verified_tp
+                                               and policy == Policy.RETRY_THEN_SKIP
+                                               and launch is None and follow_plan is None)
+                        self._patrol_esc_tp_active = esc_tp_recovery or (recovering_movement and bool(route_retries.get(route_index)))
                         try:
                             origin, error = self._patrol_teleport(teleport, last_fix[0], last_fix[1])
                         finally:
@@ -8974,20 +9131,35 @@ class SpecialKiboScanTask(BaseGameTask):
                             origin, report, smooth_recovery_require_verified_tp,
                             teleport=teleport, prev_origin=prev_origin_before_tp, units=self._patrol_units,
                             tp_started_at=tp_started_at, prev_error=prev_error_before_tp, cur_error=error,
-                            log_without_loading=self.log_info if esc_tp_recovery else None)
+                            log_without_loading=self.log_info)
                     except (PatrolDepartureError, PatrolLandingError, SmoothAltitudeInterrupted) as exc:
-                        if not esc_tp_recovery:
-                            raise
                         if (isinstance(exc, SmoothAltitudeInterrupted)
                                 and exc.reason != 'tp_unverified_after_smooth_interrupt'):
                             raise
                         message = str(exc)
                         self._patrol_freeze_failure(message)
-                        probe = self._patrol_probe_esc(message)
-                        bypass = probe['status'] != 'confirmed'
+                        retry_tp = recovering_movement and bool(route_retries.get(route_index))
+                        if not esc_tp_recovery and not retry_tp:
+                            raise
+                        probe = self._patrol_probe_esc(message) if esc_tp_recovery else None
+                        bypass = probe is not None and probe['status'] != 'confirmed'
                         if bypass and not (self.config.get(ESC_BYPASS_KEY) is True and (
                                 probe['status'] == 'unconfirmed' or probe.get('retry_input_check'))):
                             raise
+                        if retry_tp:
+                            # 重试中的传送失败与移动失败共用本条路线的额度。
+                            if bypass:
+                                probe['fuse_bypassed'] = True
+                            if not self._patrol_movement_ready():
+                                raise
+                            self._patrol_write_failure()
+                            last_fix = (None, 0.0)
+                            self._patrol_last_fix = None
+                            action = 'retry' if route_retries[route_index] < retry_limit else 'skip'
+                            route_index = self._record_route_recovery(
+                                report, route_index, route, message, action, route_retries, retry_limit,
+                                reason='retry_teleport_failed')
+                            continue
 
                         self._patrol_check_retry_input()
                         if bypass:
@@ -9018,6 +9190,25 @@ class SpecialKiboScanTask(BaseGameTask):
                         route_index += 1
                         continue
                 smooth_recovery_require_verified_tp = False
+                # 仅预检，出发动作仍由原执行器消费一次。原地接回没有新 TP。
+                if _rejoin_bundle is None and route and route[0].get('departure_ref') is not None:
+                    try:
+                        departure_count(self, route, origin, error)
+                    except NavigationError as exc:
+                        # 预检前尚未进入飞行执行器，仍使用本路线的重试额度。
+                        steps = policy_steps(policy)
+                        if (policy == Policy.DEFER or launch is not None or 'skip' not in steps
+                                or not self._patrol_movement_ready(launch=launch)):
+                            raise
+                        self._patrol_freeze_failure(str(exc))
+                        self._patrol_write_failure()
+                        last_fix = (None, 0.)
+                        self._patrol_last_fix = None
+                        action = 'retry' if ('retry' in steps and route_retries.get(route_index, 0) < retry_limit) else 'skip'
+                        route_index = self._record_route_recovery(
+                            report, route_index, route, str(exc), action, route_retries, retry_limit,
+                            reason='unverified_departure', result={'passed': []})
+                        continue
                 # 「避障后重校准Z」按需在卡死避障时触发，跑线前不再预插远距离固定锚点（零额外开销）。
                 self._tracked_anchor = None
                 self._tracked_anchor_key = ""
@@ -9087,7 +9278,7 @@ class SpecialKiboScanTask(BaseGameTask):
                 self._patrol_failure_following = True
                 failure = None
                 try:
-                    if self._patrol_active_route_id and not getattr(self, '_ui_readonly', False):
+                    if self._patrol_active_route_id and not self._patrol_rescan and not getattr(self, '_ui_readonly', False):
                         from skibo.ui_preferences import PreferencesError, mark_route_started
                         try:
                             mark_route_started(self.storage_root, self._patrol_map_id,
@@ -9139,16 +9330,17 @@ class SpecialKiboScanTask(BaseGameTask):
                         report['run_passed'] = result['passed']
                     else:
                         route_err = None
+                        nav_error = None
                         smooth_exc = None
                         self._patrol_failed_cursor = None
                         self._patrol_resume_cursor = resume_cursor if _rejoin_bundle is not None else None
                         try:
                             result = self._patrol_follow_route(controller, learning, route, origin, error,
                                                                start_counter=self._patrol_run_pulses)
-                            if result.get('status') != 'complete':
+                            if result.get('status') != 'complete' and policy != Policy.DEFER:
                                 route_err = str(result.get('status') or '未完成')
                         except SmoothAltitudeInterrupted as sm_exc:
-                            smooth_exc = sm_exc
+                            nav_error = smooth_exc = sm_exc
                             route_err = str(sm_exc)
                             result = None
                         except RouteExecutionFailure as ref_exc:
@@ -9158,23 +9350,17 @@ class SpecialKiboScanTask(BaseGameTask):
                                 raise
                             if self._patrol_failed_cursor is None and type(getattr(ref_exc, 'cursor', None)) is int:
                                 self._patrol_failed_cursor = ref_exc.cursor
+                            nav_error = ref_exc
                             route_err = str(ref_exc)
                             result = None
                         except NavigationError as nav_exc:
+                            nav_error = nav_exc
                             route_err = str(nav_exc)
                             result = None
                         finally:
                             self._patrol_resume_cursor = None
-                        smooth_skip_only = False
-                        if smooth_exc is not None:
-                            action = self._classify_smooth_altitude_batch_action(
-                                smooth_exc, launch=launch, retries_used=route_retries.get(route_index, 0))
-                            if action == 'pause':
-                                raise smooth_exc
-                            if action == 'skip':
-                                smooth_skip_only = True
-                            smooth_recovery_require_verified_tp = True
                         if route_err is not None:
+                            self._patrol_freeze_failure(route_err)
                             has_unconfirmed_actions = self._route_attempt_has_dispatched_or_unknown_actions(
                                 report, altitude_offset, independent_offset)
                             if has_unconfirmed_actions:
@@ -9198,7 +9384,8 @@ class SpecialKiboScanTask(BaseGameTask):
                             pause_fallback_no_rejoin = False
                             if (bool(self.config.get('避障后重校准Z', False))
                                     and launch is None
-                                    and not runner_dirty
+                                    and not runner_dirty and not has_unconfirmed_actions
+                                    and (smooth_exc is None or smooth_exc.release_confirmed)
                                     and self.enabled
                                     and not self.executor.exit_event.is_set()
                                     and (self.executor.paused or getattr(self, '_patrol_paused_interrupt', False))):
@@ -9248,110 +9435,70 @@ class SpecialKiboScanTask(BaseGameTask):
                                      or runner_dirty
                                      or getattr(self, '_patrol_interrupted', False)
                                      or not game_input_allowed(self)
-                                     or any(k in route_err for k in ('焦点/输入门控拒绝', '预算用尽', '任务已停止', '分辨率', '松键未确认')))
+                                     or any(k in route_err for k in ('焦点/输入门控拒绝', '预算用尽', '任务已停止', '分辨率', '松键未确认',
+                                                    '失去焦点', '不做不安全重试', '输入释放未确认', '未确认松键', '急停', '已暂停')))
                             if fatal:
-                                raise NavigationError(route_err)
-                            if not fatal:
-                                if self._flight.release_all() is False or getattr(self._flight, '_held_keys', None):
-                                    raise NavigationError('松键未确认，禁止自动重传')
-                                if hasattr(self._flight, 'reset_cancel'):
-                                    self._flight.reset_cancel()
-                                # 若看门狗或异常已终止旧 FlightController，确认全松键后原地重建新控制器以允许航线自恢复
-                                if getattr(self._flight, 'interruption_reason', None) or getattr(self._flight, '_closed', False):
-                                    old_f = self._flight
-                                    try:
-                                        old_f.close()
-                                    except Exception:
-                                        pass
-                                    if not getattr(old_f, '_held_keys', None):
-                                        self._flight = FlightController(
-                                            self, forward_key=old_f.forward_key,
-                                            ascend_key=old_f.ascend_key, descend_key=old_f.descend_key,
-                                            takeoff_key=old_f.takeoff_key, takeoff_mode=old_f.takeoff_mode,
-                                            takeoff_hold_seconds=old_f.takeoff_hold_seconds,
-                                            sprint_key=old_f.sprint_key, sprint_cooldown=old_f.sprint_cooldown,
-                                            dismount_key=old_f.dismount_key,
-                                        )
-                                        self._flight._sprint_last_at = getattr(old_f, '_sprint_last_at', 0.0)
-                                self._special_motion = None
-                                self._special_flush()
+                                raise nav_error or NavigationError(route_err)
+                            if smooth_exc is not None:
+                                action = self._classify_smooth_altitude_batch_action(smooth_exc, launch=launch)
+                                if action == 'pause':
+                                    raise smooth_exc
+                                has_unconfirmed_actions |= action == 'skip'
+                            elif not self._patrol_movement_ready(launch=launch):
+                                raise NavigationError(route_err) from nav_error
+                            rid = str(self._patrol_active_route_id or route_index)
+                            steps = policy_steps(policy)
+                            if has_unconfirmed_actions:
+                                # 已下发的升降或独立动作没有可靠回执，不能在同一条线上重复执行。
+                                steps = tuple(step for step in steps if step not in ('retry', 'rejoin'))
+                            elif smooth_exc is not None and smooth_exc.reason == 'hover_partial_confirmed':
+                                # 部分升降已核实，但高度已改变。必须先传送并重新验证起点。
+                                steps = tuple(step for step in steps if step != 'rejoin')
+                            if pause_fallback_no_rejoin or '避障后重校准Z未找到可靠点或校准失败' in route_err:
+                                steps = tuple(step for step in steps if step != 'rejoin')
+                            per_route_config_err = any(
+                                k in route_err for k in ('首点没有入段', '航线为空', '缺少本航线的小地图走廊'))
+                            failed_cursor = getattr(self, '_patrol_failed_cursor', None)
+                            if ('rejoin' in steps and not per_route_config_err
+                                    and timeline is None and derived_route is None and macro_track is None
+                                    and type(failed_cursor) is int and 0 <= failed_cursor < len(route)
+                                    and route_rejoins.get(route_index, 0) < 1 and len(route) >= 2):
                                 try:
-                                    self._first_failure_close_map()
-                                    self._patrol_ensure_world_screen()
-                                except Exception:
-                                    pass
-                                rid = str(self._patrol_active_route_id or route_index)
-                                route_name = (planned.name if use_route_objects else planned.get("name", ""))
-                                steps = policy_steps(policy)
-                                if smooth_skip_only or has_unconfirmed_actions or (smooth_exc is not None and smooth_exc.dispatched):
-                                    steps = tuple(step for step in steps if step not in ('retry', 'rejoin'))
-                                if pause_fallback_no_rejoin or '避障后重校准Z未找到可靠点或校准失败' in route_err:
-                                    steps = tuple(step for step in steps if step != 'rejoin')
-                                per_route_config_err = any(
-                                    k in route_err for k in ('首点没有入段', '航线为空', '缺少本航线的小地图走廊'))
-                                failed_cursor = getattr(self, '_patrol_failed_cursor', None)
-                                if ('rejoin' in steps and not per_route_config_err
-                                        and timeline is None and derived_route is None and macro_track is None
-                                        and type(failed_cursor) is int and 0 <= failed_cursor < len(route)
-                                        and route_rejoins.get(route_index, 0) < 1 and len(route) >= 2):
-                                    try:
-                                        obs_r = self._patrol_observe_with_retry('rejoin_reanchor', attempts=2, leave_map_open=False)
-                                        if obs_r is not None:
-                                            re_origin, re_err = obs_r
-                                            near_idx = failed_cursor
-                                            if (re_origin.context == self._wasd_context and re_origin.verified
-                                                    and 0 <= time.perf_counter() - re_origin.captured_at <= 2.
-                                                    and math.isfinite(re_err) and re_err >= 0):
-                                                route_rejoins[route_index] = route_rejoins.get(route_index, 0) + 1
-                                                rejoin_route_override[route_index] = (near_idx, re_origin, re_err)
-                                                self.log_info(
-                                                    f"航线 {rid} 异常（{route_err}），按策略原地接回：从第 {near_idx + 1}/{len(route)} 航点继续（1/1）",
-                                                    notify=True,
-                                                )
-                                                self._patrol_checkpoint(f"route {route_index} rejoin at wp {near_idx + 1}: {route_err}")
-                                                continue
-                                    except Exception as rj_exc:
-                                        if (getattr(self, '_patrol_interrupted', False) or not game_input_allowed(self)
-                                                or any(key in str(rj_exc) for key in ('任务已停止', '焦点/输入门控拒绝', '松键未确认'))):
-                                            raise
-                                        self.log_info(f"航线 {rid} 原地接回定位失败（{rj_exc}），转入下一步恢复策略")
-                                # 步骤 2：起点重跑（重新 TP 回起点重飞一次）
-                                if ('retry' in steps and not per_route_config_err
-                                        and route_retries.get(route_index, 0) < 1):
-                                    route_retries[route_index] = route_retries.get(route_index, 0) + 1
-                                    rejoin_route_override.pop(route_index, None)
-                                    self.log_info(f"航线 {rid} 异常（{route_err}），按策略重新传送起点重跑（1/1）", notify=True)
-                                    self._patrol_checkpoint(f"route {route_index} retry 1: {route_err}")
-                                    continue
-                                # 步骤 3：跳过本线继续下一条
-                                if 'skip' in steps and route_index + 1 < len(multi_routes):
-                                    failed_row = {"route_id": rid, "name": route_name,
-                                                  "status": route_err, "pulses": self._patrol_run_pulses,
-                                                  "waypoints": len(route), "passed": list(report.get('run_passed') or [])}
-                                    report.setdefault('routes_failed', []).append(failed_row)
-                                    report.setdefault('skipped_routes', []).append(
-                                        {"route_id": rid, "name": route_name, "reason": route_err})
-                                    self.log_info(f"航线 {rid} 恢复仍未完成（{route_err}），按策略跳过本线继续下一条", notify=True)
-                                    self._patrol_checkpoint(f"route {route_index} skipped: {route_err}")
-                                    self._patrol_release_route_memory()
-                                    route_index += 1
-                                    continue
-                                if 'skip' in steps and route_index + 1 >= len(multi_routes):
-                                    failed_row = {"route_id": rid, "name": route_name,
-                                                  "status": route_err, "pulses": self._patrol_run_pulses,
-                                                  "waypoints": len(route), "passed": list(report.get('run_passed') or [])}
-                                    report.setdefault('routes_failed', []).append(failed_row)
-                                    report.setdefault('skipped_routes', []).append(
-                                        {"route_id": rid, "name": route_name, "reason": route_err})
-                                    self.log_info(f"末条航线 {rid} 恢复仍未完成（{route_err}），已跳过并结束本批巡航", notify=True)
-                                    self._patrol_checkpoint(f"route {route_index} final skipped: {route_err}")
-                                    self._patrol_release_route_memory()
-                                    route_index += 1
-                                    continue
-                            if result is None:
-                                if has_unconfirmed_actions:
-                                    raise NavigationError(f'{route_err}；升降或独立动作未确认，禁止自动重传')
-                                raise NavigationError(route_err)
+                                    obs_r = self._patrol_observe_with_retry('rejoin_reanchor', attempts=2, leave_map_open=False)
+                                    if obs_r is not None:
+                                        re_origin, re_err = obs_r
+                                        near_idx = failed_cursor
+                                        if (re_origin.context == self._wasd_context and re_origin.verified
+                                                and 0 <= time.perf_counter() - re_origin.captured_at <= 2.
+                                                and math.isfinite(re_err) and re_err >= 0):
+                                            route_rejoins[route_index] = route_rejoins.get(route_index, 0) + 1
+                                            rejoin_route_override[route_index] = (near_idx, re_origin, re_err)
+                                            self.log_info(
+                                                f"航线 {rid} 异常（{route_err}），按策略原地接回：从第 {near_idx + 1}/{len(route)} 航点继续（1/1）",
+                                                notify=True,
+                                            )
+                                            self._patrol_checkpoint(f"route {route_index} rejoin at wp {near_idx + 1}: {route_err}")
+                                            continue
+                                except Exception as rj_exc:
+                                    if (getattr(self, '_patrol_interrupted', False) or not game_input_allowed(self)
+                                            or any(key in str(rj_exc) for key in ('任务已停止', '焦点/输入门控拒绝', '松键未确认'))):
+                                        raise
+                                    self.log_info(f"航线 {rid} 原地接回定位失败（{rj_exc}），转入下一步恢复策略")
+                            if ('retry' in steps and not per_route_config_err
+                                    and route_retries.get(route_index, 0) < retry_limit):
+                                action = 'retry'
+                            elif 'skip' in steps:
+                                action = 'skip'
+                            else:
+                                raise nav_error or NavigationError(route_err)
+                            self._patrol_write_failure()
+                            rejoin_route_override.pop(route_index, None)
+                            smooth_recovery_require_verified_tp = True
+                            route_index = self._record_route_recovery(
+                                report, route_index, route, route_err, action, route_retries, retry_limit,
+                                reason=getattr(nav_error, 'reason', None),
+                                dispatched=getattr(smooth_exc, 'dispatched', None), result=result)
+                            continue
                 except RouteExecutionFailure as exc:
                     if (not use_route_objects or not exc.cleanup_confirmed()
                             or getattr(self, '_aa_shadow_runner', None) is not None
@@ -9375,6 +9522,9 @@ class SpecialKiboScanTask(BaseGameTask):
                 self._flight.release_all()
                 self._patrol_write_failure()
                 self._special_motion = None
+                # A final asynchronous detection may have arrived during runner shutdown.
+                if result['status'] == 'complete':
+                    self._review_first_sightings(brake=True)
                 self._special_flush()
                 last_fix = getattr(self, '_patrol_last_fix', last_fix)
                 completed = {"route_id": self._patrol_active_route_id,
@@ -9384,14 +9534,19 @@ class SpecialKiboScanTask(BaseGameTask):
                              "passed": result['passed']}
                 if result['status'] == 'complete':
                     report['routes_completed'].append(completed)
+                    if (not rescan_planned and launch is None and follow_plan is None
+                            and timeline is None and derived_route is None and macro_track is None
+                            and not getattr(authored_route, 'farm_profile', None) and teleport
+                            and not (isinstance(planned, dict) and planned.get('farm_profile'))):
+                        rescan_sources[self._patrol_active_route_id] = (route, teleport)
                 else:
                     report.setdefault('routes_failed', []).append(completed)
                 self._patrol_checkpoint(f"route {route_index} done: {result['status']}")
                 if result['status'] != 'complete':
                     status = result['status']
-                    if (launch is None and game_input_allowed(self)
+                    if (failure is None and launch is None and game_input_allowed(self)
                             and not getattr(self, '_patrol_interrupted', False)
-                            and route_retries.get(route_index, 0) < 1
+                            and route_retries.get(route_index, 0) < min(1, retry_limit)
                             and not self._route_attempt_has_dispatched_or_unknown_actions(
                                 report, altitude_offset, independent_offset)
                             and self._patrol_dismiss_daily_claim_overlay(
@@ -9526,6 +9681,7 @@ class SpecialKiboScanTask(BaseGameTask):
                     except Exception as exc:
                         aa_ready = False
                         report['aa_report_cleanup_error'] = f'{type(exc).__name__}: {exc}'[:300]
+                self._finish_minimap_review(report)
                 if aa_ready:
                     report.update(finalized=True, finished_at=datetime.now(timezone.utc).isoformat())
                     try:
@@ -10603,10 +10759,8 @@ class SpecialKiboScanTask(BaseGameTask):
                 dispatched=False,
                 release_confirmed=True,
             )
-        if not tp_occurred:
-            import logging
-            log = log_without_loading or logging.getLogger(__name__).info
-            log('平滑升降中断后的恢复传送未抓到纯黑加载帧，但实测视觉落点已核验，继续执行下一条航线')
+        if not tp_occurred and log_without_loading:
+            log_without_loading('恢复传送未捕获加载画面，已通过实测落点核验。')
 
     def _route_attempt_has_dispatched_or_unknown_actions(self, report, altitude_offset, independent_offset):
         if getattr(self, '_patrol_action_unknown', None):
@@ -10619,7 +10773,11 @@ class SpecialKiboScanTask(BaseGameTask):
                 if not isinstance(row, dict):
                     continue
                 status = row.get('status')
-                if status in ('completed', 'skipped'):
+                if status in ('completed', 'skipped', 'adjusted'):
+                    continue
+                if (key == 'altitude_actions' and status == 'interrupted'
+                        and row.get('interruption_reason') == 'hover_partial_confirmed'
+                        and row.get('release_confirmed') is True):
                     continue
                 receipt = row.get('hold_receipt') if isinstance(row.get('hold_receipt'), dict) else {}
                 dispatched = (
@@ -10671,56 +10829,87 @@ class SpecialKiboScanTask(BaseGameTask):
             self.sleep(.5)
         return False
 
-    def _classify_smooth_altitude_batch_action(self, smooth_exc, *, launch=None, retries_used=0):
+    def _patrol_movement_ready(self, *, launch=None, smooth_exc=None):
+        """只在本次执行器退出、按键释放、前台及世界画面都已确认后允许下一次传送。"""
         released = self._flight.release_all()
+        if (launch is not None or not getattr(self, 'enabled', False) or getattr(self, '_patrol_interrupted', False)
+                or released is not True or getattr(self._flight, '_held_keys', None)
+                or not game_input_allowed(self)):
+            return False
+        if smooth_exc is not None and (not smooth_exc.release_confirmed
+                or smooth_exc.reason in ('input_guard', 'vertical_release_failed', 'vertical_receipt_unknown',
+                                         'recovery_cancelled')):
+            return False
+        close_wasd = getattr(self, '_patrol_close_wasd_b', None)
+        try:
+            if callable(close_wasd) and close_wasd() is False:
+                return False
+        except Exception:
+            return False
+        if (getattr(self, '_camera_navigation_active', False)
+                or any(getattr(self, key, None) is not None for key in (
+                    '_wasd_b_perception', '_aa_shadow_runner', '_aa_report_runner', '_perception_trial'))):
+            return False
+        rep = (getattr(self, '_first_report', None) or {}).get('autopilot') or {}
+        if any(rep.get(key) for key in ('exit_release_error', 'exit_drain_error', 'exit_brake_error',
+                                        'aa_cleanup_error', 'aa_io_timeout')):
+            return False
+        for worker in ('pipeline', 'world_range'):
+            stopped = rep.get(worker + '_stopped')
+            if stopped is False or (worker in (rep.get('started_workers') or ()) and stopped is not True):
+                return False
+        reason = getattr(self._flight, 'interruption_reason', None)
+        if reason and reason not in ('看门狗心跳超时', FlightController.SCREEN_GUARD_REJECTED):
+            return False
+        if getattr(self._flight, '_closed', False):
+            return False
+        reset = getattr(self._flight, 'reset_cancel', None)
+        if callable(reset) and reset() is False:
+            return False
         self._special_motion = None
         self._special_flush()
-        keys_clear = released is not False and not getattr(self._flight, '_held_keys', None)
-        wasd_closed = True
-        close_wasd = getattr(self, '_patrol_close_wasd_b', None)
-        if callable(close_wasd):
-            try:
-                wasd_closed = close_wasd() is not False
-            except Exception:
-                wasd_closed = False
-        auto_rep = (getattr(self, '_first_report', None) or {}).get('autopilot')
-        receipt_clean = True
-        if isinstance(auto_rep, dict):
-            started_workers = auto_rep.get('started_workers')
-            if isinstance(started_workers, (list, tuple, set)):
-                if 'pipeline' in started_workers and auto_rep.get('pipeline_stopped') is not True:
-                    receipt_clean = False
-                if 'world_range' in started_workers and auto_rep.get('world_range_stopped') is not True:
-                    receipt_clean = False
-            if (auto_rep.get('pipeline_stopped') is False
-                    or auto_rep.get('world_range_stopped') is False
-                    or bool(auto_rep.get('aa_cleanup_error'))):
-                receipt_clean = False
-        runners_clean = bool(
-            wasd_closed
-            and receipt_clean
-            and not getattr(self, '_camera_navigation_active', False)
-            and getattr(self, '_wasd_b_perception', None) is None
-            and getattr(self, '_aa_shadow_runner', None) is None
-            and getattr(self, '_aa_report_runner', None) is None
-            and getattr(self, '_perception_trial', None) is None
-        )
-        input_ok = (launch is None
-                    and not getattr(self, '_patrol_interrupted', False)
-                    and game_input_allowed(self))
-        world_ok = False
-        if keys_clear and runners_clean and input_ok:
-            try:
-                self._first_failure_close_map()
-                world_ok = bool(self._confirm_positive_world_screen())
-            except Exception:
-                world_ok = False
-        if not world_ok or not smooth_exc.release_confirmed:
+        try:
+            self._patrol_check_retry_input()
+            self._first_failure_close_map()
+            if not self._confirm_positive_world_screen():
+                return False
+            self._patrol_check_retry_input()
+        except NavigationError:
+            return False
+        return True
+
+    def _classify_smooth_altitude_batch_action(self, smooth_exc, *, launch=None, retries_used=0):
+        if not self._patrol_movement_ready(launch=launch, smooth_exc=smooth_exc):
             return 'pause'
-        if ((smooth_exc.dispatched and smooth_exc.reason != 'vertical_stuck')
+        if ((smooth_exc.dispatched and smooth_exc.reason not in ('vertical_stuck', 'hover_partial_confirmed'))
                 or getattr(self, '_patrol_action_unknown', None)):
             return 'skip'
         return 'policy'
+
+    def _record_route_recovery(self, report, index, route, message, action, counters, limit,
+                               *, reason=None, dispatched=None, result=None):
+        """索引仅在本轮本地图内使用。重试不记作完成或最终失败。"""
+        current = report['current_route']
+        rid, name = current['route_id'], current['name']
+        used = counters.get(index, 0)
+        row = dict(route_id=rid, name=name, index=index, status=message, reason=reason or message,
+                   retry_limit=limit, pulses=self._patrol_run_pulses, waypoints=len(route),
+                   passed=list((result or {}).get('passed', report.get('run_passed')) or ()))
+        if dispatched is not None:
+            row.update(dispatched=dispatched, release_confirmed=True)
+        if action == 'retry':
+            counters[index] = used + 1
+            report.setdefault('route_retry_history', []).append(dict(row, retry=used+1))
+            self.log_info(f'航线 {name or rid} 移动失败（{message}），重新传送起点重跑（{used+1}/{limit}）', notify=True)
+            self._patrol_checkpoint(f'route {index} retry {used+1}/{limit}: {message}')
+        else:
+            report.setdefault('routes_failed', []).append(dict(row, retries_used=used))
+            report.setdefault('skipped_routes', []).append(dict(route_id=rid, name=name, reason=message,
+                                                               retries_used=used))
+            self.log_info(f'跳过航线 {name or rid}（已重试 {used}/{limit} 次，{message}）', notify=True)
+            self._patrol_checkpoint(f'route {index} skipped after {used} retries: {message}')
+        self._patrol_release_route_memory()
+        return index if action == 'retry' else index + 1
 
 
 __all__ = [

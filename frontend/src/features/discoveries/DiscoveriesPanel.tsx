@@ -1,4 +1,5 @@
 import { confirmAction } from '@/lib/dialogs'
+import { useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { MapReadinessPanel } from '@/components/shell/MapReadinessPanel'
 import { useMapReadiness } from '@/lib/queries'
@@ -96,8 +97,10 @@ export function DiscoveriesPanel() {
   const experimentalUnlocked = useUi((s) => s.experimentalUnlocked)
   const mapContext = useMapReadiness(mid)
   const refreshCycle = useRefreshCycle()
-  const sightings = useSightings(mid)
-  const eggs = useEggs(mid)
+  const scopeFilter = useUi((s) => s.discoveryScope)
+  const setScopeFilter = useUi((s) => s.setDiscoveryScope)
+  const sightings = useSightings(mid, scopeFilter === 'today')
+  const eggs = useEggs(mid, scopeFilter === 'today')
   const eggThiefResults = useEggThiefResults(mid, mapContext.ready)
   const viewer = useViewer(mid, null)
   const geometry = useGeometry(mid)
@@ -111,12 +114,14 @@ export function DiscoveriesPanel() {
   const expanded = useUi((state) => state.discoveryExpanded)
   const setSelected = useUi((state) => state.selectDiscovery)
   const [message, setMessage] = useState('')
+  const cache = useQueryClient()
+  const [reviewRun, setReviewRun] = useState('')
+  const [replaying, setReplaying] = useState(false)
   const [exportMode, setExportMode] = useState(false)
   const [selectedExportKeys, setSelectedExportKeys] = useState<string[]>([])
   const [exportingProgress, setExportingProgress] = useState<string | null>(null)
   const [kindFilter, setKindFilter] = useState<'all' | 'sightings' | 'eggs'>('all')
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'vanished' | 'captured' | 'false_positive'>('active')
-  const [scopeFilter, setScopeFilter] = useState<string>('all')
   const [weakPage, setWeakPage] = useState(1)
   const [previewKey, setPreviewKey] = useState<string | null>(null)
   const [hoverPreviewKey, setHoverPreviewKey] = useState<string | null>(null)
@@ -231,13 +236,31 @@ export function DiscoveriesPanel() {
     context.current = { mid, sightings: sightings.data, eggs: eggs.data }
   useEffect(() => {
     setMessage('')
-    setScopeFilter('all')
     setWeakPage(1)
   }, [mid])
-  const locked = busy || health.data?.readonly !== false || dismiss.isPending || confirming
+  const locked = busy || health.data?.readonly !== false || dismiss.isPending || confirming || replaying
+  const reviewRuns = (sightings.data?.review_runs ?? []).filter((r) =>
+    !scopeFilter.startsWith('run:') || scopeFilter === 'run:' + r.run_id)
+  const review = reviewRuns.find((r) => r.run_id === reviewRun) ?? reviewRuns[0]
+  const replay = async () => {
+    if (locked || !review) return
+    setReplaying(true)
+    setMessage('')
+    try {
+      const result = await api.replayMinimaps(mid, review.run_id)
+      await Promise.all(['sightings', 'eggs'].map((k) => cache.invalidateQueries({ queryKey: [k, mid] })))
+      if (useUi.getState().mapId === mid)
+        setMessage(`#${review.run_id.slice(0,8)} 复检完成，共 ${result.reviewed} 张原图。已刷新发现列表。`)
+    } catch (err) {
+      if (useUi.getState().mapId === mid)
+        setMessage(err instanceof Error ? err.message : '原图复检失败')
+    } finally {
+      setReplaying(false)
+    }
+  }
 
   const isSuspectedDiscovery = (item: Discovery) =>
-    !located(item)
+    (!located(item) && item.first_review?.status !== 'confirmed')
     || Boolean(item.suspected)
     || Boolean(item.boss_suspect)
     || item.classification === 'special_kibo_suspected'
@@ -683,6 +706,29 @@ export function DiscoveriesPanel() {
         ))}
       </div>
 
+      {review && (
+        <details className="mt-2 rounded-lg border border-border/60 px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-medium">
+            小地图复检 · {review.reviewed}/{review.saved} 张 · {review.interval_m} 米
+          </summary>
+          <div className="mt-2 flex items-center gap-2">
+            <select aria-label="复检巡航记录" value={review.run_id} disabled={replaying}
+              className="h-8 min-w-0 flex-1 rounded-md border bg-background px-1"
+              onChange={(e) => setReviewRun(e.target.value)}>
+              {reviewRuns.map((r) => (
+                <option key={r.run_id} value={r.run_id}>{new Date(r.last_seen * 1000).toLocaleDateString('zh-CN')} {stamp(r.last_seen)} · #{r.run_id.slice(0,8)}</option>
+              ))}
+            </select>
+            <Button size="sm" variant="outline" disabled={locked} onClick={() => void replay()}>
+              {replaying ? '复检中…' : '重新复检'}
+            </Button>
+          </div>
+          <p className="mt-2 leading-relaxed text-muted-foreground">
+            本次复检补充了 {review.merged} 条特殊奇波记录、{eggs.data?.review_runs?.find((r) => r.run_id === review.run_id)?.merged ?? 0} 条蛋记录。
+            重新复检会用当前模型读取整次巡航的留图，保留原始观测。
+          </p>
+        </details>
+      )}
       {(health.data?.readonly || busy || error || message) && (
         <div className="mt-2.5 space-y-1.5 text-xs">
           {health.data?.readonly && <p className="rounded-lg border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-warning">只读模式 · 列表不可修改</p>}
@@ -812,7 +858,11 @@ export function DiscoveriesPanel() {
                       />
                     </span>
                   )}
-                  {isUnknownFlash ? (
+                  {item.first_review?.status === 'confirmed' ? (
+                    <span className="shrink-0 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                      {item.first_review.trigger === 'rescan' ? '补扫确认' : '双标识确认'}{!isLoc && ' · 位置待定'}
+                    </span>
+                  ) : isUnknownFlash ? (
                     <span
                       aria-label="未知闪烁目标"
                       className="inline-flex size-6 shrink-0 items-center justify-center rounded-full border-2 border-dashed border-amber-500 bg-zinc-900/80 text-xs font-bold text-amber-500 opacity-75"
@@ -869,6 +919,11 @@ export function DiscoveriesPanel() {
                       )}
                     >
                       {expiry.label}
+                    </span>
+                  )}
+                  {item.minimap_review && (
+                    <span className="shrink-0 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-600 dark:text-emerald-400">
+                      {item.minimap_review.action === 'recovered' ? '复检补录' : item.minimap_review.action === 'located' ? '复检定位' : '复检确认'}
                     </span>
                   )}
                   {isUnknownFlash ? (
@@ -1080,7 +1135,9 @@ export function DiscoveriesPanel() {
                 <div key={`${kind}:${item.ref}`} role="listitem" className="flex items-center justify-between gap-2 py-1">
                   <p className="min-w-0 flex-1 truncate">
                     {kind === 'eggs' ? '奇波蛋' : '特殊奇波'} · {String(item.id ?? '未编号')} ·{' '}
-                    {item.boss_site ? `Boss 点位 ${item.boss_site.name ?? ''}` : classificationLabel(item.classification)}
+                    {item.first_review?.status === 'other'
+                      ? `其他 · 原地复检 ${item.first_review.frames} 帧未同时检出双标识`
+                      : item.boss_site ? `Boss 点位 ${item.boss_site.name ?? ''}` : classificationLabel(item.classification)}
                   </p>
                   <Button
                     size="sm"

@@ -42,9 +42,9 @@ class MultiIconTracker(SharedIconTracker):
 
     def _candidates(self, specials, eggs):
         candidates, all_candidates, ambiguous, rejected = super()._candidates(specials, eggs)
-        # 同类按8px保持可分离；异类仍使用原18px冲突门，防一个光斑两种解释。
+        # 巡航通过独立的图标中心判断异类冲突，避免相邻目标的光圈相互覆盖。
         conflicts = {i for i, item in enumerate(all_candidates) for j, other in enumerate(all_candidates)
-                     if i != j and item[0] != other[0] and math.dist(item[1], other[1]) <= 18.}
+                     if i != j and item[0] != other[0] and math.dist(item[1], other[1]) <= self.CLASS_GATE}
         ambiguous = ambiguous | conflicts
         return ([item for i, item in enumerate(all_candidates) if i not in ambiguous],
                 all_candidates, ambiguous, rejected)

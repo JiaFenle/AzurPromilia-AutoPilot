@@ -119,8 +119,8 @@ function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, e
 
 function MapContents({ mid, projection }: { mid: string; projection: Projection }) {
   const context = useMapReadiness(mid)
-  const sightings = useSightings(mid)
-  const eggs = useEggs(mid)
+  const sightings = useSightings(mid, true)
+  const eggs = useEggs(mid, true)
   const reviews = useDiscoveryReviews(mid)
   const review = useSetDiscoveryReview(mid)
   const cycle = useRefreshCycle()

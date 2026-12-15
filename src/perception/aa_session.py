@@ -340,8 +340,10 @@ class AATrialSession(EggTrialSession):
                           if key not in ('lock', 'source_lock')}
                 names = ('eggs', '_egg_pending_evidence', '_egg_notified_ids', '_pending',
                          '_unnotified_ids', '_track_snapshots', '_boss_suspect_hits', '_tracker')
-                if hasattr(journal, '_special_notices'):
-                    names += ('_special_notices',)
+                # 取消捕获时不能提前累计浮标证据、消耗疑似触发或通知资格。
+                names += tuple(name for name in ('_special_notices', '_world_buoy_fallback_buf',
+                                                '_suspected_special_buf', '_unknown_flash_buf')
+                               if hasattr(journal, name))
                 payload = dict(shared=shared, journal={name: getattr(journal, name) for name in names},
                                sightings={key: value for key, value in vars(journal.sightings).items() if not callable(value)}
                                    if journal.sightings is not None else None,

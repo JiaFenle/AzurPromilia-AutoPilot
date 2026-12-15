@@ -278,7 +278,7 @@ def plan_authored_departure(route, world_map, units):
     return entries, min(candidates, key=lambda tp: math.dist((tp['x'], tp['y']), start), default=None)
 
 
-def consume_departure(task, route, origin, error, record_pass):
+def departure_count(task, route, origin, error):
     """只消费有身份的目录标记和有独立实测的原始录制起点；不按半径批量收点。"""
     from src.map.wasd_navigation import NavigationError
     teleport = task._first_report.get('teleport', {})
@@ -316,6 +316,11 @@ def consume_departure(task, route, origin, error, record_pass):
                     if distance + error > 6 * task._patrol_units:
                         raise NavigationError('录制起点落点误差过大；不执行出发动作')
                     count = 2
+    return count
+
+
+def consume_departure(task, route, origin, error, record_pass):
+    count = departure_count(task, route, origin, error)
     for index in range(count):
         entry = route[index]
         task._patrol_budget()

@@ -3,6 +3,8 @@ from collections import deque
 from dataclasses import dataclass
 import math
 
+from src.map.special_identity import DAY_OFFSET, corroborated_anchor
+
 
 @dataclass
 class _Notice:
@@ -11,6 +13,7 @@ class _Notice:
     site: str | None
     point: tuple | None
     frames: set
+    anchored: bool
 
 
 def _point(value):
@@ -29,7 +32,7 @@ class SpecialNoticeGate:
     def accept(self, record, now, units):
         if not record.get('run_id') or not record.get('map_id'):
             return True
-        scope = (record['run_id'], record['map_id'], math.floor((now + 4 * 3600) / 86400))
+        scope = (record['run_id'], record['map_id'], math.floor((now + DAY_OFFSET) / 86400))
         binding = record.get('fixed_site_binding') or {}
         site = record.get('fixed_site_id')
         point = _point(record.get('position'))
@@ -40,6 +43,13 @@ class SpecialNoticeGate:
         if snap.get('status') == 'unique':
             point = point or _point((snap.get('best') or {}).get('position'))
         point = point or _point((record.get('coordinate_anchor') or {}).get('position'))
+        # 同地图分组共用实测锚点，旧联合定位写入的远处编号不能拆开连续提醒。
+        anchor = corroborated_anchor(record, units)
+        if anchor:
+            bound = _point(binding.get('catalog_position')) or _point(binding.get('position')) or point
+            if not bound or math.dist(bound, anchor) > 2 * units:
+                site = None
+            point = tuple(anchor)
         if not site and not point:
             return True
         frames = {str(frame) for frame in record.get('co_frame_buoy_ids') or () if frame is not None}
@@ -50,14 +60,18 @@ class SpecialNoticeGate:
         for entry in reversed(self._recent):
             if entry.scope != scope or not 0 <= now - entry.first <= 300 or frames & entry.frames:
                 continue
+            if anchor and entry.anchored and math.dist(point, entry.point) > 2 * units:
+                continue
             if site and entry.site:
                 if site != entry.site:
                     continue
             elif (not point or not entry.point or type(units) not in (float, int) or not math.isfinite(units)
                   or units <= 0 or math.dist(point, entry.point) > 5 * units):
                 continue
+            if anchor:
+                entry.point, entry.anchored = point, True
             entry.site = site or entry.site
             entry.frames.update(frames)
             return False
-        self._recent.append(_Notice(scope, now, site, point, frames))
+        self._recent.append(_Notice(scope, now, site, point, frames, bool(anchor)))
         return True

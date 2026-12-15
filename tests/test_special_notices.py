@@ -58,6 +58,37 @@ class SpecialNoticeTests(unittest.TestCase):
                 self.assertTrue(gate.accept(first, NOW, 2))
                 self.assertEqual(gate.accept(second, NOW + 1, 2), notify)
 
+    def test_confirmed_anchor_overrides_stale_bindings_but_preserves_co_frame(self):
+        anchor = dict(coordinate_eligible=True, coordinate_policy_version=1, player_pose_verified=True,
+                      player_pose=[0, 0], player_pose_uncertainty_units=1., edge_clamped=False,
+                      icon=dict(pixel_offset=[20., 0.], edge_clamped=False),
+                      scale_assumption=dict(radius_m=50., effective_radius_px=84.8, north_up=True),
+                      position=[24., 0.], timestamp=NOW, trusted_radius_m=47.)
+        row = dict(self.record, classification='special_kibo', source='minimap', suspected=False,
+                   first_review=dict(status='confirmed'), coordinate_anchor=anchor,
+                   interior_samples=[dict(t=NOW+i, position=[24., 0.]) for i in (-1, 0)])
+        self.assertTrue(self.gate.accept(dict(row, position=[100.,0.]), NOW, 2.))
+        repeated = dict(row, position=[-80.,0.], frame_id=2, fixed_site_id='far')
+        self.assertFalse(self.gate.accept(repeated, NOW+6, 2.))
+        self.assertTrue(self.gate.accept(dict(repeated, frame_id=3, co_frame_buoy_ids=[2]), NOW+7, 2.))
+
+    def test_review_pending_survives_flush_and_does_not_spend_notice(self):
+        with TemporaryDirectory() as folder:
+            row = dict(self.record, id='icon_0001', first_review=dict(status='pending'))
+            store = SimpleNamespace(records=[row], path=Path(folder)/'sightings.json', flush=Mock())
+            log = Mock()
+            journal = DiscoveryJournal(detector=Mock(), sightings=store, egg_path=None,
+                map_id='felis', units_per_meter=2., radius_m=60., report={}, log=log,
+                ocr=Mock(), show_count=Mock(), clock=SimpleNamespace(time=lambda: NOW))
+            journal._unnotified_ids = [row['id']]
+            journal.flush()
+            self.assertEqual(journal._unnotified_ids, [row['id']])
+            log.assert_not_called()
+            row['first_review']['status'] = 'confirmed'
+            journal.flush()
+            self.assertTrue(log.call_args.kwargs['notify'])
+            self.assertFalse(journal._unnotified_ids)
+
     def test_flush_logs_and_keeps_both_records(self):
         with TemporaryDirectory() as folder:
             rows = [dict(self.record, id=f'icon_{index}', frame_id=index) for index in (1, 2)]

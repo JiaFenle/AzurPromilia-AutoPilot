@@ -66,6 +66,7 @@ const sources: Record<string, string> = {
   estimated_world: '发现记录世界估计',
   world_estimate: '蛋记录世界估计',
   user_confirmed_sidecar: '人工确认修正',
+  minimap_review: '小地图原图复检 · 双帧交叉定位',
   fixed_site_catalog: '目录关联推测，坐标来自固定站点目录',
 }
 export const coordinateSource = (value: string | null | undefined) =>

@@ -289,14 +289,23 @@ def perform(r, base, reason, *, started_at=None):
             '未完成升降不能接回或重放')
     plan = FrozenLeg(r,base)
     report = r.auto_report.setdefault('stopped_recovery', dict(attempts=[],spent_seconds=0.,last_resume=None))
+    # 仅实际通过航点才换预算，开图、原地恢复和同一航段的重试不续期。
+    cursor = r.brain.cursor
+    if report.setdefault('budget_cursor', cursor) != cursor:
+        report.update(budget_cursor=cursor, spent_seconds=0., last_resume=None)
     last = report['last_resume']
+    # 大地图重定位可能将当前航段的起点改到角色脚下。两条线的投影距离不能相减。
+    if last is not None and report.get('resume_leg', plan.geometry) != plan.geometry:
+        report['last_resume'] = last = None
     require(report['spent_seconds'] < MAX_TOTAL_SECONDS, 'rejoin_budget_exhausted')
     is_final_wp = bool(getattr(getattr(r.brain, 'target', None), 'final', False)) or (
         bool(getattr(r, 'route', None)) and r.brain.cursor >= len(r.route) - 1
     )
-    require(is_final_wp or last is None or last[0] != r.brain.cursor
-            or plan.distance - last[1] >= MIN_RETRY_PROGRESS_M * r.units,
-            'rejoin_progress_insufficient')
+    if not is_final_wp and last is not None and last[0] == cursor:
+        # 允许略滞后的定位进入停车核验，必须由停车后新帧确认真实进展。
+        minimum = last[1] + MIN_RETRY_PROGRESS_M * r.units
+        require(plan.distance >= minimum - 3. * r.units, 'rejoin_progress_insufficient')
+        plan.minimum_resume_distance = minimum
     can_bigmap_anchor = (getattr(r, 'strategy', '') != '仅小地图'
                          and getattr(r, '_reanchors', 0) < getattr(r, 'MAX_REANCHORS', 0))
     rejoin_cap = min(MAX_REJOIN_SECONDS, 4.0) if can_bigmap_anchor else MAX_REJOIN_SECONDS
@@ -343,9 +352,11 @@ def perform(r, base, reason, *, started_at=None):
         r._blind = None
         r._stage = None
         r._resume()
-        until = min(hard_limit, max(until, clock() + .75))
+        # 线程恢复后留出独立的新帧采集窗口，仍受任务和航点硬截止约束。
+        until = min(hard_limit, max(until, clock() + 2.0))
         r._rejoin_ready = dict(cursor=cursor,until=until,after=r._resumed_at,aim=row['aim'],
                                needs_align=bool(row.get('needs_align')))
+        report['resume_leg'] = plan.geometry
         report['last_resume'] = (cursor,result.distance)
         r._event(dict(event='aa_rejoin_ready',at=clock(),cursor=cursor,source_at=fix.stamp,
                       until=until,frame_seq=fix.frame_seq,needs_align=bool(row.get('needs_align'))))
@@ -353,6 +364,9 @@ def perform(r, base, reason, *, started_at=None):
         # 仅在真正因箭头/朝向读取超时（非持键续期或执行器确认异常）且未处于冷却/同航段重复触发时，
         # 轻挪 0.4s（约 6~8m）脱离遮挡区并用两点位移确认朝向，彻底杜绝反复盲飞乱窜。
         exc_msg = str(exc or '')
+        if old.release_error or '松键未确认' in exc_msg or '刹车未确认' in exc_msg:
+            row.update(state='failed', reason=exc_msg)
+            raise NavigationError(f'停车接回松键未确认：{exc_msg}') from exc
         is_non_arrow_io_err = any(k in exc_msg for k in ('执行器确认', '续期', 'aa_renewal_stale', '松键'))
         is_arrow_related = (not is_non_arrow_io_err) and (
             'arrow_occluded_stationary' in exc_msg
@@ -368,7 +382,8 @@ def perform(r, base, reason, *, started_at=None):
             and last_nudge_cursor != cursor
         )
         if not nudge_allowed:
-            r.task.log_info(f'停车接回异常（不触发前飞轻挪：{exc_msg[:120]}），尝试大地图重锚')
+            if callable(getattr(r.task, 'log_info', None)):
+                r.task.log_info(f'停车接回异常（不触发前飞轻挪：{exc_msg[:120]}），尝试大地图重锚')
         if nudge_allowed and observer.allowed() and not r.act.cancelled() and (observer.last_good_fix is not None or base is not None):
             try:
                 r._last_rejoin_nudge_at = now_nudge
@@ -415,6 +430,7 @@ def perform(r, base, reason, *, started_at=None):
                             r._stage = None
                             r._resume()
                             r._rejoin_ready = None
+                            report['resume_leg'] = plan.geometry
                             report['last_resume'] = (cursor, plan.distance + dist_u)
                             row.update(state='nudge_recovered', heading=round(disp_hdg, 1),
                                        dist_m=round(dist_u / r.units, 1))
@@ -446,6 +462,8 @@ def perform(r, base, reason, *, started_at=None):
         row.update(state='failed',reason=str(exc))
         raise NavigationError(f'原航段停车接回失败：{exc}') from exc
     finally:
-        report['spent_seconds'] += (clock() if evidence_end is None else evidence_end) - evidence_start
+        elapsed = (clock() if evidence_end is None else evidence_end) - evidence_start
+        report['spent_seconds'] += elapsed
+        report['total_spent_seconds'] = report.get('total_spent_seconds', 0.) + elapsed
         r.act.release()
         r._drain()
