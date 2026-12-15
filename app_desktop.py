@@ -620,6 +620,16 @@ def main(args, startup):
             feedback.update('APAP 正在打开桌面窗口…')
             with trace.phase('webview_create'):
                 import webview
+                if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
+                    # WindowsApps Python 不一定在 .NET 的 DLL 搜索路径中包含虚拟环境。
+                    import ctypes
+                    import platform
+                    arch = 'arm64' if platform.machine().lower() == 'arm64' else (
+                        'x64' if sys.maxsize > 2**32 else 'x86')
+                    loader = (Path(webview.__file__).resolve().parent / 'lib' / 'runtimes'
+                              / f'win-{arch}' / 'native' / 'WebView2Loader.dll')
+                    if loader.is_file():
+                        startup.webview_loader = ctypes.WinDLL(str(loader))
                 window = webview.create_window(TITLE, url, width=1440, height=900, min_size=(1100, 700),
                                                background_color='#0b0f14', frameless=True, easy_drag=False, shadow=True)
             window_ref['window'] = window
@@ -643,13 +653,32 @@ def main(args, startup):
             if args.smoke_test:
                 def verify_window():
                     deadline = time.monotonic() + 30
+                    home_loaded = False
                     while time.monotonic() < deadline:
                         try:
-                            result = window.evaluate_js("JSON.stringify({title:document.title,nav:!!document.querySelector('nav'),headings:[...document.querySelectorAll('h1')].map(e=>e.textContent),map:!!document.querySelector('.leaflet-container'),body:document.body.textContent})")
+                            # v91 默认进入首页。仅在模拟验收时通过主导航切到巡航，验证面板和地图均能加载。
+                            if not home_loaded:
+                                home_loaded = bool(window.evaluate_js("""(() => {
+                                    const nav = document.querySelector('nav[aria-label="主导航"]');
+                                    if (!nav || !document.querySelector('h1')) return false;
+                                    const patrol = [...nav.querySelectorAll('button')].find(button =>
+                                        (button.getAttribute('aria-label') || button.textContent).trim() === '巡航');
+                                    if (!patrol) return false;
+                                    patrol.click();
+                                    return true;
+                                })()"""))
+                            result = window.evaluate_js("""JSON.stringify({
+                                title: document.title,
+                                nav: !!document.querySelector('nav'),
+                                headings: [...document.querySelectorAll('h1')].map(e => e.textContent),
+                                patrol: !!document.querySelector('[data-patrol-panel-content]'),
+                                map: !!document.querySelector('.leaflet-container'),
+                                empty: document.body.textContent.includes('尚未导入地图')
+                            })""")
                             result = json.loads(result) if isinstance(result, str) else result
-                            if result and result.get('nav') and result.get('headings') and (result.get('map') or '尚未导入地图' in result.get('body', '')):
+                            if result and result.get('nav') and result.get('patrol') and (result.get('map') or result.get('empty')):
                                 smoke.update(ok=True, reason='页面与地图状态已完成载入', renderer=webview.renderer, title=result.get('title'),
-                                             headings=result.get('headings'), map_empty='尚未导入地图' in result.get('body', ''))
+                                             headings=result.get('headings'), home_loaded=home_loaded, patrol_panel=result['patrol'], map_empty=result['empty'])
                                 break
                         except Exception as exc:
                             smoke['reason'] = type(exc).__name__

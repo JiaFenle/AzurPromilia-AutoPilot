@@ -1660,18 +1660,35 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
             return
         await socket.accept()
         q = hub.subscribe()
+
+        async def disconnected():
+            # 客户端关闭时立即退订，不等下一次状态变更或 15 秒心跳。
+            while (await socket.receive())['type'] != 'websocket.disconnect':
+                pass
+
+        closed = asyncio.create_task(disconnected())
+        pending = asyncio.create_task(q.get())
         try:
             await socket.send_json(jsonable({'type': 'state', 'data': runtime.snapshot()}))
             while True:
-                try:
-                    event = await asyncio.wait_for(q.get(), timeout=15)
-                except asyncio.TimeoutError:
+                ready, _ = await asyncio.wait((closed, pending), timeout=15,
+                                              return_when=asyncio.FIRST_COMPLETED)
+                if closed in ready:
+                    closed.result()
+                    break
+                if pending in ready:
+                    event = pending.result()
+                    pending = asyncio.create_task(q.get())
+                else:
                     event = {'type': 'ping'}
                 await socket.send_json(event)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
             hub.unsubscribe(q)
+            closed.cancel()
+            pending.cancel()
+            await asyncio.gather(closed, pending, return_exceptions=True)
 
     # ── 静态前端（frontend/dist）────────────────────────────
 

@@ -36,6 +36,25 @@ class BuiltinResourceTests(unittest.TestCase):
         self.assertFalse((self.root/'configs').exists())
         self.assertFalse((self.root/'assets/map/felis.png').exists())
 
+    def test_frozen_startup_accepts_all_bundled_runtime_paths(self):
+        # 使用打包器的实际文件列表，防止新增的资源格式只能通过自检、无法正常启动。
+        listing = Path(__file__).resolve().parents[1]/'resources/bundled-runtime-files.json'
+        files = []
+        for name in json.loads(listing.read_text(encoding='utf-8')):
+            path = self.bundle/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            raw = name.encode('utf-8')
+            path.write_bytes(raw)
+            files.append({'path': name, 'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()})
+        self.manifest.write_text(json.dumps({'redistribution': 'not_approved', 'files': files}), encoding='utf-8')
+        self.assertEqual(ensure_builtin_resources(self.bundle, self.resources)['copied'], 0)
+        self.assertEqual(ensure_builtin_resources(self.root, self.resources)['copied'], len(files))
+        self.assertEqual(ensure_builtin_resources(self.root, self.resources)['copied'], 0)
+        graph = self.bundle/'assets/map/nav_exp/nav_graph_100.apgr'
+        graph.write_bytes(b'x' * graph.stat().st_size)
+        with self.assertRaisesRegex(ValueError, '校验失败'):
+            ensure_builtin_resources(self.bundle, self.resources)
+
     def test_same_path_hashes_once_each_launch_without_skipping_verification(self):
         original = hashlib.sha256
         with patch('skibo.builtin_resources.hashlib.sha256', wraps=original) as digest:
@@ -76,7 +95,8 @@ class BuiltinResourceTests(unittest.TestCase):
 
     def test_map_or_escaping_target_is_rejected(self):
         data=json.loads(self.manifest.read_text(encoding='utf-8'))
-        for name in ('assets/map/felis.png','../outside.txt'):
+        for name in ('assets/map/felis.png', '../outside.txt', 'assets/map/nav_exp/nav_graph_999.apgr',
+                     'assets/images/nav_graph_100.apgr', 'local-ocr/custom.apgr'):
             data['files'][0]['path']=name
             self.manifest.write_text(json.dumps(data),encoding='utf-8')
             with self.assertRaises(ValueError):
