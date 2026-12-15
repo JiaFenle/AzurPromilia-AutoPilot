@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import cv2
 
 from src.image.detection_assets import write_image
+from src.map.special_notices import SpecialNoticeGate
 
 #: 两次小地图识别的最短间隔（非 force 调用）。
 CAPTURE_INTERVAL_SECONDS = .35
@@ -152,6 +153,7 @@ class DiscoveryJournal:
         self._egg_notified_ids = set()
         self._pending = []           # 仅保留最近一帧，供延迟 OCR 复核
         self._unnotified_ids = []
+        self._special_notices = SpecialNoticeGate()
         self._displayed_count = None
         self._last_capture = 0.
         self._world_marker_seen = 0.
@@ -464,6 +466,8 @@ class DiscoveryJournal:
             from src.perception.world_range import unique_range_evidence
             from src.autopilot.scan_pulse import project_3d_distance_to_horizontal
             for label, row in records:
+                if row.get('source') == 'world_marker_fallback':
+                    continue
                 if row.get('frame_id') != result.frame_id or row.get('capture_timestamp') != result.captured_at:
                     continue
                 # 纯文本记录同帧 3D 浮标详细观测（屏幕坐标、OCR 原文、距离、置信度、图标计数），便于与同帧小地图 JPG 对照
@@ -478,7 +482,7 @@ class DiscoveryJournal:
                 # v77：若为 60~100m 贴边目标且拿到唯一 3D 浮标距离，结合玩家高度 Z 与地形高程场单帧反算精确 2D 坐标
                 if row.get('edge_clamped') and pose is not None:
                     same_cnt = sum(1 for lb, rr in records if lb == label
-                                   and rr.get('frame_id') == result.frame_id
+                                   and (label == 'egg' or rr.get('frame_id') == result.frame_id)
                                    and rr.get('capture_timestamp') == result.captured_at)
                     ev = unique_range_evidence(result, label=label, frame_id=result.frame_id,
                                                captured_at=result.captured_at, context=result.context,
@@ -538,10 +542,13 @@ class DiscoveryJournal:
                 pxy = (pose_ev.get('position') if isinstance(pose_ev, dict)
                        else getattr(pose_ev, 'position', None)) if pose_ev is not None else None
                 now_ts = float(result.captured_at)
+                observed_at = self._clock.time() - max(0., self._clock.perf_counter() - now_ts)
+                cycle = math.floor((observed_at + 4 * 3600) / 86400)
+                scope = (result.context, cycle)
                 fbuf = getattr(self, '_world_buoy_fallback_buf', None)
                 if fbuf is None:
                     fbuf = self._world_buoy_fallback_buf = []
-                fbuf[:] = [b for b in fbuf if now_ts - b['last_t'] <= 3.5]
+                fbuf[:] = [slot for slot in fbuf if slot['scope'] == scope and now_ts - slot['last_t'] <= 3.5]
                 # 同帧多浮标互斥分配（双通道 special/egg 通用）：
                 # 1) 同帧每个浮标最多只能匹配一条未占用的同类记录，绝不允许同一帧两个浮标重复写入同一条目标；
                 # 2) 多读数对多候选时按距离物理一致性做 1 对 1 贪心最优匹配，剩余浮标进入独立兜底建档。
@@ -556,7 +563,9 @@ class DiscoveryJournal:
                     cat_counts[_rd.category] = cat_counts.get(_rd.category, 0) + 1
 
                 def _buoy_row_compatible(rr, dm_val):
-                    if abs(float(rr.get('capture_timestamp') or rr.get('last_seen') or 0.0) - now_ts) > 4.0:
+                    if rr.get('source') == 'world_marker_fallback' or rr.get('capture_timestamp') is None:
+                        return False
+                    if abs(float(rr['capture_timestamp']) - now_ts) > 4.0:
                         return False
                     bt = rr.get('bearing_track') or ()
                     last_bt = bt[-1] if bt and isinstance(bt[-1], dict) else {}
@@ -574,6 +583,14 @@ class DiscoveryJournal:
                     if not cat_items:
                         continue
                     t_rows = list(self.eggs if cat_k == 'egg' else getattr(self.sightings, 'records', ()))
+                    if cat_k == 'egg':
+                        same_ts_eggs = [
+                            rr for rr in t_rows
+                            if rr.get('source') != 'world_marker_fallback'
+                            and rr.get('capture_timestamp') == now_ts
+                        ]
+                        if len(same_ts_eggs) > len(cat_items):
+                            continue
                     pairs = []
                     for i_rd, rd_obj in cat_items:
                         dm_v = int(rd_obj.distance_m)
@@ -737,19 +754,22 @@ class DiscoveryJournal:
                             return False
                         return True
 
-                    hit = next((b for b in fbuf if _fbuf_match(b)), None)
+                    hit = min((slot for slot in fbuf if _fbuf_match(slot)),
+                              key=lambda slot: math.dist(slot['center'], rd_center), default=None)
                     if hit is None:
-                        hit = dict(cat=cat, dist=dm, center=rd_center, first_t=now_ts, last_t=now_ts, count=1, emitted=False)
+                        hit = dict(scope=scope, cat=cat, dist=dm, center=rd_center, last_t=now_ts, count=1)
                         fbuf.append(hit)
                     else:
+                        if now_ts <= hit['last_t']:
+                            claimed_fbuf_ids.add(id(hit))
+                            continue
                         hit['dist'] = dm
                         hit['center'] = rd_center
                         hit['last_t'] = now_ts
                         hit['count'] += 1
                     claimed_fbuf_ids.add(id(hit))
-                    if hit['emitted'] or not (dm <= 110 or hit['count'] >= 2):
+                    if not (dm <= 110 or hit['count'] >= 2):
                         continue
-                    hit['emitted'] = True
                     if pxy is None or len(pxy) != 2:
                         continue
                     px, py = float(pxy[0]), float(pxy[1])
@@ -763,16 +783,19 @@ class DiscoveryJournal:
                             return False
                         if result.frame_id in (rr.get('co_frame_buoy_ids') or ()):
                             return False
-                        return (
-                            abs(float(rr.get('last_seen') or 0.0) - now_ts) <= 10.0
-                            or (isinstance(rr.get('player_pose'), (list, tuple)) and len(rr['player_pose']) == 2
-                                and math.hypot(rr['player_pose'][0] - px, rr['player_pose'][1] - py) <= 80.0 * self.units)
-                        )
+                        return (tuple(str(rr.get(key)) for key in ('run_id', 'route_id', 'map_id')) == result.context
+                                and math.floor((rr['first_seen'] + 4 * 3600) / 86400) == cycle
+                                and 0 < now_ts - rr['capture_timestamp'] <= 10.0
+                                and abs(rr['ocr_distance_m'] - dm) <= 45
+                                and math.dist(rr['buoy_icon_center'], rd_center) <= 140.0)
 
-                    dup = next((rr for rr in reversed(target_rows) if _is_fallback_dup(rr)), None)
+                    dup = min((row for row in reversed(target_rows) if _is_fallback_dup(row)),
+                              key=lambda row: math.dist(row['buoy_icon_center'], rd_center), default=None)
                     if dup is not None:
                         claimed_row_keys.add((cat, id(dup)))
-                        dup['last_seen'] = now_ts
+                        dup.update(last_seen=observed_at, capture_timestamp=now_ts, frame_id=result.frame_id,
+                                   screen_xy=rd_center, world_3d_range_probe=probe_snapshot,
+                                   player_pose=[round(px, 1), round(py, 1)])
                         dup['observations'] = int(dup.get('observations') or 1) + 1
                         dup['ocr_distance_m'] = dm
                         dup['buoy_icon_center'] = rd_center
@@ -791,8 +814,8 @@ class DiscoveryJournal:
                             run_id=source.get('run_id'),
                             route_id=source.get('route_id'),
                             map_id=str(self.map_id),
-                            first_seen=now_ts,
-                            last_seen=now_ts,
+                            first_seen=observed_at,
+                            last_seen=observed_at,
                             capture_timestamp=now_ts,
                             frame_id=result.frame_id,
                             observations=1,
@@ -804,7 +827,6 @@ class DiscoveryJournal:
                             screen_xy=rd_center,
                             buoy_icon_center=rd_center,
                             player_pose=[round(px, 1), round(py, 1)],
-                            estimated_position=[round(px, 1), round(py, 1)],
                             world_3d_range_probe=probe_snapshot,
                         )
                         if same_cat_cnt >= 2:
@@ -993,8 +1015,8 @@ class DiscoveryJournal:
             state.binding_context = context
         from src.perception.world_range import unique_range_evidence
         rows = self.eggs if label == 'egg' else getattr(self.sightings, 'records', ())
-        count = sum(row.get('frame_id') == source['frame_id']
-                    and row.get('capture_timestamp') == source['captured_at'] for row in rows)
+        count = sum(row.get('capture_timestamp') == source['captured_at']
+                    and (label == 'egg' or row.get('frame_id') == source['frame_id']) for row in rows)
         range_evidence = unique_range_evidence(state.range_results.get(source['captured_at']),
             label=label, frame_id=source['frame_id'], captured_at=source['captured_at'],
             context=context, same_category_count=count)
@@ -1034,6 +1056,8 @@ class DiscoveryJournal:
                 record['fixed_site_binding'] = result
                 if result.get('source_evidence'):
                     record['fixed_site_binding_source'] = deepcopy(result['source_evidence'][-1])
+                if label == 'egg' and range_evidence is not None:
+                    self._discard_conflicting_egg_site(record, previous)
             # 多帧 2D 射线 + 3D 球面距联合补强：当单帧绑定仍停留在 bearing/ambiguous 时，
             # 统一对奇波蛋与特殊奇波运行多帧联合打分，支持近距竞争点自动区域合并
             if (result.get('status') not in ('catalog_associated', 'associated', 'region_merged')
@@ -1108,6 +1132,25 @@ class DiscoveryJournal:
         report['evidence'].append(dict(label=label, frame_id=source['frame_id'],
             captured_at=source['captured_at'], status=result['status'], site_id=result.get('site_id')))
         del report['evidence'][:-32]
+
+    def _discard_conflicting_egg_site(self, record, previous):
+        from src.map.bearing_catalog import egg_range_limit
+        from src.map.site_binding import _point
+        limit = egg_range_limit(record, self.units)
+        if limit is None:
+            return
+        association = record.get('fixed_site_association')
+        estimate = _point(association.get('catalog_position')) if isinstance(association, dict) else None
+        if estimate and limit.excludes(estimate):
+            record.pop('fixed_site_association', None)
+        position = _point(previous.get('catalog_position'))
+        if previous.get('status') != 'associated' or not position or not limit.excludes(position):
+            return
+        if record.get('fixed_site_id') == previous.get('site_id'):
+            record.pop('fixed_site_id', None)
+        for field in ('position', 'estimated_world'):
+            if _point(record.get(field)) == position:
+                record.pop(field, None)
 
     def configure_shared_icon_tracking(self, enabled, *, variant='tracked'):
         """仅由运行开始时冻结的 AA 模块选择启用；不改变旧 _track。"""
@@ -2150,7 +2193,10 @@ class DiscoveryJournal:
             if estimate is None and snap.get('status') == 'unique':
                 spot = snap['best']['position']
                 coords = f"方位交会推测刷新点 x {spot[0]:.1f} · y {spot[1]:.1f}"
-            self._log(f"特殊奇波图标发现 [{identity}] {coords}（未确认物种）", notify=True)
+            run_id = record.get('run_id') or (self._live_context and self._live_context[0])
+            notice = dict(record, map_id=self.map_id, run_id=run_id)
+            notify = self._special_notices.accept(notice, self._clock.time(), self.units)
+            self._log(f"特殊奇波图标发现 [{identity}] {coords}（未确认物种）", notify=notify)
         self._unnotified_ids = []
         self._pending.clear()
         # 大世界浮标及其OCR复核暂停；只保存小地图本身的确认与关联证据。

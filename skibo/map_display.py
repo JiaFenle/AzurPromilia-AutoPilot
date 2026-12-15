@@ -62,6 +62,10 @@ class MapDisplay:
         self._closed = False
         self.stats = dict(source_decodes=0, object_decodes=0, source_hashes=0, workers_peak=0)
 
+    def preparing(self):
+        with self._condition:
+            return any(job['state'] == 'preparing' for job in self._jobs.values())
+
     def register_download(self, source, entry, proofs):
         """仅资源安装工作器在exact PNG/hash及对象完整解码成功之后调用。"""
         try:

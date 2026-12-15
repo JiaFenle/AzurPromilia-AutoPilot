@@ -178,6 +178,17 @@ class AASessionTests(unittest.TestCase):
         self.detectors[detector].side_effect = detect
         return entered, release
 
+    def test_revoked_draft_cannot_consume_special_notification(self):
+        notice = dict(run_id='run-test', map_id='map-a', frame_id=1, fixed_site_id='site')
+        draft = self.session._view(self.journal)
+        self.assertTrue(draft._special_notices.accept(notice, 100., 1.))
+        self.journal._shared_runtime.epoch += 1
+        self.assertFalse(self.session._commit_capture(self.journal, draft))
+        accepted = self.session._view(self.journal)
+        self.assertTrue(accepted._special_notices.accept(dict(notice, frame_id=2), 101., 1.))
+        self.assertTrue(self.session._commit_capture(self.journal, accepted))
+        self.assertFalse(self.journal._special_notices.accept(dict(notice, frame_id=3), 102., 1.))
+
     def test_capture_is_fast_and_only_owner_runs_detection_offer_take(self):
         entered, release = self.block()
         started = time.perf_counter()

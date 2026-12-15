@@ -1,6 +1,7 @@
 import { ChildSessionPanel } from './ChildSessionPanel'
 import { AboutPage } from './AboutPage'
 import { AppearancePage } from './AppearancePage'
+import { StoragePage } from './StoragePage'
 import { SpecialKiboAlarmSettings } from './SpecialKiboAlarmSettings'
 import { BackgroundAutoMuteSettings } from './BackgroundAutoMuteSettings'
 import { ResourceSetupPanel } from '@/features/setup/ResourceSetupPanel'
@@ -206,21 +207,23 @@ export function SettingsPage() {
     if (raw === 'experimental' && experimentalUnlocked) return 'experimental'
     if (raw === 'keybindings') return 'keybindings'
     if (raw === 'flight-patrol' || raw === 'flight' || raw === 'patrol' || raw === 'error-control') return 'flight-patrol'
-    if (raw === 'environment' || raw === 'resources' || raw === 'child-session') return 'environment'
+    if (raw === 'environment' || raw === 'resources' || raw === 'storage' || raw === 'child-session') return 'environment'
     if (raw === 'debug-about' || raw === 'about' || raw === 'safety' || raw === 'debug') return 'debug-about'
     return 'general'
   }
 
   const activeTab = resolveTab(settingsSection)
-  const [envSubTab, setEnvSubTab] = useState<'resources' | 'child-session'>(
-    settingsSection === 'child-session' ? 'child-session' : 'resources',
+  const [envSubTab, setEnvSubTab] = useState<'resources' | 'storage' | 'child-session'>(
+    settingsSection === 'child-session' ? 'child-session' : settingsSection === 'storage' ? 'storage' : 'resources',
   )
-  const effectiveEnvTab: 'resources' | 'child-session' =
+  const effectiveEnvTab: 'resources' | 'storage' | 'child-session' =
     settingsSection === 'child-session'
       ? 'child-session'
-      : settingsSection === 'resources'
-        ? 'resources'
-        : envSubTab
+      : settingsSection === 'storage'
+        ? 'storage'
+        : settingsSection === 'resources'
+          ? 'resources'
+          : envSubTab
 
   const tabs: { key: ReturnType<typeof resolveTab>; title: string }[] = [
     { key: 'general', title: '通用与外观' },
@@ -431,6 +434,7 @@ export function SettingsPage() {
                   value={effectiveEnvTab}
                   options={[
                     { value: 'resources', label: '运行资源' },
+                    { value: 'storage', label: '存储管理' },
                     { value: 'child-session', label: '后台子会话' },
                   ]}
                   onValueChange={(value) => {
@@ -442,6 +446,8 @@ export function SettingsPage() {
               </div>
               {effectiveEnvTab === 'resources' ? (
                 <ResourceSetupPanel />
+              ) : effectiveEnvTab === 'storage' ? (
+                <StoragePage locked={childSessionLocked} />
               ) : (
                 <ChildSessionPanel locked={childSessionLocked} />
               )}

@@ -274,6 +274,15 @@ class ResourceSetup:
                 runtime_dependencies=runtime_dependencies,
                 sources=[dict(s) for s in MAP_DOWNLOAD_SOURCES],default_source='bwiki',active_source=self._source)
 
+    def worker_active(self):
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def referenced_tiles(self):
+        with self._lock:
+            return frozenset(tile['sha256'] for package in self._packages for entry in package['files']
+                             for tile in entry.get('tiles', {}).get('files', ()))
+
     def local_package_ids(self):
         """离线入口仅接受全部来自本包的资源，不发起远程请求。"""
         with self._lock:

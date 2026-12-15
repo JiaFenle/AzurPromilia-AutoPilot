@@ -59,6 +59,11 @@ function readToken(): string {
 }
 export const token = readToken()
 
+type StorageFilters = { mid: string; run: string; days: number }
+export type StoragePreview = { count: number; size: number; files: string[]; token: string; corridors: boolean }
+type StorageGroup = { title: string; count: number; size: number; available: number; protected: boolean }
+type StorageUsage = { groups: Record<string, StorageGroup>; runs: Record<string, string> }
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -151,6 +156,12 @@ export const api = {
   childSessionLaunchGame: (body: { exe_path?: string }) => post<{ ok: boolean; pid?: number; message?: string }>('/api/child-session/launch-game', body),
   childSessionClearAlert: () => post<ChildSessionStatus>('/api/child-session/clear-alert', {}),
   environment: () => get<EnvironmentStatus>('/api/environment'),
+  storageUsage: ({ mid, run, days }: StorageFilters) =>
+    get<StorageUsage>(`/api/storage/usage?${new URLSearchParams({ mid, run, days: String(days) })}`),
+  storagePreview: (filters: StorageFilters, categories: string[]) =>
+    post<StoragePreview>('/api/storage/preview', { ...filters, categories }),
+  storageCleanup: (token: string, confirm_corridors: boolean) =>
+    post<{ count: number; size: number; skipped: number }>('/api/storage/cleanup', { token, confirm_corridors }),
   resourceSetup: () => get<ResourceSetupStatus>('/api/setup/resources'),
   resourceSetupStart: (packageIds: string[], source?: string) => post<ResourceSetupStatus>('/api/setup/resources/start', source ? { package_ids: packageIds, source } : { package_ids: packageIds }),
   resourceSetupCancel: () => post<ResourceSetupStatus>('/api/setup/resources/cancel'),

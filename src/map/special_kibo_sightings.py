@@ -391,7 +391,8 @@ def egg_category_confirmed(record):
     return bool(record.get('world_confirmed') or record.get('world_buoy_confirmed')
                 or record.get('distance_confirmed') or record.get('model_temporal_confirmed')
                 or shared_egg_temporal_confirmed(record)
-                or record.get('observations', 0) >= 2 or _trusted_anchor(record))
+                or (record.get('source') != 'world_marker_fallback' and record.get('observations', 0) >= 2)
+                or _trusted_anchor(record))
 
 
 def observe_egg_sightings(records, detections, frame, *, units_per_meter,

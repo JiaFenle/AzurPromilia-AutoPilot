@@ -328,6 +328,13 @@ def score_catalog_sites_joint(record, sites, *, units_per_meter, ground_z_fn=Non
     ]
     if not site_list or not (_finite(units) and units > 0):
         return dict(status='unmatched', reason='no_sites', candidates=[], total_candidates=0, evidence={})
+    from src.map.bearing_catalog import egg_range_limit
+    limit = egg_range_limit(row, units)
+    if limit is not None:
+        site_list = [site for site in site_list if not limit.excludes(site['position'])]
+        if not site_list:
+            return dict(status='unmatched', reason='egg_range_conflict', candidates=[], total_candidates=0,
+                        evidence=dict(horizontal_limit_m=limit.max_units / units))
 
     # 1) 收集多帧 2D 方位观测：(px, py, bearing_deg_north_cw)
     rays_2d = []
@@ -636,7 +643,11 @@ def associate_egg_site(record, catalog, *, units_per_meter, source_fresh=False, 
             evidence.update(mode='bearing', bearing_deg=bearing, range_prior_m=[r_lo, r_hi],
                             ocr_distance_m=d_est, has_world_3d_target=w3_target is not None,
                             has_triangulated=tri_pos is not None)
+            from src.map.bearing_catalog import egg_range_limit
+            limit = egg_range_limit(row, units)
             for site in _entries(cat, 'eggs', {'egg'}):
+                if limit is not None and limit.excludes(site['position']):
+                    continue
                 dx, dy = (site['position'][i] - projection.player_pose[i] for i in (0, 1))
                 range_m = math.hypot(dx, dy) / units
                 if not r_lo <= range_m <= r_hi:

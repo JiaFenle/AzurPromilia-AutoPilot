@@ -38,6 +38,7 @@ from skibo.server.events import EventHub
 from skibo.server.api import DESKTOP_LAYERS, RAINBOW, Api
 from skibo.server.contract import COMMANDS, jsonable
 from skibo.special_kibo_alarm import AlarmError, MAX_MP3_BYTES
+from skibo.storage_manager import StorageManager
 from src.map.patrol_routes import MAX_ROUTE_DOCUMENT_BYTES, RouteError
 from src.map.map_upload import MAX_MAP_REQUEST
 
@@ -146,6 +147,18 @@ class ResourceSetupBody(BaseModel):
 class UpdateDownloadBody(BaseModel):
     url: StrictStr
     file_name: StrictStr = ''
+
+
+class StoragePreviewBody(BaseModel, extra='forbid'):
+    categories: list[StrictStr] = Field(min_length=1, max_length=10)
+    days: StrictInt = 0
+    mid: StrictStr = ''
+    run: StrictStr = ''
+
+
+class StorageConfirmBody(BaseModel, extra='forbid'):
+    token: StrictStr
+    confirm_corridors: StrictBool = False
 
 
 class SpecialKiboAlarmBody(BaseModel):
@@ -400,6 +413,26 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     app.state.hub = hub
     from skibo.github_update import CURRENT_VERSION, UpdateDownloader, check_github_updates
     update_downloader = UpdateDownloader(api.root)
+    storage = None
+
+    def storage_service():
+        nonlocal storage
+        if storage is None:
+            storage = StorageManager(api.root, api._resources().referenced_tiles())
+        return storage
+
+    def storage_session():
+        run = getattr(getattr(runtime, 'task', None), '_first_out', None)
+        saved = update_downloader.status().get('saved_path')
+        return dict(current_run=Path(run).name if run else '', current_update=Path(saved) if saved else None)
+
+    def check_storage_write():
+        if api.readonly:
+            raise HTTPException(403, '只读模式下不可清理运行数据')
+        if (api._resource_busy() or getattr(getattr(runtime, 'runner', None), 'stopping', False)
+                or api._resources().worker_active() or update_downloader.status()['status'] == 'downloading'
+                or (api._map_display is not None and api._map_display.preparing())):
+            raise HTTPException(409, '请等待任务、资源下载及地图生成结束后清理')
 
     def token_ok(value: str | None) -> bool:
         return bool(value) and hmac.compare_digest(str(value), token)
@@ -408,11 +441,12 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     async def guard(request: Request, call_next):
         read_path = request.url.path.rstrip('/')
         egg_path = read_path.startswith('/api/maps/') and '/egg-thief/' in read_path
-        headers = {'Cache-Control': 'no-store'} if egg_path else {}
+        storage_path = read_path.startswith('/api/storage/')
+        headers = {'Cache-Control': 'no-store'} if egg_path or storage_path else {}
         host = (request.headers.get('host') or '').rsplit(':', 1)[0].strip('[]')
         if host not in ALLOWED_HOSTS:
             return JSONResponse({'ok': False, 'error': 'forbidden host'}, 403, headers=headers)
-        protected_read = (egg_path or read_path.startswith('/api/map-icons/')
+        protected_read = (egg_path or storage_path or read_path.startswith('/api/map-icons/')
                           or read_path.startswith('/api/runs/export/')
                           or read_path.startswith('/api/ai/')
                           or read_path in ('/api/cloud-game', '/api/schedules', '/api/settings/all', '/api/daily-summary')
@@ -427,7 +461,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         if (protected_read or request.method not in ('GET', 'HEAD', 'OPTIONS')) and not token_ok(request.headers.get(TOKEN_HEADER)):
             return JSONResponse({'ok': False, 'error': 'missing or invalid token'}, 401, headers=headers)
         response = await call_next(request)
-        if egg_path:
+        if egg_path or storage_path:
             response.headers['Cache-Control'] = 'no-store'
         return response
 
@@ -461,6 +495,33 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     def environment():
         return JSONResponse(api.environment(), headers={'Cache-Control': 'no-store'})
 
+    @app.get('/api/storage/usage')
+    def storage_usage(days: int = 0, mid: str = '', run: str = ''):
+        with api._lock:
+            service, session = storage_service(), storage_session()
+        try:
+            return service.scan(days, mid, run, **session)[0]
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post('/api/storage/preview')
+    def storage_preview(body: StoragePreviewBody):
+        with api._lock:
+            check_storage_write()
+            try:
+                return storage_service().preview(**body.model_dump(), **storage_session())
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+
+    @app.post('/api/storage/cleanup')
+    def storage_cleanup(body: StorageConfirmBody):
+        with api._lock:
+            check_storage_write()
+            try:
+                return storage_service().cleanup(**body.model_dump(), **storage_session())
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+
     @app.get('/api/updates/check')
     def updates_check():
         try:
@@ -475,7 +536,8 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         if api.readonly:
             raise HTTPException(403, '只读模式下不可下载更新包')
         try:
-            result = update_downloader.start(body.url, body.file_name)
+            with api._lock:
+                result = update_downloader.start(body.url, body.file_name)
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
@@ -493,7 +555,8 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         if api.readonly:
             raise HTTPException(403, '只读模式下不可安装更新')
         try:
-            result = update_downloader.apply_downloaded()
+            with api._lock:
+                result = update_downloader.apply_downloaded()
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
