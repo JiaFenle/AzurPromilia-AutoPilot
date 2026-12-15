@@ -10,12 +10,15 @@ from src.map.wasd_navigation import NavigationError
 
 POLICY_KEY = '航线失败处理'
 ESC_BYPASS_KEY = '跳过 Esc 熔断（实验）'
+RETRY_ENABLE_KEY = '单条航线失败重试'
 RETRY_LIMIT_KEY = '单条航线最大重试次数'
 DEFAULT_ROUTE_RETRIES = 2
 MAX_ROUTE_RETRIES = 10
 
 
 def route_retry_limit(config):
+    if config.get(RETRY_ENABLE_KEY) is False:
+        return 0
     value = config.get(RETRY_LIMIT_KEY, DEFAULT_ROUTE_RETRIES)
     if type(value) is not int:
         return DEFAULT_ROUTE_RETRIES
@@ -61,7 +64,9 @@ def policy_steps(policy: 'Policy') -> tuple[str, ...]:
 def policy_for(config):
     value = config.get(POLICY_KEY, '')
     if value == '':
-        return Policy.DEFER if config.get(LEGACY_KEY) is True else Policy.RETRY_THEN_SKIP
+        if config.get(LEGACY_KEY) is True:
+            return Policy.DEFER
+        return Policy.RETRY_THEN_SKIP if config.get(RETRY_ENABLE_KEY) is True else Policy.REJOIN_THEN_SKIP
     try:
         return Policy(value)
     except ValueError:

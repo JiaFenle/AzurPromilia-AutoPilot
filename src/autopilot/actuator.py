@@ -197,11 +197,11 @@ class Actuator:
         if type(duration) not in (int,float) or not math.isfinite(duration) or not .05 <= duration <= .3:
             raise ActuatorError('刹车点按时长无效')
         self.flight.release_all()
-        self.clock.sleep(0.06)
+        self.clock.sleep(0.10)
         if not (self.input_allowed(self.task) and self.strict()):
             self.stats["brakes_skipped"] += 1
             return False
-        pulse = self.flight.cardinal_pulse("S", duration, max_wall_seconds=0.5,
+        pulse = self.flight.cardinal_pulse("W", duration, max_wall_seconds=0.5,
                                            screen_guard=self.guard)
         if pulse is None or not pulse.release_confirmed or pulse.interruption_reason:
             self.stats["brakes_skipped"] += 1

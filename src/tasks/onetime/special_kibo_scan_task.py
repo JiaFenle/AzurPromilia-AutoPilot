@@ -78,7 +78,7 @@ from src.map.planner import PlanError, plan_cruise
 from src.map.patrol_routes import LANDING_SECONDS_MAX, consume_departure, departure_count, effective_altitude_mode, plan_authored_departure
 from src.map.patrol_recovery import (Candidate, ESC_RECOVERY_KEY, ESC_BYPASS_KEY, PatrolDepartureError, PatrolLandingError,
                                      PatrolObservationError, POLICY_KEY, POLICY_LABELS, Policy, RouteExecutionFailure,
-                                     DEFAULT_ROUTE_RETRIES, MAX_ROUTE_RETRIES, RETRY_LIMIT_KEY,
+                                     DEFAULT_ROUTE_RETRIES, MAX_ROUTE_RETRIES, RETRY_ENABLE_KEY, RETRY_LIMIT_KEY,
                                      policy_for, policy_steps, route_retry_limit)
 from src.autopilot import (BACKGROUND_CONFIG_KEY, CAMERA_COURSE_CONFIG_KEY, HUD_CONFIG_KEY,
                            LEGACY_SCHEME_CONFIG_KEY, MAP_EXPLORATION_CONFIG_KEY, PIVOT_TAP_SCALE_CONFIG_KEY,
@@ -481,6 +481,10 @@ class SpecialKiboScanTask(BaseGameTask):
             "巡航航线": [],
             "巡航循环次数": 1,
             "循环完成后自动关机": False,
+            "首次疑似停车复检": False,
+            "巡航小地图留图复检": False,
+            "首次疑似停车复检": "巡航首次发现疑似特殊奇波时停车 3 秒做同帧双标识复检（默认关闭）。",
+            "巡航小地图留图复检": "巡航中按设定间距保存小地图原图并在结束后自动复检与补扫（默认关闭）。",
             "小地图留图间距(米)": 50,
             DAILY_CLAIM_HOUR_KEY: f"{DAILY_CLAIM_DEFAULT_HOUR}点",
             "_全图巡航时长上限(秒)": 7200,
@@ -497,6 +501,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "按键_奇波技能": "q",
             "按键_冲刺": "shift",
             POLICY_KEY: '',
+            RETRY_ENABLE_KEY: False,
             RETRY_LIMIT_KEY: DEFAULT_ROUTE_RETRIES,
             ESC_RECOVERY_KEY: False,
             ESC_BYPASS_KEY: False,
@@ -608,6 +613,7 @@ class SpecialKiboScanTask(BaseGameTask):
             "按键_奇波技能": "奇波技能按键（默认 Q）。",
             "按键_冲刺": "陆行与飞行冲刺按键（默认 Shift）。",
             POLICY_KEY: '路径移动失败时，默认回到起点重试，次数用尽后跳过本线。手动停止或未确认松键时停止巡航。',
+            RETRY_ENABLE_KEY: "勾选后启用单条航线异常回起点重试（默认关闭，按原地接回/跳过处理）。",
             RETRY_LIMIT_KEY: '起点重跑策略下每条航线每轮单独计数，不含首次执行。默认 2 次，设为 0 则不重试。',
             ESC_BYPASS_KEY: '实验性功能。Esc 校验未通过时仍按原传送故障策略处理。',
             ESC_RECOVERY_KEY: '已保存航线遇到部分传送故障时，确认 Esc 菜单开关正常后才允许重试或跳过本线。',
@@ -8784,7 +8790,7 @@ class SpecialKiboScanTask(BaseGameTask):
                 )
             sightings = SpecialKiboSightings(self._first_out / "special_icons",
                 map_id=self._patrol_map_id, units_per_meter=self._patrol_units,
-                require_first_review=True,
+                require_first_review=bool(self.config.get('首次疑似停车复检', False)),
                 radius_m=self._patrol_minimap_radius_m,
                 candidates=list(self._patrol_catalog.points))
             self._discoveries = DiscoveryJournal(
@@ -8795,9 +8801,12 @@ class SpecialKiboScanTask(BaseGameTask):
                 radius_m=self._patrol_minimap_radius_m, report=report, log=self.log_info, ocr=self.ocr,
                 discover_m=world_map.minimap.discover_m, max_range_m=world_map.minimap.forget_m,
                 show_count=lambda count, path: self.info_set(self.tr("Special icon sightings"), f"{count} | {path}"))
-            from src.map.patrol_minimap_review import PatrolMinimapReview
-            self._minimap_review = PatrolMinimapReview(self._first_out, self._patrol_map_id,
-                self._patrol_units, self.config.get('小地图留图间距(米)', 50))
+            if bool(self.config.get('巡航小地图留图复检', False)):
+                from src.map.patrol_minimap_review import PatrolMinimapReview
+                self._minimap_review = PatrolMinimapReview(self._first_out, self._patrol_map_id,
+                    self._patrol_units, self.config.get('小地图留图间距(米)', 50))
+            else:
+                self._minimap_review = None
             if not self._diagnostic_images_enabled() and getattr(self._discoveries, "snapshots", None) is not None:
                 self._discoveries.snapshots.directory = None
             self._shared_icon_source_context = None

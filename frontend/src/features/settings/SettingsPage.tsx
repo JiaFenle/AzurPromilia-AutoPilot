@@ -203,33 +203,33 @@ export function SettingsPage() {
   const { settingsSection, setSettingsSection, experimentalUnlocked, showTerrain3D, setShowTerrain3D, showGathering, setShowGathering, showWorkflows, setShowWorkflows } = useUi()
   const cats = visibleConfigCategories(schema.data?.categories, schema.data?.experiments, experimentalUnlocked)
 
-  const resolveTab = (raw: string): 'general' | 'keybindings' | 'flight-patrol' | 'environment' | 'storage' | 'debug-about' | 'experimental' => {
+  const resolveTab = (raw: string): 'general' | 'keybindings' | 'flight-patrol' | 'environment' | 'debug-about' | 'experimental' => {
     if (raw === 'experimental' && experimentalUnlocked) return 'experimental'
     if (raw === 'keybindings') return 'keybindings'
     if (raw === 'flight-patrol' || raw === 'flight' || raw === 'patrol' || raw === 'error-control') return 'flight-patrol'
-    if (raw === 'environment' || raw === 'resources' || raw === 'child-session') return 'environment'
-    if (raw === 'storage') return 'storage'
+    if (raw === 'environment' || raw === 'resources' || raw === 'storage' || raw === 'child-session') return 'environment'
     if (raw === 'debug-about' || raw === 'about' || raw === 'safety' || raw === 'debug') return 'debug-about'
     return 'general'
   }
 
   const activeTab = resolveTab(settingsSection)
-  const [envSubTab, setEnvSubTab] = useState<'resources' | 'child-session'>(
-    settingsSection === 'child-session' ? 'child-session' : 'resources',
+  const [envSubTab, setEnvSubTab] = useState<'resources' | 'storage' | 'child-session'>(
+    settingsSection === 'child-session' ? 'child-session' : settingsSection === 'storage' ? 'storage' : 'resources',
   )
-  const effectiveEnvTab: 'resources' | 'child-session' =
+  const effectiveEnvTab: 'resources' | 'storage' | 'child-session' =
     settingsSection === 'child-session'
       ? 'child-session'
-      : settingsSection === 'resources'
-        ? 'resources'
-        : envSubTab
+      : settingsSection === 'storage'
+        ? 'storage'
+        : settingsSection === 'resources'
+          ? 'resources'
+          : envSubTab
 
   const tabs: { key: ReturnType<typeof resolveTab>; title: string }[] = [
     { key: 'general', title: '通用与外观' },
     { key: 'keybindings', title: '按键与热键' },
     { key: 'flight-patrol', title: '飞控与巡航' },
     { key: 'environment', title: '运行环境' },
-    { key: 'storage', title: '存储管理' },
     { key: 'debug-about', title: '调试与关于' },
     ...(experimentalUnlocked ? [{ key: 'experimental' as const, title: '实验性选项' }] : []),
   ]
@@ -306,8 +306,6 @@ export function SettingsPage() {
       </aside>
       <main className="min-w-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-3xl px-10 py-8">
-          {activeTab === 'storage' && <StoragePage locked={childSessionLocked} />}
-
           {activeTab === 'general' && (
             <div className="space-y-8">
               <AppearancePage />
@@ -436,6 +434,7 @@ export function SettingsPage() {
                   value={effectiveEnvTab}
                   options={[
                     { value: 'resources', label: '运行资源' },
+                    { value: 'storage', label: '存储管理' },
                     { value: 'child-session', label: '后台子会话' },
                   ]}
                   onValueChange={(value) => {
@@ -447,6 +446,8 @@ export function SettingsPage() {
               </div>
               {effectiveEnvTab === 'resources' ? (
                 <ResourceSetupPanel />
+              ) : effectiveEnvTab === 'storage' ? (
+                <StoragePage locked={childSessionLocked} />
               ) : (
                 <ChildSessionPanel locked={childSessionLocked} />
               )}

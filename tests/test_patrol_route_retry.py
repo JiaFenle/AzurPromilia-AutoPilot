@@ -25,6 +25,7 @@ class RouteRetryTests(unittest.TestCase):
     def make(self, names='AB', limit=None):
         task = self._build_batch_task([self._make_route(n, n) for n in names])
         task.config['航线失败处理'] = ''
+        task.config['单条航线失败重试'] = True
         if limit is not None:
             task.config[LIMIT] = limit
         self.task = task
@@ -323,6 +324,8 @@ class RouteRetryTests(unittest.TestCase):
         meta=Api._item(object.__new__(Api),LIMIT,task.default_config,
                        task.config_description,task.config_type,task.config)
         self.assertEqual(meta['value'],2)
+        self.assertIs(task.default_config['单条航线失败重试'], False)
+        self.assertEqual(policy_for(task.default_config),Policy.REJOIN_THEN_SKIP)
         self.assertEqual(policy_for(task.config),Policy.RETRY_THEN_SKIP)
         self.assertEqual(policy_for({POLICY_KEY:'rejoin_then_skip'}),Policy.REJOIN_THEN_SKIP)
         self.assertEqual([route_retry_limit({LIMIT:v}) for v in [None,True,-1,0,4,12]], [2,2,0,0,4,10])
