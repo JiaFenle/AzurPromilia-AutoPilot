@@ -8,10 +8,20 @@ import time
 _WM_NCLBUTTONDOWN = 0x00A1
 _HTCAPTION = 2
 _VK_LBUTTON = 0x01
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
 _SWP_NOZORDER = 0x0004
 _SWP_NOACTIVATE = 0x0010
-_MIN_LOGICAL_W = 1100
-_MIN_LOGICAL_H = 700
+_HWND_TOPMOST = -1
+_HWND_NOTOPMOST = -2
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x00000008
+_SWP_SHOWWINDOW = 0x0040
+_SW_MAXIMIZE = 3
+_SW_RESTORE = 9
+_MINIMAP_LOGICAL_SIZE = 420
+_MIN_LOGICAL_W = 420
+_MIN_LOGICAL_H = 320
 _DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
 _MONITOR_DEFAULTTONEAREST = 2
 _RESIZE_DIRS = frozenset((
@@ -34,16 +44,16 @@ class _MonitorInfo(ctypes.Structure):
 def _compute_resize_min_size(dpi: int, cur_w: int, cur_h: int, work_w: int = 0, work_h: int = 0, *, physical_coords: bool = True) -> tuple[int, int]:
     """计算与当前坐标系一致的最小宽高；绝不超出当前屏幕工作区，也不在点击瞬间强行拉宽已更小的窗口。"""
     scale = (dpi / 96.0) if (physical_coords and dpi >= 72) else 1.0
-    min_w = max(800, int(round(_MIN_LOGICAL_W * scale)))
-    min_h = max(560, int(round(_MIN_LOGICAL_H * scale)))
+    min_w = max(360, int(round(_MIN_LOGICAL_W * scale)))
+    min_h = max(280, int(round(_MIN_LOGICAL_H * scale)))
     if work_w > 0:
-        min_w = min(min_w, max(640, int(work_w * 0.85)))
+        min_w = min(min_w, max(360, int(work_w * 0.85)))
     if work_h > 0:
-        min_h = min(min_h, max(480, int(work_h * 0.85)))
+        min_h = min(min_h, max(280, int(work_h * 0.85)))
     if cur_w > 0:
-        min_w = min(min_w, max(640, cur_w))
+        min_w = min(min_w, max(360, cur_w))
     if cur_h > 0:
-        min_h = min(min_h, max(480, cur_h))
+        min_h = min(min_h, max(280, cur_h))
     return min_w, min_h
 
 
@@ -152,10 +162,131 @@ def _start_win32_resize(hwnd: int, action: str) -> None:
     threading.Thread(target=_worker, name='apap-window-resize', daemon=True).start()
 
 
+def _is_topmost(hwnd: int) -> bool:
+    if sys.platform != 'win32' or not hwnd:
+        return False
+    try:
+        return bool(ctypes.windll.user32.GetWindowLongW(wintypes.HWND(hwnd), _GWL_EXSTYLE) & _WS_EX_TOPMOST)
+    except Exception:
+        return False
+
+
+def _set_topmost(hwnd: int, on: bool) -> bool:
+    if sys.platform != 'win32' or not hwnd:
+        return False
+    try:
+        ctypes.windll.user32.SetWindowPos(
+            wintypes.HWND(hwnd),
+            wintypes.HWND(_HWND_TOPMOST if on else _HWND_NOTOPMOST),
+            0, 0, 0, 0,
+            _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+        )
+        return _is_topmost(hwnd)
+    except Exception:
+        return False
+
+
+def _window_dpi(hwnd: int) -> int:
+    try:
+        dpi = int(ctypes.windll.user32.GetDpiForWindow(wintypes.HWND(hwnd)))
+        if dpi >= 72:
+            return dpi
+    except Exception:
+        pass
+    return 96
+
+
+def _monitor_work_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    try:
+        user32 = ctypes.windll.user32
+        hmon = user32.MonitorFromWindow(wintypes.HWND(hwnd), _MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        info = _MonitorInfo()
+        info.cbSize = ctypes.sizeof(_MonitorInfo)
+        if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            r = info.rcWork
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        pass
+    return None
+
+
+def _toggle_minimap_pin(hwnd: int, saved_state: dict) -> tuple[bool, bool]:
+    """Toggle topmost minimap mode: shrink to a square window on pin, restore previous bounds/maximized state on unpin."""
+    if sys.platform != 'win32' or not hwnd:
+        return False, False
+    user32 = ctypes.windll.user32
+    hw = wintypes.HWND(hwnd)
+    entering = not _is_topmost(hwnd)
+    if entering:
+        was_zoomed = bool(user32.IsZoomed(hw))
+        rect = wintypes.RECT()
+        got_rect = bool(user32.GetWindowRect(hw, ctypes.byref(rect)))
+        work = _monitor_work_rect(hwnd)
+        if got_rect:
+            saved_state['bounds'] = (
+                int(rect.left),
+                int(rect.top),
+                max(200, int(rect.right - rect.left)),
+                max(200, int(rect.bottom - rect.top)),
+            )
+        saved_state['was_zoomed'] = was_zoomed
+        if was_zoomed:
+            user32.ShowWindow(hw, _SW_RESTORE)
+        scale = _window_dpi(hwnd) / 96.0
+        sq = max(360, int(round(_MINIMAP_LOGICAL_SIZE * scale)))
+        if work is not None:
+            wl, wt, wr, wb = work
+            sq = min(sq, max(320, wr - wl - 32), max(320, wb - wt - 32))
+            if was_zoomed or not got_rect:
+                margin = int(round(16 * scale))
+                nx = wr - sq - margin
+                ny = wt + margin
+            else:
+                nx = max(wl, min(int(rect.right) - sq, wr - sq))
+                ny = max(wt, min(int(rect.top), wb - sq))
+        elif got_rect:
+            nx = int(rect.right) - sq
+            ny = int(rect.top)
+        else:
+            nx, ny = 80, 80
+        user32.SetWindowPos(
+            hw,
+            wintypes.HWND(_HWND_TOPMOST),
+            int(nx), int(ny), int(sq), int(sq),
+            _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
+        )
+        return _is_topmost(hwnd), bool(user32.IsZoomed(hw))
+    else:
+        was_zoomed = bool(saved_state.pop('was_zoomed', False))
+        bounds = saved_state.pop('bounds', None)
+        if was_zoomed:
+            user32.SetWindowPos(
+                hw,
+                wintypes.HWND(_HWND_NOTOPMOST),
+                0, 0, 0, 0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE,
+            )
+            user32.ShowWindow(hw, _SW_MAXIMIZE)
+        elif bounds is not None:
+            bx, by, bw, bh = bounds
+            user32.SetWindowPos(
+                hw,
+                wintypes.HWND(_HWND_NOTOPMOST),
+                int(bx), int(by), int(bw), int(bh),
+                _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
+            )
+        else:
+            _set_topmost(hwnd, False)
+        return _is_topmost(hwnd), bool(user32.IsZoomed(hw))
+
+
 class DesktopChrome:
     def __init__(self, window):
         self.window = window
         self.maximized = False
+        self._pin_saved = {}
         window.events.maximized += self._maximized
         window.events.restored += self._restored
 
@@ -170,7 +301,11 @@ class DesktopChrome:
         self.maximized = False
 
     def state(self):
-        return {'ok': True, 'maximized': bool(self.maximized)}
+        try:
+            top = _is_topmost(self.hwnd)
+        except Exception:
+            top = False
+        return {'ok': True, 'maximized': bool(self.maximized), 'always_on_top': top}
 
     def _start_native_nc_action(self, ht_code: int):
         """使用 Windows 原生 WM_NCLBUTTONDOWN(HT*) 拖动或缩放无边框窗口，绕开 pywebview JS 拖动卡死。"""
@@ -217,6 +352,9 @@ class DesktopChrome:
             else:self.window.restore()
             self.maximized = target
         elif action == 'close':self.window.destroy()
+        elif action == 'pin':
+            _top, zoomed = _toggle_minimap_pin(self.hwnd, self._pin_saved)
+            self.maximized = zoomed
         elif action == 'drag':self._start_native_drag()
         elif action in _RESIZE_DIRS:
             if not self.maximized:
@@ -231,7 +369,11 @@ class DesktopChrome:
                 if hwnd:
                     _start_win32_resize(hwnd, action)
         else:raise ValueError('未知窗口操作')
-        return {'ok': True, 'maximized': self.maximized}
+        try:
+            top = _is_topmost(self.hwnd)
+        except Exception:
+            top = False
+        return {'ok': True, 'maximized': self.maximized, 'always_on_top': top}
 
 
 class NativeDesktopChrome:
@@ -241,6 +383,7 @@ class NativeDesktopChrome:
         self._proc = proc
         self._hwnd = int(hwnd or 0)
         self.maximized = False
+        self._pin_saved = {}
 
     @property
     def hwnd(self):
@@ -256,7 +399,7 @@ class NativeDesktopChrome:
 
     def state(self):
         self.maximized = self._is_zoomed()
-        return {'ok': True, 'maximized': self.maximized}
+        return {'ok': True, 'maximized': self.maximized, 'always_on_top': _is_topmost(self._hwnd)}
 
     def _send(self, token: str):
         stdin = getattr(self._proc, 'stdin', None)
@@ -276,6 +419,9 @@ class NativeDesktopChrome:
             self._send('MAXIMIZE')
         elif action == 'close':
             self._send('CLOSE')
+        elif action == 'pin':
+            _top, zoomed = _toggle_minimap_pin(self._hwnd, self._pin_saved)
+            self.maximized = zoomed
         elif action == 'drag':
             self._send('DRAG')
         elif action in _RESIZE_DIRS:
@@ -283,4 +429,4 @@ class NativeDesktopChrome:
                 _start_win32_resize(self._hwnd, action)
         else:
             raise ValueError('未知窗口操作')
-        return {'ok': True, 'maximized': self.maximized}
+        return {'ok': True, 'maximized': self.maximized, 'always_on_top': _is_topmost(self._hwnd)}

@@ -245,7 +245,7 @@ export function RuntimeTools({ mini = false }: { mini?: boolean }) {
             size="icon-sm"
             variant="ghost"
             aria-label="运行日志与诊断"
-            className={cn('relative h-8 w-8 shrink-0 rounded-lg', open && 'bg-accent text-foreground')}
+            className={cn('relative h-8 w-8 shrink-0 rounded-lg', open ? 'bg-accent text-foreground' : 'text-muted-foreground hover:text-foreground')}
             onClick={() => setOpen(!open)}
           >
             <ScrollText className="size-4" />

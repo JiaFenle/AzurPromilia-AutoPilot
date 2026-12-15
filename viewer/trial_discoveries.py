@@ -78,7 +78,7 @@ def _map_matches(row, report, names, run_id):
 def _image_path(root, run_id, kind, row):
     if kind == 'minimap':
         reference = row.get('image')
-        if not isinstance(reference, str) or not re.fullmatch(r'minimap_\d{6}\.png', reference):
+        if not isinstance(reference, str) or not re.fullmatch(r'minimap_\d{6}\.(?:jpg|png)', reference):
             raise ValueError('复检原图引用无效')
         relative = Path('minimap_review') / reference
     elif kind == 'special':

@@ -165,12 +165,13 @@ export const api = {
   resourceSetup: () => get<ResourceSetupStatus>('/api/setup/resources'),
   resourceSetupStart: (packageIds: string[], source?: string) => post<ResourceSetupStatus>('/api/setup/resources/start', source ? { package_ids: packageIds, source } : { package_ids: packageIds }),
   resourceSetupCancel: () => post<ResourceSetupStatus>('/api/setup/resources/cancel'),
-  windowState: () => get<{ ok: boolean; maximized: boolean; error?: string }>('/api/native/window'),
+  windowState: () => get<{ ok: boolean; maximized: boolean; always_on_top?: boolean; error?: string }>('/api/native/window'),
   windowCommand: (
     action:
       | 'minimize'
       | 'maximize'
       | 'close'
+      | 'pin'
       | 'drag'
       | 'resize-n'
       | 'resize-s'
@@ -181,7 +182,7 @@ export const api = {
       | 'resize-se'
       | 'resize-sw',
   ) =>
-    post<{ ok: boolean; maximized: boolean; error?: string }>(`/api/native/window/${action}`),
+    post<{ ok: boolean; maximized: boolean; always_on_top?: boolean; error?: string }>(`/api/native/window/${action}`),
   toggleGameBorderless: () =>
     post<{ ok: boolean; mode?: string; width?: number; height?: number; message?: string; error?: string }>('/api/game/borderless'),
   logs: () =>

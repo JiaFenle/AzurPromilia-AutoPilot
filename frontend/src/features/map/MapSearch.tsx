@@ -44,7 +44,7 @@ export function MapSearch() {
   const point = mapPoint?.mapId === mapId ? mapPoint : null
   return (    <Popover open={mapSearchOpen} onOpenChange={setMapSearchOpen}>
       <PopoverTrigger asChild>
-        <Button aria-label="搜索地图" variant="ghost" size="sm" className={`h-10 px-4 ${pill}`}>
+        <Button aria-label="搜索地图" variant="ghost" size="sm" className={`h-9 px-3.5 ${pill}`}>
           <Search />
           搜索
         </Button>

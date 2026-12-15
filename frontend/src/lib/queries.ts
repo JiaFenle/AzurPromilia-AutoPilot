@@ -140,7 +140,8 @@ export function useSpecialKiboAlarmSet() {
 export function useManualObservation(mid: string) {
   const hudPref = useUi(s => s.persistentCoordinates)
   const scanPref = useUi(s => s.persistentScan)
-  const preference = hudPref || scanPref
+  const pinnedMode = useUi(s => s.pinnedMode)
+  const preference = hudPref || scanPref || pinnedMode
   const connected = useEngine(s => s.connected)
   const busy = useEngine(s => isTaskActive(s.snapshot) || s.snapshot.recording_active === true || s.snapshot.phase === '正在停止…')
   const recordingGuide = useUi(s => s.recordingGuide)
@@ -379,7 +380,7 @@ export const useWindowCommand = () => {
     mutationKey: ['desktop-window'],
     mutationFn: api.windowCommand,
     onSuccess: (result) => {
-      if (result.ok) queryClient.setQueryData(['desktop-window-state'], { ok: true, maximized: result.maximized })
+      if (result.ok) queryClient.setQueryData(['desktop-window-state'], { ok: true, maximized: result.maximized, always_on_top: result.always_on_top })
     },
   })
 }

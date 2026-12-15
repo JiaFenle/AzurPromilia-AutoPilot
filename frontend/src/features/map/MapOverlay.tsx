@@ -1,5 +1,5 @@
 import { LAYER_GROUPS, PAGE_TITLES } from '@/lib/layer-profiles'
-import { ChevronDown, ChevronRight, Crosshair, Layers, LocateFixed, Maximize, PanelRightClose, PanelRightOpen } from 'lucide-react'
+import { ChevronDown, ChevronRight, Crosshair, Layers, LocateFixed, Maximize, PanelRightClose, PanelRightOpen, Pause, Play, Square } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Badge } from '@/components/ui/badge'
@@ -16,6 +16,7 @@ import {
   useConfigSet,
   useHealth,
   useLayerDefs,
+  useEngineCommand,
   useMaps,
   useManualObservation,
   useOfficialPoints,
@@ -66,7 +67,10 @@ export function MapOverlay() {
         {panelOpen && <CollapsePanelButton />}
         {!panelOpen && <ExpandPanelButton />}
       </div>
-      <CursorReadout />
+      <div data-map-name-occluder className="absolute bottom-3 left-3 flex items-center gap-2">
+        <PinnedEngineButton />
+        <CursorReadout />
+      </div>
       <div
         data-map-name-occluder
         className={`absolute right-3 bottom-3 flex flex-col p-1 ${pill} [&_button]:rounded-full`}
@@ -365,10 +369,10 @@ function MapSwitcher() {
     return a.name.localeCompare(b.name, 'zh-CN')
   })
   return (
-    <div className={`p-0.5 ${glass}`}>
+    <div className={(!active && !(taskMap && taskMap.value !== mapId && taskMap.value !== maps.data?.find((map) => map.id === mapId)?.name) && !write.error && !preferences.error) ? pill : `p-0.5 ${glass}`}>
       <Select
         aria-label="地图"
-        className="h-9 w-40 rounded-xl border-0 bg-transparent font-medium"
+        className="h-9 w-38 rounded-full border-0 bg-transparent px-3.5 font-medium"
         value={mapId}
         disabled={active || pending || mapPending || preferences.isPending}
         onValueChange={select}
@@ -671,7 +675,7 @@ function FocusRoutesButton() {
         aria-label="聚焦线路"
         disabled={!pts.length}
         onClick={() => mapController.fitPoints(pts)}
-        className={`size-10 shrink-0 rounded-full ${pill}`}
+        className={`size-9 shrink-0 rounded-full ${pill}`}
       >
         <Crosshair />
       </Button>
@@ -688,7 +692,7 @@ function CollapsePanelButton() {
         variant="ghost"
         aria-label="收起面板"
         onClick={() => setPanelOpen(false)}
-        className={`size-10 shrink-0 rounded-full ${pill}`}
+        className={`size-9 shrink-0 rounded-full ${pill}`}
       >
         <PanelRightClose />
       </Button>
@@ -708,7 +712,7 @@ function ExpandPanelButton() {
     <Button
       variant="ghost"
       onClick={() => setPanelOpen(true)}
-      className={`h-10 shrink-0 gap-2 px-3.5 text-xs font-medium shadow-sm ${pill}`}
+      className={`h-9 shrink-0 gap-1.5 px-3 text-xs font-medium shadow-sm ${pill}`}
     >
       <PanelRightOpen className="size-4 text-primary" />
       {label}
@@ -826,7 +830,7 @@ function LayersButton() {
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="ghost" className={`h-10 gap-2 pr-2.5 pl-4 ${pill}`}>
+        <Button variant="ghost" className={`h-9 gap-1.5 pr-2 pl-3.5 ${pill}`}>
           <Layers /> 图层
           <span className="min-w-6 rounded-full bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground tabular-nums">
             {on}
@@ -1187,6 +1191,82 @@ function SpeciesFilters({ embedded = false }: { embedded?: boolean }) {
   )
 }
 
+function PinnedEngineButton() {
+  const pinnedMode = useUi((s) => s.pinnedMode)
+  const qc = useQueryClient()
+  const { snapshot, connected } = useEngine()
+  const command = useEngineCommand()
+  if (!pinnedMode) return null
+  const active = isTaskActive(snapshot)
+  const running = snapshot.running === true
+  const paused = snapshot.paused === true
+  const mutate = command.mutate
+  const start = () => mutate('start')
+  const pause = () => mutate('pause')
+  const resume = () => mutate('resume')
+  const stop = () => mutate('stop', { onSettled: () => { void qc.invalidateQueries({ queryKey: ['mill-status'] }) } })
+  if (!connected || (active && !running && !paused)) {
+    return (
+      <Tip content={!connected ? '\u540e\u7aef\u672a\u8fde\u63a5\uff1b\u70b9\u51fb\u5c1d\u8bd5\u505c\u6b62' : '\u505c\u6b62\u4efb\u52a1\uff08Esc\uff09'} side="top">
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label="\u5168\u5c40\u505c\u6b62"
+          className={`size-9 shrink-0 rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive ${pill}`}
+          disabled={command.isPending}
+          onClick={stop}
+        >
+          <Square className="size-3.5" />
+        </Button>
+      </Tip>
+    )
+  }
+  if (running || paused) {
+    return (
+      <div className={`flex h-9 shrink-0 items-center gap-0.5 px-1 ${pill}`}>
+        <Tip content={running ? '\u6682\u505c\u4efb\u52a1' : '\u7ee7\u7eed\u8fd0\u884c'} side="top">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label={running ? '\u6682\u505c\u4efb\u52a1' : '\u7ee7\u7eed\u8fd0\u884c'}
+            className={running ? 'size-7 rounded-full text-amber-600 hover:bg-amber-500/10 hover:text-amber-600 dark:text-amber-400' : 'size-7 rounded-full text-primary hover:bg-primary/10 hover:text-primary'}
+            disabled={command.isPending}
+            onClick={running ? pause : resume}
+          >
+            {running ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
+          </Button>
+        </Tip>
+        <Tip content="\u505c\u6b62\u4efb\u52a1\uff08Esc\uff09" side="top">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="\u5168\u5c40\u505c\u6b62"
+            className="size-7 rounded-full text-destructive hover:bg-destructive/10 hover:text-destructive"
+            disabled={command.isPending}
+            onClick={stop}
+          >
+            <Square className="size-3.5" />
+          </Button>
+        </Tip>
+      </div>
+    )
+  }
+  return (
+    <Tip content={snapshot.recording_active ? '\u5f55\u5236\u4e2d\uff0c\u8bf7\u5148\u7ed3\u675f\u5f55\u5236' : '\u5feb\u901f\u5f00\u59cb\u4efb\u52a1'} side="top">
+      <Button
+        size="icon-sm"
+        variant="ghost"
+        aria-label="\u5feb\u901f\u5f00\u59cb"
+        className={`size-9 shrink-0 rounded-full text-primary hover:bg-primary/10 hover:text-primary ${pill}`}
+        disabled={command.isPending || snapshot.recording_active === true}
+        onClick={start}
+      >
+        <Play className="size-3.5" />
+      </Button>
+    </Tip>
+  )
+}
+
 function CursorReadout() {
   const ref = useRef<HTMLSpanElement>(null)
   const mapId = useUi((s) => s.mapId)
@@ -1211,7 +1291,7 @@ function CursorReadout() {
     [effectiveElev],
   )
   return (
-    <div data-map-name-occluder className={`absolute bottom-3 left-3 flex h-9 items-center gap-2 px-4 text-xs ${pill}`}>
+    <div className={`flex h-9 items-center gap-2 px-4 text-xs ${pill}`}>
       <span className="text-muted-foreground">坐标</span>
       <span ref={ref} className="min-w-20 font-mono tabular-nums">
         —

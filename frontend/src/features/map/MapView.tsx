@@ -824,6 +824,7 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
   const trackDisplay = useEngine((s) => s.trackDisplay)
   const runGeneration = useEngine((s) => s.runGeneration)
   const followPlayer = useUi((s) => s.followPlayer)
+  const pinnedMode = useUi((s) => s.pinnedMode)
   useEffect(() => {
     const group = groups.current.eggThiefPreview
     if (!group) return
@@ -3348,11 +3349,16 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
     const drift = Math.hypot(px.x - size.x / 2, px.y - size.y / 2)
     const now = performance.now()
     // 即时平移不与下一条120ms快照争抢动画；400ms限频加18%死区。
-    if (drift > Math.min(size.x, size.y) * .18 && (!followPan.current || now - followPan.current.at >= 400)) {
+    if (pinnedMode) {
+      if (drift > 1.5) {
+        map.panTo(target, { animate: false })
+        followPan.current = { at: now, target }
+      }
+    } else if (drift > Math.min(size.x, size.y) * .18 && (!followPan.current || now - followPan.current.at >= 400)) {
       map.panTo(target, { animate: false })
       followPan.current = { at: now, target }
     }
-  }, [x, y, heading, headingConfirmed, playerLabel, poseToken, poseScope, followPlayer, viewportReady, W, H, tile, persistentScan, persistentCoverage, quickScanOn, isFarmFollow, playerCursor])
+  }, [x, y, heading, headingConfirmed, playerLabel, poseToken, poseScope, followPlayer, pinnedMode, viewportReady, W, H, tile, persistentScan, persistentCoverage, quickScanOn, isFarmFollow, playerCursor])
   const onPatrol = useUi((s) => s.page === 'patrol')
   const showShinyHistory = (page === 'discoveries' && discoveryTab === 'shiny') || onPatrol
   const shinyHistoryQuery = useQuery({

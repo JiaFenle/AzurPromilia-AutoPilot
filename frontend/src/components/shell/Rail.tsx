@@ -114,12 +114,12 @@ export function Rail({ workflowActive = false }: { workflowActive?: boolean } = 
         aria-current={active ? 'page' : undefined}
         aria-label={mini ? (beta ? `${label} (Beta)` : label) : undefined}
         className={cn(
-          'relative flex h-9 w-full items-center gap-3 rounded-xl border px-3 text-sm transition-colors outline-none',
+          'relative flex h-9 w-full items-center gap-3 rounded-lg px-3 text-sm transition-colors outline-none',
           'focus-visible:ring-[3px] focus-visible:ring-ring',
           mini && 'justify-center px-0',
           active
-            ? 'border-border/70 bg-card font-medium text-foreground shadow-xs'
-            : 'border-transparent text-muted-foreground hover:bg-accent/70 hover:text-foreground',
+            ? 'bg-card font-medium text-foreground shadow-xs'
+            : 'text-muted-foreground hover:bg-accent/70 hover:text-foreground',
         )}
       >
         {active && (
@@ -164,11 +164,11 @@ export function Rail({ workflowActive = false }: { workflowActive?: boolean } = 
     <nav
       aria-label="主导航"
       className={cn(
-        'flex h-full shrink-0 flex-col bg-chrome pt-1 pb-3 transition-[width] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
-        mini ? 'w-16 px-2' : 'w-[220px] px-3',
+        'flex h-full shrink-0 flex-col bg-chrome pt-0.5 pb-2.5 transition-[width] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+        mini ? 'w-[60px] px-1.5' : 'w-[196px] px-2.5',
       )}
     >
-      <div className={cn('mb-4 flex h-12 shrink-0 items-center gap-2', mini ? 'justify-center' : 'px-0.5')}>
+      <div className={cn('mb-3 flex h-11 shrink-0 items-center gap-2', mini ? 'justify-center' : 'px-0.5')}>
         {mini ? (
           <Tip content="展开侧栏" side="right">
             <button
@@ -202,7 +202,7 @@ export function Rail({ workflowActive = false }: { workflowActive?: boolean } = 
         )}
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto">
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {GROUPS.map((g) => (
           <div key={g.title} className="flex flex-col gap-0.5">
             {!mini && <div className="px-3 pb-1.5 text-xs text-muted-foreground">{g.title}</div>}

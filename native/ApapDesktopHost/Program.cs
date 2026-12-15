@@ -162,7 +162,7 @@ namespace ApapNativeDesktop
                 FormBorderStyle = FormBorderStyle.None;
                 Width = 1440;
                 Height = 900;
-                MinimumSize = new Size(1100, 700);
+                MinimumSize = new Size(360, 280);
                 StartPosition = FormStartPosition.CenterScreen;
                 BackColor = Color.FromArgb(0x0b, 0x0f, 0x14);
                 Padding = new Padding(0);

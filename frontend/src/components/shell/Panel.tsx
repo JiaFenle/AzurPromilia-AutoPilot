@@ -30,7 +30,7 @@ export function Panel({
   return (
     <div className="flex h-full flex-col">
       {(title !== undefined || subtitle !== undefined || actions !== undefined || showCollapse) && (
-        <header className={cn('flex shrink-0 items-start gap-2 px-5 pt-6 pb-4', headerClassName)}>
+        <header className={cn('flex shrink-0 items-start gap-2 px-4 pt-4 pb-3', headerClassName)}>
           <div className="min-w-0 flex-1">
             {title !== undefined && <h1 className="text-xl font-semibold tracking-tight">{title}</h1>}
             {subtitle && <div className="mt-0.5 text-[13px] text-muted-foreground">{subtitle}</div>}

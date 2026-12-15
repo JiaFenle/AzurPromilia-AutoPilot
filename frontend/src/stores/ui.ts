@@ -84,6 +84,9 @@ interface UiState {
   selectedShinyRecordId: string | null
   setSelectedShinyRecordId: (id: string | null) => void
   panelOpen: boolean
+  pinnedMode: boolean
+  prePinPanelOpen: boolean
+  setPinnedMode: (pinned: boolean) => void
   /** 左侧导航收起为图标轨（DESIGN.md §3） */
   navCollapsed: boolean
   toggleNav: () => void
@@ -219,6 +222,29 @@ export const useUi = create<UiState>()(
       selectedShinyRecordId: null,
       setSelectedShinyRecordId: (selectedShinyRecordId) => set({ selectedShinyRecordId }),
       panelOpen: true,
+      pinnedMode: false,
+      prePinPanelOpen: true,
+      setPinnedMode: (pinned) => {
+        const state = get()
+        if (pinned === state.pinnedMode) return
+        if (pinned) {
+          const onMap = MAP_PAGES.includes(state.page)
+          const nextPage: Page = onMap ? state.page : 'patrol'
+          const layerProfilePage = mapViewFor(nextPage, state.layerProfilePage)
+          set({
+            pinnedMode: true,
+            prePinPanelOpen: state.panelOpen,
+            panelOpen: false,
+            ...(onMap ? {} : {
+              page: nextPage,
+              layerProfilePage,
+              layers: resolveLayers(layerProfilePage, state.layerDefaults, state.layerProfiles[layerProfilePage]),
+            }),
+          })
+        } else {
+          set({ pinnedMode: false, panelOpen: state.prePinPanelOpen })
+        }
+      },
       navCollapsed: false,
       toggleNav: () => set((s) => ({ navCollapsed: !s.navCollapsed })),
       theme: 'light',

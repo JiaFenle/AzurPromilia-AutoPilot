@@ -172,7 +172,7 @@ class RescanTests(unittest.TestCase):
                            frame_id=f'run:{i}',verified=True,pose_error=1)
             stats=review.finish(detector)
             self.assertEqual(stats['reviewed'],i)
-            first=review.directory/'minimap_000001.png'
+            first=review.directory/'minimap_000001.jpg'
             if i==1:
                 before=first.read_bytes()
                 review.resume_sampling()

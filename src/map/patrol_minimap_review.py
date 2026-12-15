@@ -1,8 +1,10 @@
 """巡航原始小地图的按里程采样及离线逐图复检。"""
+from datetime import datetime
 import json
 import math
 import re
 import threading
+import time
 from pathlib import Path
 from queue import Full, Queue
 
@@ -63,14 +65,14 @@ class PatrolMinimapReview:
             half = max(1, round(110 * height / 1080))
             x, y = round(cx) - half, round(cy) - half
             x0, y0, x1, y1 = max(0, x), max(0, y), min(width, x+2*half), min(height, y+2*half)
-            name = f'minimap_{self._sequence+1:06d}.png'
+            name = f'minimap_{self._sequence+1:06d}.jpg'
             entry = dict(image=name, map_id=self.map_id, route_id=route_id, frame_id=frame_id,
                          captured_at=timestamp, position=[float(v) for v in pose],
                          pose_verified=bool(verified), pose_error_units=pose_error if pose_error is not None
                          and math.isfinite(pose_error) else None, distance_m=round(self._total, 3),
                          frame_size=[width, height], crop_xywh=[x0, y0, x1-x0, y1-y0])
             if self._worker is None:
-                self._worker = threading.Thread(target=self._write, name='minimap-png', daemon=True)
+                self._worker = threading.Thread(target=self._write, name='minimap-jpg', daemon=True)
                 self._worker.start()
             try:
                 self._pending.put_nowait((entry, frame[y0:y1, x0:x1].copy()))
@@ -90,7 +92,7 @@ class PatrolMinimapReview:
             entry, pixels = item
             path = self.directory / entry['image']
             try:
-                temporary = path.with_suffix('.tmp.png')
+                temporary = path.with_suffix('.tmp.jpg')
                 if not write_image(temporary, pixels):
                     raise OSError(f'无法写入 {path.name}')
                 temporary.replace(path)
@@ -151,7 +153,7 @@ class PatrolMinimapReview:
 
     def _inspect(self, row, detector):
         name = row['image']
-        if not isinstance(name, str) or not re.fullmatch(r'minimap_[0-9]{6}\.png', name):
+        if not isinstance(name, str) or not re.fullmatch(r'minimap_[0-9]{6}\.(?:jpg|png)', name):
             raise ValueError('无效的小地图原图名称')
         path = self.directory / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 8*1024*1024:
@@ -176,3 +178,63 @@ class PatrolMinimapReview:
                     suspected=[dict(s, center=local(s['center'])) for s in
                                detector.cnn_diagnostics.get('suspected_specials', ())],
                     eggs=[dict(center=local(e[0])) for e in detect_egg_minimap(frame)])
+
+
+_REVIEW_IMAGE_RE = re.compile(r'^(?:minimap_[0-9]{6}\.(?:jpg|jpeg|png)|minimap_[0-9]{6}\.tmp\.(?:jpg|jpeg|png))$', re.IGNORECASE)
+
+
+def cleanup_stale_minimap_reviews(runs_root, *, now=None, is_busy=None) -> dict:
+    """Delete previous-day minimap_review image files only while no task is active."""
+    if callable(is_busy) and is_busy():
+        return {'deleted_files': 0, 'deleted_dirs': 0, 'skipped_busy': True}
+    base = Path(runs_root)
+    if not base.is_dir():
+        return {'deleted_files': 0, 'deleted_dirs': 0, 'skipped_busy': False}
+    now_ts = float(time.time() if now is None else now)
+    today = datetime.fromtimestamp(now_ts).date()
+    deleted_files = 0
+    deleted_dirs = 0
+    try:
+        candidates = list(base.iterdir())
+    except OSError:
+        return {'deleted_files': 0, 'deleted_dirs': 0, 'skipped_busy': False}
+    for run_dir in candidates:
+        if callable(is_busy) and is_busy():
+            return {'deleted_files': deleted_files, 'deleted_dirs': deleted_dirs, 'skipped_busy': True}
+        if not run_dir.is_dir():
+            continue
+        review_dir = run_dir / 'minimap_review'
+        if review_dir.is_symlink() or not review_dir.is_dir():
+            continue
+        try:
+            entries = list(review_dir.iterdir())
+        except OSError:
+            continue
+        image_files = [p for p in entries if p.is_file() and not p.is_symlink() and _REVIEW_IMAGE_RE.match(p.name)]
+        if not image_files:
+            continue
+        latest_mtime = 0.0
+        for p in entries:
+            try:
+                mt = p.stat().st_mtime
+                if mt > latest_mtime:
+                    latest_mtime = mt
+            except OSError:
+                continue
+        if latest_mtime <= 0.0 or datetime.fromtimestamp(latest_mtime).date() >= today:
+            continue
+        for img in image_files:
+            if callable(is_busy) and is_busy():
+                return {'deleted_files': deleted_files, 'deleted_dirs': deleted_dirs, 'skipped_busy': True}
+            try:
+                img.unlink(missing_ok=True)
+                deleted_files += 1
+            except OSError:
+                pass
+        try:
+            if not any(review_dir.iterdir()):
+                review_dir.rmdir()
+                deleted_dirs += 1
+        except OSError:
+            pass
+    return {'deleted_files': deleted_files, 'deleted_dirs': deleted_dirs, 'skipped_busy': False}

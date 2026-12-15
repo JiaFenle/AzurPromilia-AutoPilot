@@ -95,7 +95,7 @@ export default function App() {
   useUiPreferencesSync()
   const qc = useQueryClient()
   const patrolMapId = useEngine((s) => eggThiefActive(s.snapshot.egg_thief) ? s.snapshot.egg_thief?.map_id ?? null : ((s.snapshot.running || s.snapshot.paused || s.snapshot.enabled || s.snapshot.preparing) ? s.snapshot.patrol?.active_plan?.map_id ?? null : null))
-  const { page, panelOpen, navCollapsed, mapId, syncPatrolMapId } = useUi()
+  const { page, panelOpen, navCollapsed, pinnedMode, mapId, syncPatrolMapId } = useUi()
   const refreshCycle = useRefreshCycle()
   useEffect(() => useEggThiefUi.getState().scope(mapId, refreshCycle), [mapId, refreshCycle])
   useEffect(() => {
@@ -110,14 +110,14 @@ export default function App() {
     <div
       className="flex h-full flex-col overflow-hidden bg-chrome"
       // 侧栏宽度供运行诊断抽屉等 fixed 元素对齐（RuntimeTools）
-      style={{ '--nav-w': navCollapsed ? '64px' : '220px' } as CSSProperties}
+      style={{ '--nav-w': pinnedMode ? '0px' : (navCollapsed ? '60px' : '196px') } as CSSProperties}
     >
       <DialogHost />
       <DesktopTitleBar />
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        <Rail workflowActive={workflowActive} />
+        {!pinnedMode && <Rail workflowActive={workflowActive} />}
         {/* 内容卡：灰色外框里的白色圆角面，地图、任务面板和整页设置都在卡内裁切 */}
-        <div className="relative my-2 mr-2 flex min-w-0 flex-1 overflow-hidden rounded-2xl border bg-background shadow-sm">
+        <div className={cn('relative flex min-w-0 flex-1 overflow-hidden bg-background', !pinnedMode && 'rounded-l-xl border-t border-l border-border/70')}>
           <section className={cn('relative min-w-0 flex-1', !onMap && 'invisible')}>
             <div className="absolute inset-0">
               <MapView />

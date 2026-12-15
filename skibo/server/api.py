@@ -235,7 +235,7 @@ class Api:
             with self._lock:
                 preferences = self._preferences.patch(patch)
                 self._manual_preference_generation += 1
-                any_manual = bool(preferences.get('persistent_coordinates') or preferences.get('persistent_scan') or preferences.get('persistent_auto_refresh'))
+                any_manual = bool(preferences.get('persistent_coordinates') or preferences.get('persistent_scan') or preferences.get('persistent_auto_refresh') or self._is_minimap_pinned())
                 if (not any_manual
                         or self._manual.map_id not in (None, preferences['last_map_id'])):
                     self._manual.stop()
@@ -391,7 +391,18 @@ class Api:
         service = getattr(self, '_manual', None)
         return service.status() if service is not None else {'status': 'idle', 'current': None}
 
+    def _is_minimap_pinned(self) -> bool:
+        chrome = getattr(self, 'desktop_chrome', None)
+        if chrome is None:
+            return False
+        try:
+            return bool(chrome.state().get('always_on_top'))
+        except Exception:
+            return False
+
     def manual_hud_enabled(self) -> bool:
+        if self._is_minimap_pinned():
+            return False
         preferences = self.ui_preferences()
         return bool(preferences.get('ok') and preferences['preferences'].get('persistent_coordinates'))
 
@@ -402,7 +413,8 @@ class Api:
         prefs = preferences.get('preferences', {}) if preferences.get('ok') else {}
         hud_on = bool(prefs.get('persistent_coordinates'))
         scan_on = bool(prefs.get('persistent_scan'))
-        enabled = hud_on or scan_on
+        minimap_on = self._is_minimap_pinned()
+        enabled = hud_on or scan_on or minimap_on
         status = self.manual_observation_status()
         if not enabled:
             status = {**status, 'status': 'idle', 'current': None, 'stage': '常驻观察已关闭'}
@@ -417,9 +429,30 @@ class Api:
         service = getattr(self, '_manual', None)
         return service.window() if service is not None else None
 
+
+    def _maybe_cleanup_stale_minimap_reviews(self):
+        """Delete previous-day minimap review JPG/PNG files when no task is running or starting."""
+        if self.readonly or self._resource_busy() or self._start_resources_busy():
+            return
+        now_m = time.monotonic()
+        next_at = float(getattr(self, '_minimap_cleanup_next_at', 0.0) or 0.0)
+        if now_m < next_at:
+            return
+        self._minimap_cleanup_next_at = now_m + 1800.0
+        try:
+            from src.map.patrol_minimap_review import cleanup_stale_minimap_reviews
+            runs_root = Path(self.root) / 'checkpoints' / 'short_full_patrol'
+            cleanup_stale_minimap_reviews(
+                runs_root,
+                is_busy=lambda: self._resource_busy() or self._start_resources_busy(),
+            )
+        except Exception:
+            pass
+
     def reconcile_manual_observation(self):
         """HUD 宿主低频协调；勾选常驻HUD或常驻扫描且引擎空闲时启动被动观察源。"""
         self._maybe_restore_explore_overlays()
+        self._maybe_cleanup_stale_minimap_reviews()
         if getattr(self, '_manual', None) is None:
             return
         if not self._manual_reconcile_lock.acquire(blocking=False):
@@ -432,8 +465,9 @@ class Api:
             hud_on = bool(prefs.get('persistent_coordinates'))
             scan_on = bool(prefs.get('persistent_scan'))
             auto_refresh_on = bool(prefs.get('persistent_auto_refresh'))
+            minimap_on = self._is_minimap_pinned()
             coverage_mode = str(prefs.get('persistent_coverage') or '60m')
-            if (not (hud_on or scan_on or auto_refresh_on)
+            if (not (hud_on or scan_on or auto_refresh_on or minimap_on)
                     or getattr(self.runtime, 'simulate', True)
                     or self._resource_busy() or self._start_resources_busy()
                     or not callable(getattr(self.runtime, 'acquire_manual_observation', None))):
@@ -3158,7 +3192,24 @@ class Api:
         if self.desktop_chrome is None:
             return {'ok': False, 'error': '当前为浏览器页面，没有原生窗口'}
         try:
-            return self.desktop_chrome.command(action)
+            res = self.desktop_chrome.command(action)
+            if action == 'pin' and getattr(self, '_manual', None) is not None:
+                with self._lock:
+                    self._manual_preference_generation += 1
+                    self._manual_next_try = 0.
+                    preferences = self.ui_preferences()
+                    prefs = preferences.get('preferences', {}) if preferences.get('ok') else {}
+                    any_manual = bool(
+                        prefs.get('persistent_coordinates')
+                        or prefs.get('persistent_scan')
+                        or prefs.get('persistent_auto_refresh')
+                        or res.get('always_on_top')
+                    )
+                    if any_manual:
+                        self._manual.rearm()
+                    else:
+                        self._manual.stop()
+            return res
         except Exception as exc:
             return {'ok': False, 'error': str(exc)}
 
