@@ -20,6 +20,9 @@ class PreferencesError(ValueError):
     """可向界面显示的错误，不包含本机路径或原文件内容。"""
 
 
+_DEFAULT_DISCOVERY_LAYERS = {'sightings': True, 'eggs': True, 'weakSignals': False}
+
+
 def _defaults():
     return dict(last_map_id=_DEFAULT_MAP, last_routes={}, persistent_coordinates=False,
                 persistent_scan=False, persistent_auto_refresh=False, persistent_coverage='60m',
@@ -29,6 +32,7 @@ def _defaults():
                 seen_int8_default_notice=False,
                 seen_farm_yolo_notice=False,
                 game_map_overlay_enabled=False,
+                discovery_layers=dict(_DEFAULT_DISCOVERY_LAYERS),
                 player_cursor='default',
                 background_auto_mute=False)
 
@@ -53,7 +57,16 @@ def _validated(value):
     if result['persistent_coverage'] not in ('off', '60m', '90m'):
         raise PreferencesError('常驻覆盖范围偏好无效，原文件保持不变。')
     if type(result['game_map_overlay_enabled']) is not bool:
-        raise PreferencesError('????????????????????????')
+        raise PreferencesError('游戏内大地图叠加偏好必须是布尔值，原文件保持不变。')
+    layers = result.get('discovery_layers')
+    if not isinstance(layers, dict) or set(layers) - set(_DEFAULT_DISCOVERY_LAYERS):
+        raise PreferencesError('发现图层偏好格式无效，原文件保持不变。')
+    merged_layers = dict(_DEFAULT_DISCOVERY_LAYERS)
+    for layer_key, layer_val in layers.items():
+        if type(layer_val) is not bool:
+            raise PreferencesError('发现图层偏好必须是布尔值，原文件保持不变。')
+        merged_layers[layer_key] = layer_val
+    result['discovery_layers'] = merged_layers
     if type(result['background_auto_mute']) is not bool:
         raise PreferencesError('后台自动静音偏好必须是布尔值，原文件保持不变。')
     if result['special_icon_model'] not in ('existing', 'experimental', 'experimental_int8'):
@@ -137,15 +150,26 @@ class UiPreferences:
             'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model',
             'patrol_yolo_special_buoy', 'farm_yolo_special_buoy',
             'seen_int8_default_notice', 'seen_farm_yolo_notice',
-            'game_map_overlay_enabled', 'player_cursor', 'background_auto_mute',
+            'game_map_overlay_enabled', 'discovery_layers', 'player_cursor', 'background_auto_mute',
         }:
-            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、特殊奇波增强、提示状态、游戏内地图叠加、光标与后台自动静音；最近航线由实际执行事件记录。')
+            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、特殊奇波增强、提示状态、游戏内地图叠加、发现图层、光标与后台自动静音；最近航线由实际执行事件记录。')
         with _LOCK:
             stored = _read(self.path)
-            updated = _validated({**stored, **self._override, **patch})
-            if patch:
+            base = {**stored, **self._override}
+            effective_patch = deepcopy(patch)
+            if 'discovery_layers' in effective_patch:
+                incoming_layers = effective_patch['discovery_layers']
+                if not isinstance(incoming_layers, dict) or set(incoming_layers) - set(_DEFAULT_DISCOVERY_LAYERS):
+                    raise PreferencesError('发现图层偏好格式无效，原文件保持不变。')
+                for layer_val in incoming_layers.values():
+                    if type(layer_val) is not bool:
+                        raise PreferencesError('发现图层偏好必须是布尔值，原文件保持不变。')
+                current_layers = base.get('discovery_layers') if isinstance(base.get('discovery_layers'), dict) else _DEFAULT_DISCOVERY_LAYERS
+                effective_patch['discovery_layers'] = {**_DEFAULT_DISCOVERY_LAYERS, **current_layers, **incoming_layers}
+            updated = _validated({**base, **effective_patch})
+            if effective_patch:
                 if self.readonly:
-                    self._override.update(deepcopy(patch))
+                    self._override.update(deepcopy(effective_patch))
                 elif updated != stored or not self.path.exists():
                     _write(self.path, updated)
             return deepcopy(updated)

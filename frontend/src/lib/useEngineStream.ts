@@ -57,6 +57,8 @@ export function useEngineStream() {
           }
         } else if (msg.type === 'discovery_review_changed') {
           void qc.invalidateQueries({ queryKey: ['discovery-reviews', msg.map_id] })
+        } else if (msg.type === 'ui_preferences_changed') {
+          void qc.invalidateQueries({ queryKey: ['ui-preferences'] })
         } else if (msg.type === 'boot') {
           setBoot(msg.stage, msg.error)
         } else if (msg.type === 'config_changed') {

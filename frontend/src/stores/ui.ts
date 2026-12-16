@@ -5,6 +5,7 @@ import {
   cleanProfiles,
   mapViewFor,
   migrateLayers,
+  pickDiscoveryLayers,
   resolveLayers,
   type LayerProfiles,
   type MapViewPage,
@@ -176,6 +177,24 @@ export const useUi = create<UiState>()(
         if (canRestoreMap && preferences.last_map_id && preferences.last_map_id !== state.mapId) useRouteDraft.getState().clearAll()
         const cov = preferences.persistent_coverage
         const validCov = cov === 'off' || cov === '60m' || cov === '90m' ? cov : state.persistentCoverage
+        const syncedDiscoveryLayers = preferences.discovery_layers
+          ? pickDiscoveryLayers(preferences.discovery_layers)
+          : null
+        const discoveryLayerPatch = (() => {
+          if (!syncedDiscoveryLayers) return {}
+          const page = state.layerProfilePage
+          const nextProfile = { ...state.layerProfiles[page], ...syncedDiscoveryLayers }
+          const nextLayers = resolveLayers(page, state.layerDefaults, nextProfile)
+          const changed =
+            state.layers.sightings !== nextLayers.sightings
+            || state.layers.eggs !== nextLayers.eggs
+            || state.layers.weakSignals !== nextLayers.weakSignals
+          if (!changed) return {}
+          return {
+            layerProfiles: { ...state.layerProfiles, [page]: nextProfile },
+            layers: nextLayers,
+          }
+        })()
         set({ preferencesReady: true, persistentCoordinates: preferences.persistent_coordinates === true,
           gameMapOverlayEnabled: preferences.game_map_overlay_enabled === true,
           playerCursor: typeof preferences.player_cursor === 'string' && preferences.player_cursor ? preferences.player_cursor : 'default',
@@ -183,6 +202,7 @@ export const useUi = create<UiState>()(
           persistentAutoRefresh: preferences.persistent_auto_refresh === true,
           persistentCoverage: validCov,
           lastRoutes: preferences.last_routes ?? {},
+          ...discoveryLayerPatch,
           ...(canRestoreMap && preferences.last_map_id ? { mapId: preferences.last_map_id } : {}) })
       },
       settingsSection: 'base',

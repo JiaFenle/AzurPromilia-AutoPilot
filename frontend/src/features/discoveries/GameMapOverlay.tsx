@@ -1,7 +1,17 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Egg, HelpCircle, Sparkles, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { useDiscoveryReviews, useEggs, useMapReadiness, useSetDiscoveryReview, useSightings } from '@/lib/queries'
+import {
+  useDiscoveryReviews,
+  useEggs,
+  useGeometry,
+  useMapReadiness,
+  useSetDiscoveryReview,
+  useSightings,
+  useUiPreferences,
+  useUiPreferencesSet,
+} from '@/lib/queries'
+import { DISCOVERY_LAYER_KEYS, pickDiscoveryLayers, type DiscoveryLayerFlags } from '@/lib/layer-profiles'
 import { useRefreshCycle } from '@/lib/useRefreshCycle'
 import { useEngineStream } from '@/lib/useEngineStream'
 import { useAppearanceSync } from '@/lib/useAppearance'
@@ -9,7 +19,17 @@ import { useUi } from '@/stores/ui'
 import { EvidenceImage } from './EvidenceImage'
 import { discoveryEntries } from './discovery-entries'
 import { evidenceStamp, positionText } from './evidence'
-import { gameMapMarkers, gameMapPoints, layerNames, placeGameMapCard, type GameMapLayer, type GameMapMarker, type Projection } from './game-map-markers'
+import {
+  gameMapMarkers,
+  gameMapPoints,
+  gameMapWeakSignals,
+  layerNames,
+  placeGameMapCard,
+  projectGameMapPoints,
+  type GameMapLayer,
+  type GameMapMarker,
+  type Projection,
+} from './game-map-markers'
 
 type View = { generation: number; mapId?: string; projection?: Projection; roundedRegions?: boolean }
 type Bridge = {
@@ -18,18 +38,8 @@ type Bridge = {
   postMessage(data: unknown): void
 }
 const bridge = (window as Window & { chrome?: { webview?: Bridge } }).chrome?.webview
-const filterKey = 'apap.game-map.filters'
-const categories = Object.keys(layerNames) as GameMapLayer[]
+const categories = [...DISCOVERY_LAYER_KEYS] as GameMapLayer[]
 type ReviewStatus = 'false_positive' | 'captured'
-
-function loadFilters(): Record<GameMapLayer, boolean> {
-  const defaults = { special: true, egg: true, suspected: true }
-  try {
-    const saved = JSON.parse(localStorage.getItem(filterKey) ?? '{}')
-    for (const key of categories) if (typeof saved?.[key] === 'boolean') defaults[key] = saved[key]
-  } catch { /* Use defaults if the profile is unavailable. */ }
-  return defaults
-}
 
 function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, error }: {
   mid: string
@@ -42,10 +52,10 @@ function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, e
   error?: string
 }) {
   const anchor = useRef<HTMLDivElement>(null)
-  const { x, y, item, kind, layer, position, bearing } = marker
+  const { x, y, item, kind, style, position, bearing } = marker
   const runId = item.evidence_run_id ?? item.run_id
   const range = item.ocr_distance_m ?? item.world_3d_range?.d_3d_m
-  const title = (layer === 'suspected' ? '疑似' : '') + (kind === 'eggs' ? layerNames.egg : layerNames.special)
+  const title = (style === 'suspected' ? '疑似' : '') + (kind === 'eggs' ? '奇波蛋' : '特殊奇波')
   const seen = item.last_seen ?? item.first_seen
 
   useLayoutEffect(() => {
@@ -73,7 +83,7 @@ function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, e
     }
   }, [x, y])
 
-  return <div ref={anchor} className={'game-map-card ' + layer}>
+  return <div ref={anchor} className={'game-map-card ' + style}>
     <span data-game-hit data-game-shape="diamond" className="game-map-card-arrow" aria-hidden="true" />
     <section data-game-hit className="game-map-card-body map-discovery-tip-card" aria-label={title}>
       <header className="map-discovery-tip-head">
@@ -86,7 +96,7 @@ function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, e
       </select>}
       <dl className="map-discovery-tip-meta">
         {position && <>
-          <dt className="map-discovery-tip-key">{layer === 'suspected' ? '估计坐标' : '坐标'}</dt>
+          <dt className="map-discovery-tip-key">{style === 'suspected' ? '估计坐标' : '坐标'}</dt>
           <dd className="map-discovery-tip-val map-discovery-tip-mono">({positionText(position)})</dd>
         </>}
         {bearing != null && <>
@@ -119,13 +129,24 @@ function DiscoveryCard({ mid, marker, neighbors, select, close, save, pending, e
 
 function MapContents({ mid, projection }: { mid: string; projection: Projection }) {
   const context = useMapReadiness(mid)
+  const geometry = useGeometry(mid)
   const sightings = useSightings(mid, true)
   const eggs = useEggs(mid, true)
   const reviews = useDiscoveryReviews(mid)
   const review = useSetDiscoveryReview(mid)
+  const prefsQuery = useUiPreferences()
+  const writePrefs = useUiPreferencesSet()
   const cycle = useRefreshCycle()
-  const [filters, setFilters] = useState(loadFilters)
+  const [optimisticFilters, setOptimisticFilters] = useState<DiscoveryLayerFlags | null>(null)
   const [selected, select] = useState<string | null>(null)
+  const serverFilters = useMemo(
+    () => pickDiscoveryLayers(prefsQuery.data?.preferences?.discovery_layers),
+    [prefsQuery.data?.preferences?.discovery_layers],
+  )
+  const filters = optimisticFilters ?? serverFilters
+  useEffect(() => {
+    setOptimisticFilters(null)
+  }, [serverFilters])
   useEffect(() => {
     useUi.getState().syncPatrolMapId(mid)
   }, [mid])
@@ -133,7 +154,11 @@ function MapContents({ mid, projection }: { mid: string; projection: Projection 
     ? gameMapPoints(discoveryEntries(mid, sightings.data, eggs.data), mid,
       reviews.data.reviews, cycle).filter(marker => filters[marker.layer])
     : [], [mid, sightings.data, eggs.data, reviews.data, cycle, filters])
+  const weakPoints = useMemo(() => filters.weakSignals
+    ? gameMapWeakSignals(sightings.data, eggs.data, geometry.data?.units_per_meter)
+    : [], [filters.weakSignals, sightings.data, eggs.data, geometry.data?.units_per_meter])
   const marks = gameMapMarkers(points, projection)
+  const weakMarks = projectGameMapPoints(weakPoints, projection)
   const failed = context.error || sightings.error || eggs.error || reviews.error
   const loading = !sightings.data || !eggs.data || !reviews.data
   const active = marks.find(marker => marker.key === selected)
@@ -148,22 +173,29 @@ function MapContents({ mid, projection }: { mid: string; projection: Projection 
     })
   }
   function toggle(key: GameMapLayer) {
-    const value = { ...filters, [key]: !filters[key] }
-    setFilters(value)
+    const value: DiscoveryLayerFlags = { ...filters, [key]: !filters[key] }
+    setOptimisticFilters(value)
     if (active?.layer === key && !value[key]) close()
-    try { localStorage.setItem(filterKey, JSON.stringify(value)) } catch { /* Session-only preference. */ }
+    writePrefs.mutate({ discovery_layers: value }, {
+      onError: () => setOptimisticFilters(null),
+    })
   }
+  const totalCount = points.length + weakPoints.length
+  const visibleCount = marks.length + weakMarks.length
   return <>
+    {weakMarks.map(ws => <span key={ws.key} data-game-hit title={ws.label} aria-label={ws.label}
+      className={'game-map-weak-signal ' + (ws.isEgg ? 'egg' : 'special')}
+      style={{ left: ws.x * 100 + '%', top: ws.y * 100 + '%' }} />)}
     {marks.map(marker => <button key={marker.key} type="button" data-game-hit aria-label={marker.label}
-      title={marker.label} aria-expanded={marker.key === active?.key} className={'game-map-marker ' + marker.layer}
+      title={marker.label} aria-expanded={marker.key === active?.key} className={'game-map-marker ' + marker.style}
       style={{ left: marker.x * 100 + '%', top: marker.y * 100 + '%' }}
       onClick={() => select(marker.key)}>
       {typeof marker.bearing === 'number' ? <span style={{ transform: 'rotate(' + marker.bearing + 'deg)' }}>↑</span>
-        : marker.layer === 'egg' ? <Egg size={20} /> : marker.layer === 'special' ? <Sparkles size={20} /> : <HelpCircle size={20} />}
+        : marker.style === 'egg' ? <Egg size={20} /> : marker.style === 'special' ? <Sparkles size={20} /> : <HelpCircle size={20} />}
     </button>)}
     <fieldset aria-label="游戏地图发现图层" className="game-map-filters">
       <span data-game-hit className="game-map-count">
-        {context.map?.name ?? mid} · {failed ? '读取失败' : loading ? '读取中' : `视野内 ${marks.length}/${points.length}`}
+        {context.map?.name ?? mid} · {failed ? '读取失败' : loading ? '读取中' : `视野内 ${visibleCount}/${totalCount}`}
       </span>
       {categories.map(key => <label key={key} data-game-hit><input type="checkbox" checked={filters[key]}
         onChange={() => toggle(key)} />{layerNames[key]}</label>)}

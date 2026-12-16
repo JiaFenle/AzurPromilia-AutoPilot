@@ -682,6 +682,8 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
     @app.post('/api/ui-preferences')
     def save_ui_preferences(body: dict[str, Any]):
         result = api.set_ui_preferences(body)
+        if result.get('ok'):
+            hub.publish({'type': 'ui_preferences_changed'})
         return JSONResponse(result, status_code=200 if result.get('ok') else 400,
                             headers={'Cache-Control': 'no-store'})
 

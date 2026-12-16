@@ -106,7 +106,9 @@ export function useUiPreferencesSet() {
   const qc = useQueryClient()
   return useMutation({ mutationKey: ['ui-preferences-write'], retry: false,
     mutationFn: async (patch: Parameters<typeof api.setUiPreferences>[0]) => {
-      if (isTaskActive(useEngine.getState().snapshot) || useEngine.getState().snapshot.recording_active) throw new Error('请停止任务后修改偏好。')
+      const keys = Object.keys(patch)
+      const displayOnly = keys.length > 0 && keys.every(k => k === 'discovery_layers')
+      if (!displayOnly && (isTaskActive(useEngine.getState().snapshot) || useEngine.getState().snapshot.recording_active)) throw new Error('请停止任务后修改偏好。')
       return await api.setUiPreferences(patch) // readonly 返回本会话覆盖，不能冒充持久写入。
     },
     onSuccess: result => qc.setQueryData(['ui-preferences'], result),

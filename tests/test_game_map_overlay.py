@@ -179,6 +179,50 @@ class OverlayTests(unittest.TestCase):
             ui = create_app(MockRuntime(root), root, token="synthetic", readonly=True)
             self.assertEqual(ui.state.api.discovery_reviews('forest')['reviews']['eggs:b']['status'], 'false_positive')
 
+    def test_discovery_layers_preference_persists_merges_and_notifies_both_views(self):
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            app = create_app(MockRuntime(root), root, token="synthetic", readonly=False)
+            app.state.hub.publish = Mock()
+            client = TestClient(app, base_url="http://localhost")
+            headers = {'X-Kibo-Token': 'synthetic'}
+
+            initial = client.get('/api/ui-preferences').json()
+            self.assertTrue(initial['ok'])
+            self.assertEqual(
+                initial['preferences']['discovery_layers'],
+                {'sightings': True, 'eggs': True, 'weakSignals': False},
+            )
+
+            # Partial patch merges cleanly and broadcasts ui_preferences_changed.
+            res = client.post('/api/ui-preferences', headers=headers, json={'discovery_layers': {'weakSignals': True}})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(
+                res.json()['preferences']['discovery_layers'],
+                {'sightings': True, 'eggs': True, 'weakSignals': True},
+            )
+            app.state.hub.publish.assert_called_with({'type': 'ui_preferences_changed'})
+
+            res2 = client.post('/api/ui-preferences', headers=headers, json={'discovery_layers': {'eggs': False}})
+            self.assertEqual(res2.status_code, 200)
+            self.assertEqual(
+                res2.json()['preferences']['discovery_layers'],
+                {'sightings': True, 'eggs': False, 'weakSignals': True},
+            )
+
+            # Invalid key or non-bool value is rejected without clobbering saved state.
+            bad_key = client.post('/api/ui-preferences', headers=headers, json={'discovery_layers': {'unknown': True}})
+            self.assertEqual(bad_key.status_code, 400)
+            bad_val = client.post('/api/ui-preferences', headers=headers, json={'discovery_layers': {'sightings': 1}})
+            self.assertEqual(bad_val.status_code, 400)
+
+            # Persisted across restart.
+            ui2 = create_app(MockRuntime(root), root, token="synthetic", readonly=True)
+            self.assertEqual(
+                ui2.state.api.ui_preferences()['preferences']['discovery_layers'],
+                {'sightings': True, 'eggs': False, 'weakSignals': True},
+            )
+
     def test_map_registration_tracks_pan_zoom_and_rejects_unmatched_frames(self):
         with TemporaryDirectory() as d:
             root = Path(d)

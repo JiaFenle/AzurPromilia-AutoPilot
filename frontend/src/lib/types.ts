@@ -146,6 +146,7 @@ export interface LastResultResponse {
 
 export type ServerEvent =
   | { type: 'discovery_review_changed'; map_id: string }
+  | { type: 'ui_preferences_changed' }
   | { type: 'state'; data: Snapshot } | { type: 'boot'; stage: string; error: string } | { type: 'ping' | 'config_changed' }
 
 export interface MapSummary {
@@ -587,6 +588,7 @@ export interface UiPreferences {
   seen_int8_default_notice?: boolean
   seen_farm_yolo_notice?: boolean
   game_map_overlay_enabled?: boolean
+  discovery_layers?: Partial<Record<'sightings' | 'eggs' | 'weakSignals', boolean>>
   player_cursor?: string
   background_auto_mute?: boolean
 }

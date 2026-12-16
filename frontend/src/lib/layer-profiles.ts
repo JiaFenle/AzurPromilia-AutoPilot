@@ -1,4 +1,23 @@
 /** 每个任务页独立的显示偏好；只影响图层，不改业务数据或统计。 */
+export const DISCOVERY_LAYER_KEYS = ['sightings', 'eggs', 'weakSignals'] as const
+export type DiscoveryLayerKey = (typeof DISCOVERY_LAYER_KEYS)[number]
+export type DiscoveryLayerFlags = Record<DiscoveryLayerKey, boolean>
+export const DEFAULT_DISCOVERY_LAYERS: DiscoveryLayerFlags = {
+  sightings: true,
+  eggs: true,
+  weakSignals: false,
+}
+export function pickDiscoveryLayers(
+  layers: Partial<Record<string, boolean>> | undefined,
+  fallback: DiscoveryLayerFlags = DEFAULT_DISCOVERY_LAYERS,
+): DiscoveryLayerFlags {
+  return {
+    sightings: typeof layers?.sightings === 'boolean' ? layers.sightings : fallback.sightings,
+    eggs: typeof layers?.eggs === 'boolean' ? layers.eggs : fallback.eggs,
+    weakSignals: typeof layers?.weakSignals === 'boolean' ? layers.weakSignals : fallback.weakSignals,
+  }
+}
+
 export const MAP_VIEWS = ['patrol', 'farm', 'discoveries', 'eggthief', 'gathering', 'routes', 'shinylab', 'history'] as const
 export type MapViewPage = (typeof MAP_VIEWS)[number]
 export type LayerFlags = Record<string, boolean>
