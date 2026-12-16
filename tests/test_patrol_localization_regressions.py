@@ -23,7 +23,8 @@ class FastArrival(unittest.TestCase):
         path = Path(self.tmp) / 'special_kibo_outputs/route_corridors/test'
         path.mkdir(parents=True)
         (path/'r.json').write_text(json.dumps(dict(bbox_world=[0,0,1800,1800], px_per_unit=1)))
-        (path/'r.png').write_bytes(cv2.imencode('.png', np.zeros((1800,1800,3),np.uint8))[1].tobytes())
+        self.corridor_path = path / 'r.png'
+        self.corridor_path.write_bytes(cv2.imencode('.png', np.zeros((1800,1800,3),np.uint8))[1].tobytes())
         self.tp = dict(x=900.,y=900.,catalog_kind='teleport',catalog_map_id='test')
         self.route = [dict(point_id='tp', departure_ref=dict(map_id='test',kind='teleport',x=900.,y=900.))]
         self.task = NS(storage_root=Path(self.tmp), _patrol_map_id='test', _patrol_active_route_id='r',
@@ -58,6 +59,37 @@ class FastArrival(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 self.assertIsNone(self.locate(**kwargs))
                 self.assertNotIn('minimap_registration',self.task._first_report['teleport'])
+
+    def test_direct_fix_does_not_wrap_across_teleport_marker(self):
+        from src.autopilot.experimental_localizers import PhaseCorrelateLocalizer
+        from src.autopilot.geometry import MINIMAP_RADIUS_PX, crop_minimap
+        from src.autopilot.localizer import QUERY_HALF
+        from src.tasks.onetime.special_kibo_scan_task import SpecialKiboScanTask
+
+        # 每个地图单位对应一个像素，分别跨过横向和纵向的旧 FFT 半周期。
+        self.task._patrol_minimap_radius_m = MINIMAP_RADIUS_PX / self.task._patrol_units
+        terrain = np.zeros((1800, 1800, 3), np.uint8)
+        terrain[700:1100, 700:1100] = np.random.default_rng(53).integers(
+            40, 210, (400, 400, 3), dtype=np.uint8)
+        self.corridor_path.write_bytes(cv2.imencode('.png', terrain)[1].tobytes())
+        shift = cv2.getOptimalDFTSize(2 * QUERY_HALF + 1) // 2 + 2
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        minimap = crop_minimap(frame, QUERY_HALF).image
+        self.task._first_fresh_frame = lambda: (frame, time.perf_counter())
+        self.enterContext(patch('src.image.flight_pixel_detector.detect_flight_pixels',
+                                return_value=NS(status='ground')))
+        fallback = self.enterContext(patch.object(PhaseCorrelateLocalizer, '_fallback_sift_then_spectral'))
+        for dx, dy in ((0, shift), (-shift, 0), (0, -shift), (shift, 0), (8, -5)):
+            with self.subTest(dx=dx, dy=dy):
+                x, y = 900 + dx, 900 + dy
+                minimap[:] = terrain[y-QUERY_HALF:y+QUERY_HALF+1, x-QUERY_HALF:x+QUERY_HALF+1]
+                result = SpecialKiboScanTask._patrol_minimap_tp_arrival(
+                    self.task, self.tp, Point(900., 900.), 240.)
+                fallback.assert_not_called()
+                self.assertIsNotNone(result)
+                origin, _ = result
+                self.assertAlmostEqual(origin.position.x, 900 + dx, delta=1.)
+                self.assertAlmostEqual(origin.position.y, 900 - dy, delta=1.)
 
 
 class AnchorConflict(unittest.TestCase):

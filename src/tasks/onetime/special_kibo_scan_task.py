@@ -3515,7 +3515,7 @@ class SpecialKiboScanTask(BaseGameTask):
             ox = wx0 + x0 / ppu_src
             oy = wy1 - y0 / ppu_src
             corridor = CorridorImage(scaled, scale, ox, oy)
-            loc = PhaseCorrelateLocalizer(corridor, icon_mask_enabled=True)
+            loc = PhaseCorrelateLocalizer(corridor, icon_mask_enabled=True, pad_for_large_shifts=True)
             t0 = time.perf_counter()
             fix = loc.locate(frame, stamp, prior=(tx, ty), search_radius=float(tp_max_landing_units))
             elapsed = time.perf_counter() - t0

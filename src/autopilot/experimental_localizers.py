@@ -321,6 +321,7 @@ class PhaseCorrelateLocalizer:
 
     corridor: CorridorImage
     icon_mask_enabled: bool = False
+    pad_for_large_shifts: bool = field(default=False, kw_only=True)
     _sift: SiftCorridorLocalizer = field(init=False, repr=False)
     _ref_grad: np.ndarray = field(init=False, repr=False)
     _win: np.ndarray | None = field(default=None, init=False, repr=False)
@@ -441,7 +442,14 @@ class PhaseCorrelateLocalizer:
         q_norm = ((qry_sig - qry_sig[m_valid].mean()) / (qry_sig[m_valid].std() + 1e-3)).astype(np.float32)
         r_norm = ((ref_patch - ref_patch[m_valid].mean()) / (ref_patch[m_valid].std() + 1e-3)).astype(np.float32)
 
-        (dx, dy), resp = cv2.phaseCorrelate(q_norm, r_norm, window=self._win)
+        if self.pad_for_large_shifts:
+            # TP 图标与实际落点可能相距超过半个 FFT 周期。先加窗再补零到
+            # 2N-1，避免有效位移在循环相关中折回到图标的另一侧。
+            pad = ((0, h_q - 1), (0, w_q - 1))
+            (dx, dy), resp = cv2.phaseCorrelate(
+                np.pad(q_norm * self._win, pad), np.pad(r_norm * self._win, pad))
+        else:
+            (dx, dy), resp = cv2.phaseCorrelate(q_norm, r_norm, window=self._win)
         est_u = (x0 + roi.center[0]) + dx
         est_v = (y0 + roi.center[1]) + dy
 
