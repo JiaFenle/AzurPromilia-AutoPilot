@@ -76,6 +76,13 @@ REQUIRED_INPUTS = (
     'assets/map/nav_exp/road_2d_lines_101.json',
     'assets/map/nav_exp/road_2d_soft_100.png',
     'assets/map/nav_exp/road_2d_soft_101.png',
+    'src/tasks/mill/templates/home_building_check_1920x1080_1689_157.png',
+    'src/tasks/mill/templates/home_building_manage_1920x1080_23_652.png',
+    'src/tasks/mill/templates/home_building_mill_1920x1080_249_484.png',
+    'src/tasks/mill/templates/home_hatch_collect_2560x1440_555_728.png',
+    'src/tasks/mill/templates/home_kibo_manage_1920x1080_1776_943.png',
+    'src/tasks/mill/templates/home_production_idle_1920x1080_234_869.png',
+    'src/tasks/mill/templates/main_guide_book_1920x1080_0_0.png',
 )
 PROGRAM_MAP_ASSETS = frozenset((
     'assets/map/arrow_sprite_bgr.png', 'assets/map/arrow_sprite_alpha.png',
@@ -113,6 +120,13 @@ PROGRAM_MAP_ASSETS = frozenset((
     'assets/map/nav_exp/road_2d_lines_101.json',
     'assets/map/nav_exp/road_2d_soft_100.png',
     'assets/map/nav_exp/road_2d_soft_101.png',
+    'src/tasks/mill/templates/home_building_check_1920x1080_1689_157.png',
+    'src/tasks/mill/templates/home_building_manage_1920x1080_23_652.png',
+    'src/tasks/mill/templates/home_building_mill_1920x1080_249_484.png',
+    'src/tasks/mill/templates/home_hatch_collect_2560x1440_555_728.png',
+    'src/tasks/mill/templates/home_kibo_manage_1920x1080_1776_943.png',
+    'src/tasks/mill/templates/home_production_idle_1920x1080_234_869.png',
+    'src/tasks/mill/templates/main_guide_book_1920x1080_0_0.png',
 ))
 RESOURCE_SUFFIXES = {'.ico', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.woff', '.woff2', '.ttf', '.otf', '.mp3'}
 
