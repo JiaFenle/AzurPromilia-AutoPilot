@@ -56,7 +56,10 @@ for distribution in ('windows-capture', 'onnxocr-ppocrv5', 'openvino', 'pywin32'
 # 动态字符串加载的 WebSocket / uvicorn 平台后端需显式登记。
 hidden = collect_submodules('uvicorn') + ['webview.platforms.winforms', 'webview.platforms.edgechromium',
     'clr', 'pythonnet', 'clr_loader', 'websockets.legacy.server', 'websockets.legacy.handshake',
-    'windows_capture', 'windows_capture.windows_capture', 'onnxocr.onnx_paddleocr', 'openvino']
+    'windows_capture', 'windows_capture.windows_capture', 'onnxocr.onnx_paddleocr', 'openvino',
+    'winrt', 'winrt.runtime', 'winrt.windows.foundation', 'winrt.windows.foundation.collections',
+    'winrt.windows.globalization', 'winrt.windows.graphics.imaging',
+    'winrt.windows.media.ocr', 'winrt.windows.storage.streams']
 a = Analysis([str(root / 'app_desktop.py')], pathex=[str(root)], binaries=binaries, datas=datas,
     hiddenimports=hidden, hookspath=[], hooksconfig={}, runtime_hooks=[],
     excludes=['pytest', 'unittest', 'httpx', 'httpcore', 'certifi', 'PyQt5', 'PyQt6', 'PySide2', 'PySide6', 'shiboken2', 'shiboken6', 'qtpy',
