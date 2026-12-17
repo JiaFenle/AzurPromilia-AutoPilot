@@ -4668,20 +4668,46 @@ class SpecialKiboScanTask(BaseGameTask):
 
     def _patrol_tp_registration_frame(self, *, after, reason):
         """切图/重采后的截图必须晚于交接点；此处不主动抢回前台。"""
-        if not game_input_allowed(self):
-            raise NavigationError('TP 配准重采时焦点/输入门控拒绝；不重试输入')
-        self._patrol_budget()
-        frame, stamp = next(self._first_fresh_frames(time_out=5, previous=after))
-        state = self._classify_screen(frame, force=True)
-        if not state.is_bigmap:
-            raise NavigationError('TP 配准重采时已离开目标大地图；不继续选择 TP')
-        identity = self._patrol_read_map_identity(frame, state)
-        self._first_report['teleport'].setdefault('registration_frames', []).append({
-            'reason': reason, 'captured_at': stamp, 'after': after,
-            'map_id': self._patrol_map_id, 'identity': asdict(identity)})
-        if identity.name != self._patrol_target_map_name():
-            raise NavigationError('TP 配准重采时目标冒险地图身份未确认；不继续点击')
-        return frame, stamp
+        target_name = self._patrol_target_map_name()
+        max_attempts = 3 if reason == 'target_map_confirmed' else 1
+        cursor = after
+        frame = stamp = state = identity = None
+        for attempt in range(max_attempts):
+            if not game_input_allowed(self):
+                raise NavigationError('TP 配准重采时焦点/输入门控拒绝；不重试输入')
+            self._patrol_budget()
+            frame, stamp = next(self._first_fresh_frames(time_out=5, previous=cursor))
+            screen_cache = getattr(self, '_screen', None)
+            if screen_cache is not None and hasattr(screen_cache, 'clear'):
+                screen_cache.clear()
+            state = self._classify_screen(frame, force=True)
+            if not state.is_bigmap:
+                raise NavigationError('TP 配准重采时已离开目标大地图；不继续选择 TP')
+            identity = self._patrol_read_map_identity(frame, state)
+            self._first_report['teleport'].setdefault('registration_frames', []).append({
+                'reason': reason, 'captured_at': stamp, 'after': cursor,
+                'map_id': self._patrol_map_id, 'identity': asdict(identity)})
+            if identity.name == target_name:
+                return frame, stamp
+            # 确认错图/层级不对/标题冲突时绝不重试，直接拒绝。
+            if identity.source != 'unreadable':
+                raise NavigationError('TP 配准重采时目标冒险地图身份未确认；不继续点击')
+            if attempt + 1 < max_attempts:
+                self.log_info(f"TP 配准重采 OCR 暂未读出地图名（{attempt + 1}/{max_attempts}），等待新帧重试")
+                self.sleep(.35)
+                cursor = max(stamp, time.perf_counter())
+        # target_map_confirmed 刚通过冒险地图确认，雪地/亮底导致连续 OCR unreadable 时，
+        # 仅当当前仍是冒险大地图且目标底图仿射配准直接命中，才用几何配准补确认身份。
+        if (reason == 'target_map_confirmed' and state is not None
+                and state.is_bigmap and state.map_level == ADVENTURE_MAP
+                and identity is not None and identity.source == 'unreadable'
+                and getattr(self, '_bigmap_registrar', None) is not None):
+            if self._bigmap_registrar.solve_affine(frame) is not None:
+                self.log_info(f"TP 配准重采 OCR 连续 unreadable，已由目标底图仿射配准补确认 '{target_name}'")
+                self._first_report['teleport']['registration_frames'][-1]['identity'] = {
+                    'name': target_name, 'source': 'affine_confirmed', 'landmarks': ()}
+                return frame, stamp
+        raise NavigationError('TP 配准重采时目标冒险地图身份未确认；不继续点击')
 
     def _patrol_tp_affine(self, frame, stamp):
         """只对配准无解重采一次，不重跑选点/传送，不吞输入或程序异常。"""
@@ -5304,6 +5330,7 @@ class SpecialKiboScanTask(BaseGameTask):
         # 平移视口不换图，重复 OCR 反而会被 boss 横幅等视口内容干扰
         # （实机 "LV.72柯瑞夏" 误判进错地图）。
         map_identity_confirmed = False
+        map_world_reset_used = False
         for attempt in range(15):
             self._patrol_budget()
             frame, stamp = self._first_fresh_frame()
@@ -5339,10 +5366,26 @@ class SpecialKiboScanTask(BaseGameTask):
                         raise NavigationError("无法打开大地图：游戏未在前台或缺少管理员权限")
                     raise self._patrol_tp_error(PatrolDepartureError, "无法打开大地图：已按 M 但未检测到有效大地图")
             if not map_identity_confirmed:
-                self._patrol_ensure_target_adventure_map(trust_current_view=False)
-                # 内部可能刚从另一张地图切来，绝不能沿用确认之前的外层截图。
-                frame, stamp = self._patrol_tp_registration_frame(
-                    after=time.perf_counter(), reason='target_map_confirmed')
+                try:
+                    self._patrol_ensure_target_adventure_map(trust_current_view=False)
+                    # 内部可能刚从另一张地图切来，绝不能沿用确认之前的外层截图。
+                    frame, stamp = self._patrol_tp_registration_frame(
+                        after=time.perf_counter(), reason='target_map_confirmed')
+                except NavigationError as reg_err:
+                    # 身份复核仍未确认时，优先点“世界地图”退回世界层再重新选入目标冒险地图，
+                    # 重置视口并彻底确认目标地图身份，避免同图跳下一条线时误停机。
+                    if (not map_world_reset_used
+                            and ('地图身份未确认' in str(reg_err) or '无法确认' in str(reg_err))
+                            and game_input_allowed(self)
+                            and callable(getattr(self, '_patrol_click_world_map_button', None))):
+                        map_world_reset_used = True
+                        self.log_info('TP 地图身份确认异常；优先退回世界地图重新选入目标冒险地图')
+                        self._patrol_click_world_map_button()
+                        self._patrol_ensure_target_adventure_map(trust_current_view=False)
+                        frame, stamp = self._patrol_tp_registration_frame(
+                            after=time.perf_counter(), reason='target_map_confirmed')
+                    else:
+                        raise
                 map_identity_confirmed = True
             # 若右侧误残留了自定义标点面板（例如先前点击空白处误触发），先关掉它
             if bool(self.ocr(x=.72, y=.12, to_x=1.0, to_y=1.0,
@@ -8213,17 +8256,17 @@ class SpecialKiboScanTask(BaseGameTask):
         return True
 
     def _patrol_wasd_brake(self, reason='route_complete'):
-        """WASD 模式航线结束或停键时点按 S 刹车，消除惯性滑行。"""
+        """WASD 模式航线结束或停键时统一轻点 W 刹车，消除惯性滑行。"""
         if not self.config.get('停键点按S刹车', self.config.get('停键点S刹车', True)):
             return
         brake_sec = float(self.config.get('刹车点按时长(秒)', 0.12))
         try:
             self._flight.release_all()
-            self._flight.cardinal_pulse('S', brake_sec, max_wall_seconds=0.5,
+            self._flight.cardinal_pulse('W', brake_sec, max_wall_seconds=0.5,
                                         screen_guard=self._patrol_cruise_guard)
-            self.log_info(f"WASD 模式刹车点按 S ({brake_sec:.2f}s, 原因: {reason})")
+            self.log_info(f"WASD 模式刹车点按 W ({brake_sec:.2f}s, 原因: {reason})")
         except Exception as exc:
-            self.log_info(f"WASD 刹车点按 S 跳过: {exc}")
+            self.log_info(f"WASD 刹车点按 W 跳过: {exc}")
 
     def _patrol_direction_hold_segment(self, key, seconds, *, guard=None):
         """A bounded safety window, NOT a pulse or a key-release measurement.
@@ -9086,8 +9129,8 @@ class SpecialKiboScanTask(BaseGameTask):
                     live_points = tuple(dict(x=p['x'], y=p['y'], ground_arrival=p['phase']=='ground')
                                         for p in timeline.samples)
                 else:
-                    live_points = tuple({key:p[key] for key in ('x','y','ground_arrival','recording_gap_before') if key in p}
-                                        for p in route if not p.get('departure_ref'))
+                    live_points = tuple({key:p[key] for key in ('x','y','ground_arrival','recording_gap_before','actions') if key in p}
+                                        for p in route)
                 # 计划覆盖按各航段是否上坐骑在前端分段渲染；实际覆盖由轨迹点实时 mounted 状态决定（未上坐骑 35m，上坐骑等同飞行）
                 self._patrol_live_plan = dict(run_id=self._first_out.name, map_id=self._patrol_map_id,
                     route_id=str(self._patrol_active_route_id), name=report['current_route']['name'],

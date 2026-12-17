@@ -4,7 +4,8 @@ import { useSpecialIconModel, useUiPreferencesSet } from '@/lib/queries'
 import type { SpecialIconModelId } from '@/lib/types'
 
 const MODEL_OPTIONS: { value: SpecialIconModelId; label: string }[] = [
-  { value: 'experimental_int8', label: '新-int8 · v4（默认推荐）' },
+  { value: 'profile_v1', label: '轻量精准（默认推荐）' },
+  { value: 'experimental_int8', label: '新-int8 · v4' },
   { value: 'experimental', label: '新-fp32 · v4（高精度）' },
   { value: 'existing', label: '老版本 CNN' },
 ]
@@ -15,8 +16,8 @@ export function DetectorModelSwitch({ locked }: { locked: boolean }) {
   const write = useUiPreferencesSet()
   const qc = useQueryClient()
   const status = query.data
-  const selected: SpecialIconModelId = status?.selected ?? 'experimental_int8'
-  const effective: SpecialIconModelId = status?.effective ?? 'experimental_int8'
+  const selected: SpecialIconModelId = status?.selected ?? 'profile_v1'
+  const effective: SpecialIconModelId = status?.effective ?? 'profile_v1'
   const disabled = locked || query.isPending || write.isPending
   const fallback = status !== undefined && selected !== 'existing' && effective === 'existing'
 
@@ -41,7 +42,7 @@ export function DetectorModelSwitch({ locked }: { locked: boolean }) {
         />
       </div>
       <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-        上述 3 个档位为巡航与刷闪通用的基础模型；v91 起默认改用新-int8（保留原有已选配置，可按需切换）。下方 YOLO 增强为独立开关。
+        上述 4 个档位为巡航与刷闪通用的基础识别方案（默认「轻量精准」特征模板，低开销高精度，可按需切换）。下方 YOLO 增强为独立开关。
       </p>
       {fallback && (
         <p role="status" className="mt-1.5 rounded-lg border border-warning/25 bg-warning/[0.06] px-2.5 py-1.5 text-[11px] text-warning">

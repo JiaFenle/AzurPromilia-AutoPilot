@@ -114,9 +114,18 @@ class _FarmPlanFLocalizer:
             except Exception:
                 pass
 
-    def _accept_position(self, px: float, py: float, prior, captured_at: float, *, source: str = "primary") -> bool:
+    def _accept_position(
+        self,
+        px: float,
+        py: float,
+        prior,
+        captured_at: float,
+        *,
+        source: str = "primary",
+        flight_mode: bool = False,
+    ) -> bool:
         """速度感知跳变共识门控：主层与兜底层各自独立维护待确认跳变槽，避免双层互覆死锁。"""
-        if source == "primary" and self.adaptive is not None:
+        if source == "primary" and (not flight_mode) and self.adaptive is not None:
             ok = self.adaptive.accept_jump(
                 px, py, prior, captured_at, speed_m_s=self._current_speed_m_s(),
             )
@@ -128,14 +137,17 @@ class _FarmPlanFLocalizer:
             return True
         dist_m = math.hypot(px - float(prior[0]), py - float(prior[1])) / self.units
         dt_fix = max(0.08, captured_at - self._last_t)
-        normal_lim = min(36.0, max(7.0, dt_fix * max(11.0, self._current_speed_m_s() * 1.6)))
+        if flight_mode:
+            normal_lim = min(70.0, max(22.0, dt_fix * 28.0))
+        else:
+            normal_lim = min(36.0, max(7.0, dt_fix * max(11.0, self._current_speed_m_s() * 1.6)))
         if dist_m <= normal_lim:
             self._clear_pending_jumps()
             return True
         pending = self._ground_pending_jump if source == "ground" else self._pending_jump
         if pending is not None:
             jx, jy, jt = pending
-            if (captured_at - jt) <= 3.5 and (math.hypot(px - jx, py - jy) / self.units) <= 6.0:
+            if (captured_at - jt) <= 3.5 and (math.hypot(px - jx, py - jy) / self.units) <= (12.0 if flight_mode else 6.0):
                 self._clear_pending_jumps()
                 return True
         if source == "ground":
@@ -145,39 +157,50 @@ class _FarmPlanFLocalizer:
         return False
 
     def locate(self, frame, captured_at: float, *, prior=None, force_sift: bool = False,
-               moving: bool = False, heading_hint: float | None = None, precision: bool | None = None):
+               moving: bool = False, heading_hint: float | None = None, precision: bool | None = None,
+               flight_mode: bool = False):
         need_wide = bool(force_sift or self._miss_streak >= 3)
-        primary = self.adaptive if self.adaptive is not None else self.phase_f
+        # 空中飞行段强制切至巡航同款方案 F（PhaseCorrelateLocalizer），避免陆行方案 D 高速掉锁/飘移
+        use_phase_f_direct = bool(flight_mode and self.phase_f is not None)
+        primary = self.phase_f if use_phase_f_direct else (self.adaptive if self.adaptive is not None else self.phase_f)
         if primary is not None:
             try:
                 primary.set_motion_hint(heading_deg=heading_hint)
-                sr = 360.0 if need_wide else 150.0
-                spd = self._current_speed_m_s()
-                eff_prec = True if precision is None else bool(precision)
-                if self.adaptive is not None:
-                    fix_f = self.adaptive.locate(
-                        frame, captured_at, prior=prior, search_radius=sr,
-                        precision=eff_prec,
-                        speed_m_s=spd if moving else 0.0,
-                    )
-                else:
+                if use_phase_f_direct:
+                    sr = 420.0 if need_wide else 240.0
                     fix_f = self.phase_f.locate(frame, captured_at, prior=prior, search_radius=sr)
+                else:
+                    sr = 360.0 if need_wide else 150.0
+                    spd = self._current_speed_m_s()
+                    eff_prec = True if precision is None else bool(precision)
+                    if self.adaptive is not None:
+                        fix_f = self.adaptive.locate(
+                            frame, captured_at, prior=prior, search_radius=sr,
+                            precision=eff_prec,
+                            speed_m_s=spd if moving else 0.0,
+                        )
+                    else:
+                        fix_f = self.phase_f.locate(frame, captured_at, prior=prior, search_radius=sr)
                 # TP 落点若偏离 Boss 图标超过搜索半径，或连续失锁时，放宽至全图重抓（限频每 2.0s 一次）
                 if not getattr(fix_f, "accepted", False) and need_wide and (captured_at - self._last_wide_t) >= 2.0:
                     self._last_wide_t = captured_at
-                    if self.adaptive is not None:
+                    if use_phase_f_direct or self.adaptive is None:
+                        fix_f = self.phase_f.locate(frame, captured_at, prior=None, search_radius=None)
+                    else:
                         fix_f = self.adaptive.locate(
                             frame, captured_at, prior=None, search_radius=None, precision=True,
                         )
-                    else:
-                        fix_f = self.phase_f.locate(frame, captured_at, prior=None, search_radius=None)
                 if getattr(fix_f, "accepted", False) and fix_f.position is not None:
                     px, py = float(fix_f.position[0]), float(fix_f.position[1])
-                    if self._accept_position(px, py, prior, captured_at, source="primary"):
+                    if self._accept_position(px, py, prior, captured_at, source="primary", flight_mode=flight_mode):
                         self._last_t = captured_at
                         self._miss_streak = 0
-                        self.last_backend = str(getattr(fix_f, "reason", "") or getattr(fix_f, "backend", "") or "direct_d")
-                        # 同步高精度结果到陆行快层，保证降级兜底时零跳变
+                        self.last_backend = (
+                            "phase_f"
+                            if use_phase_f_direct
+                            else str(getattr(fix_f, "reason", "") or getattr(fix_f, "backend", "") or "direct_d")
+                        )
+                        # 同步高精度结果到陆行快层，保证降级兜底与落地切回陆行时零跳变
                         if self.ground is not None:
                             try:
                                 self.ground._last_pos = (px, py)
@@ -188,7 +211,7 @@ class _FarmPlanFLocalizer:
                         return fix_f
             except Exception:
                 pass
-        if self.ground is not None:
+        if (not use_phase_f_direct) and self.ground is not None:
             fix_g = self.ground.locate(
                 frame,
                 captured_at,
@@ -199,7 +222,7 @@ class _FarmPlanFLocalizer:
             )
             if getattr(fix_g, "accepted", False) and fix_g.position is not None:
                 px_g, py_g = float(fix_g.position[0]), float(fix_g.position[1])
-                if self._accept_position(px_g, py_g, prior, captured_at, source="ground"):
+                if self._accept_position(px_g, py_g, prior, captured_at, source="ground", flight_mode=flight_mode):
                     self._last_t = captured_at
                     self._miss_streak = 0
                     self.last_backend = str(getattr(fix_g, "backend", "") or "ground_fb")
@@ -749,11 +772,11 @@ def _probe_shiny(
 def _ensure_dismounted(task, flight, frame) -> None:
     """持续下坐骑保护：若检测到处于飞行状态（右侧 Space/Ctrl 出现），自动补按召唤/下坐骑键。
 
-    注意：掉坑起飞脱困期间（_farm_pit_escape_active）及其落地宽限期内必须彻底规避，
-    避免把主动起飞脱困误当成意外起飞而提前按 T 拍落。
+    注意：掉坑起飞脱困期间（_farm_pit_escape_active）、显式飞行段执行期间（_farm_flight_leg_active）
+    及其落地宽限期内必须彻底规避，避免把主动起飞误当成意外起飞而提前按 T 拍落。
     """
     try:
-        if getattr(task, "_farm_pit_escape_active", False):
+        if getattr(task, "_farm_pit_escape_active", False) or getattr(task, "_farm_flight_leg_active", False):
             return
         now_t = time.perf_counter()
         if now_t < float(getattr(task, "_farm_pit_escape_grace_until", 0.0) or 0.0):
@@ -956,6 +979,7 @@ def _detect_combat_target(
             "offset_x_px": float(star.cx) - fw * 0.5,
             "ring_diameter_px": 48.0,
             "boss": boss_status,
+            "is_boss": bool(boss_status is not None),
         }
     if boss_status is not None:
         return {
@@ -968,6 +992,7 @@ def _detect_combat_target(
             "offset_x_px": 0.0,
             "ring_diameter_px": 48.0,
             "boss": boss_status,
+            "is_boss": True,
         }
     if hp_bars:
         bar = hp_bars[0]
@@ -980,6 +1005,7 @@ def _detect_combat_target(
             "bbox": bar.bbox,
             "offset_x_px": float(bar.cx) - fw * 0.5,
             "ring_diameter_px": 48.0,
+            "is_boss": False,
         }
     # 奇波环仅作视觉辅助定位与调试叠加框展示；未锁中米字星且未出红血条时一律不动手、不硬走过去
     return None
@@ -1004,8 +1030,104 @@ def _normalize_rotation(raw_actions) -> list[str]:
     return out or ["e", "r", "lmb", "lmb", "lmb"]
 
 
+def _extract_wp_actions(wp_obj, entry: dict[str, Any] | None) -> list[dict[str, Any]]:
+    raw = getattr(wp_obj, "actions", None) if wp_obj is not None else None
+    if not raw and isinstance(entry, dict):
+        raw = entry.get("actions")
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw, (list, tuple)):
+        return out
+    for a in raw:
+        if isinstance(a, dict):
+            kind = str(a.get("kind") or "").strip().lower()
+            sec = float(a.get("seconds") or 0.0)
+            mode = str(a.get("mode") or "stop").strip().lower()
+        else:
+            kind = str(getattr(a, "kind", "") or "").strip().lower()
+            sec = float(getattr(a, "seconds", 0.0) or 0.0)
+            mode = str(getattr(a, "mode", "stop") or "stop").strip().lower()
+        if kind:
+            out.append({"kind": kind, "seconds": max(0.0, sec), "mode": mode})
+    return out
+
+
+DEFAULT_BOSS_RESPAWN_S = 60.0
+DEFAULT_BOSS_DAILY_LIMIT = 5
+
+
+class _BossDailyKillStore:
+    """Boss 每日有效击杀次数持久化存储（按本地自然日分桶，仅在多重死亡确认后递增，杜绝阵亡/重试误算）。"""
+
+    def __init__(self, storage_root: Any):
+        from pathlib import Path
+        base = Path(storage_root) if storage_root else Path(".")
+        self._path = base / "special_kibo_outputs" / "boss_daily_kills.json"
+
+    @staticmethod
+    def _today_key() -> str:
+        import datetime as _dt
+        return _dt.datetime.now().strftime("%Y-%m-%d")
+
+    @staticmethod
+    def boss_key(map_id: str, boss_site: dict[str, Any] | None, fallback_xy: tuple[float, float]) -> str:
+        bname = str((boss_site or {}).get("name") or "").strip()
+        if bname:
+            return f"{map_id}:{bname}"
+        return f"{map_id}:{round(float(fallback_xy[0]), 1)},{round(float(fallback_xy[1]), 1)}"
+
+    def _load(self) -> dict[str, dict[str, int]]:
+        import json
+        try:
+            if self._path.is_file():
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+        except Exception:
+            pass
+        return {}
+
+    def _save(self, data: dict[str, dict[str, int]]) -> None:
+        import json
+        try:
+            today = self._today_key()
+            pruned = {k: v for k, v in data.items() if k >= today or len(data) <= 7}
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(pruned, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._path)
+        except Exception:
+            pass
+
+    def get_count(self, key: str) -> int:
+        data = self._load()
+        bucket = data.get(self._today_key())
+        if isinstance(bucket, dict):
+            try:
+                return max(0, int(bucket.get(key, 0) or 0))
+            except Exception:
+                return 0
+        return 0
+
+    def increment(self, key: str) -> int:
+        data = self._load()
+        today = self._today_key()
+        bucket = data.get(today)
+        if not isinstance(bucket, dict):
+            bucket = {}
+            data[today] = bucket
+        cur = 0
+        try:
+            cur = max(0, int(bucket.get(key, 0) or 0))
+        except Exception:
+            cur = 0
+        nxt = cur + 1
+        bucket[key] = nxt
+        self._save(data)
+        return nxt
+
+
 def _build_station_plan(planned, route_entries: list[dict[str, Any]], fp: dict[str, Any]) -> list[dict[str, Any]]:
-    """构造逐航点执行序列：支持任意数量独立电子围栏据点 + 纯途经点，并向后兼容 v1 单围栏/闭环。"""
+    """构造逐航点执行序列：支持任意数量独立电子围栏据点 + 纯途经点 + 飞行/陆行混合段，并向后兼容 v1 单围栏/闭环。"""
     wps = list(getattr(planned, "waypoints", ()) or ())
     default_r = float(fp.get("fence_radius_m", 25.0))
     stations: list[dict[str, Any]] = []
@@ -1031,6 +1153,11 @@ def _build_station_plan(planned, route_entries: list[dict[str, Any]], fp: dict[s
             realtime_astar = bool(fp.get("realtime_astar", True))
         else:
             realtime_astar = bool(wp_rt)
+        wp_ga = getattr(wp_obj, "ground_arrival", None)
+        if wp_ga is None:
+            wp_ga = entry.get("ground_arrival", None)
+        ground_arrival = True if wp_ga is None else bool(wp_ga)
+        wp_actions = _extract_wp_actions(wp_obj, entry)
         is_zone = r_m > 0.0 or stay_s > 0.0 or len(soft_fence) >= 3
         if is_zone:
             has_explicit_zone = True
@@ -1047,22 +1174,63 @@ def _build_station_plan(planned, route_entries: list[dict[str, Any]], fp: dict[s
             "patrol_loop": patrol_loop,
             "patrol_loop_repeats": patrol_loop_repeats,
             "realtime_astar": realtime_astar,
+            "ground_arrival": ground_arrival,
+            "actions": wp_actions,
+            "boss_respawn_s": float(
+                getattr(wp_obj, "boss_respawn_s", None)
+                if getattr(wp_obj, "boss_respawn_s", None) is not None
+                else (entry.get("boss_respawn_s") or fp.get("boss_respawn_s") or DEFAULT_BOSS_RESPAWN_S)
+            ),
+            "boss_daily_limit": int(
+                getattr(wp_obj, "boss_daily_limit", None)
+                if getattr(wp_obj, "boss_daily_limit", None) is not None
+                else (
+                    entry.get("boss_daily_limit")
+                    if entry.get("boss_daily_limit") is not None
+                    else (fp.get("boss_daily_limit") if fp.get("boss_daily_limit") is not None else DEFAULT_BOSS_DAILY_LIMIT)
+                )
+            ),
+            "boss_camp_kills": int(
+                getattr(wp_obj, "boss_camp_kills", None)
+                if getattr(wp_obj, "boss_camp_kills", None) is not None
+                else (
+                    entry.get("boss_camp_kills")
+                    if entry.get("boss_camp_kills") is not None
+                    else (fp.get("boss_camp_kills") if fp.get("boss_camp_kills") is not None else DEFAULT_BOSS_DAILY_LIMIT)
+                )
+            ),
+            "boss_zone_mode": (
+                str(
+                    getattr(wp_obj, "boss_zone_mode", None)
+                    or entry.get("boss_zone_mode")
+                    or "auto"
+                ).strip().lower()
+                if str(
+                    getattr(wp_obj, "boss_zone_mode", None)
+                    or entry.get("boss_zone_mode")
+                    or "auto"
+                ).strip().lower() in ("auto", "boss", "normal")
+                else "auto"
+            ),
         })
     if not stations and route_entries:
         e0 = route_entries[0]
         stations.append({
             "idx": 0, "x": float(e0["x"]), "y": float(e0["y"]), "name": "起点据点",
             "is_zone": True, "radius_m": default_r, "stay_s": 60.0, "idle_leave_s": 0.0,
+            "ground_arrival": True, "actions": _extract_wp_actions(wps[0] if wps else None, e0),
         })
         return stations
     if not has_explicit_zone:
-        # 兼容 v1：未给单个航点设围栏时，整条线按 roam_shape 执行
+        # 兼容 v1：未给单个航点设围栏时，整条线按 roam_shape 执行；
+        # 若有多个航点（如飞行落地点 -> 最终目标据点），保留前置途经/落地点并把最后一个航点设为战斗据点
         if str(fp.get("roam_shape", "zone")).lower() == "zone":
-            stations[0]["is_zone"] = True
-            stations[0]["radius_m"] = default_r
-            stations[0]["stay_s"] = 60.0
-            stations[0]["idle_leave_s"] = 0.0
-            return [stations[0]]
+            target_st = stations[-1]
+            target_st["is_zone"] = True
+            target_st["radius_m"] = default_r
+            target_st["stay_s"] = 60.0
+            target_st["idle_leave_s"] = 0.0
+            return stations
         for st in stations:
             st["is_zone"] = True
             st["radius_m"] = min(18.0, default_r)
@@ -1191,10 +1359,17 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
     buoy_level_cfg = SHINY_BUOY_LEVELS[buoy_level]
     if purpose == "shiny" and stop_on_shiny:
         try:
+            from src.image.actual_special_kibo import get_active_icon_model_variant
             from src.image.minimap_special_icon import _get_world_buoy_cnn
-            has_buoy_cnn = _get_world_buoy_cnn() is not None
+            active_var = get_active_icon_model_variant()
+            if active_var == "profile_v1":
+                buoy_model_txt = "轻量精准(profile_v1)"
+            elif active_var in ("experimental", "experimental_int8"):
+                buoy_model_txt = active_var
+            else:
+                buoy_model_txt = "world_buoy_cnn" if _get_world_buoy_cnn() is not None else "模板回退"
         except Exception:
-            has_buoy_cnn = False
+            buoy_model_txt = "模板回退"
         mm_det_init = _get_minimap_special_detector() if mm_channel_on else None
         mm_status_txt = (
             f"开启({getattr(mm_det_init, 'variant', 'cnn')})"
@@ -1204,7 +1379,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         action_txt = "仅回避本线" if shiny_action == "avoid_route" else "停全部任务"
         task.log_info(
             f"[刷闪] 已启用遇闪保护（动作={action_txt}，3D档位={buoy_level_cfg['label']}，"
-            f"3D模型={'world_buoy_cnn' if has_buoy_cnn else '模板回退'}，"
+            f"3D模型={buoy_model_txt}，"
             f"小地图通道={mm_status_txt}，局部OCR距离门={ocr_gate_mode}）"
         )
     elif purpose == "shiny" and not stop_on_shiny:
@@ -1290,17 +1465,25 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         except Exception:
             pass
 
-    def _record_zone_kill(st: dict[str, Any]) -> None:
-        """击杀一只奇波时记录该围栏冷却：首次击杀按用户配置的刷新冷却启动倒计时，后续击杀仅累加击杀数。"""
+    def _record_zone_kill(
+        st: dict[str, Any],
+        *,
+        override_cd_s: float | None = None,
+        reset_timer: bool = False,
+        override_kills: int | None = None,
+    ) -> None:
+        """击杀目标时记录该围栏冷却：普通据点沿用全局刷闪冷却；Boss 据点使用单航点 Boss 刷新时长（默认 60s）并重置倒计时。"""
         now_w = time.time()
         zk = _zone_key(st)
-        cd_s = _zone_respawn_cd_s()
+        cd_s = float(override_cd_s) if override_cd_s is not None else _zone_respawn_cd_s()
         if cd_s <= 0.0:
             zone_cd_map.pop(zk, None)
             _publish_zone_cds()
             return
         cur_cd = zone_cd_map.get(zk)
-        if cur_cd is None or float(cur_cd.get("ready_at", 0.0)) <= now_w:
+        if cur_cd is None or float(cur_cd.get("ready_at", 0.0)) <= now_w or reset_timer:
+            prev_k = int(cur_cd.get("kills", 0)) if (cur_cd is not None and reset_timer) else 0
+            next_k = int(override_kills) if override_kills is not None else (prev_k + 1)
             zone_cd_map[zk] = {
                 "map_id": mid,
                 "name": st["name"],
@@ -1308,14 +1491,15 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 "y": float(st["y"]),
                 "radius_m": float(st["radius_m"]),
                 "ready_at": now_w + cd_s,
-                "kills": 1,
+                "kills": max(1, next_k),
             }
             cd_total_s = int(round(cd_s))
-            task.log_info(
-                f"【围栏冷却】据点「{st['name']}」首杀奇波，已启动 {cd_total_s // 60:02d}:{cd_total_s % 60:02d} 刷新倒计时"
-            )
+            if override_cd_s is None:
+                task.log_info(
+                    f"【围栏冷却】据点「{st['name']}」首杀奇波，已启动 {cd_total_s // 60:02d}:{cd_total_s % 60:02d} 刷新倒计时"
+                )
         else:
-            cur_cd["kills"] = int(cur_cd.get("kills", 0)) + 1
+            cur_cd["kills"] = int(override_kills) if override_kills is not None else (int(cur_cd.get("kills", 0)) + 1)
         _publish_zone_cds()
 
     def _zone_cd_remaining(st: dict[str, Any]) -> float:
@@ -1354,6 +1538,40 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
 
     BOSS_DETECT_RANGE_M = 37.0
     BOSS_SUPPRESS_NORMAL_HP_RANGE_M = 35.0
+    # 当前正在执行的软围栏据点目标模式：'auto'（按距离自动）| 'boss'（强制刷 Boss）| 'normal'（强制刷附近普通奇波）
+    active_zone_boss_mode = "auto"
+
+    def _resolve_station_boss_site(
+        st_obj: dict[str, Any],
+        radius_override_m: float | None = None,
+    ) -> dict[str, Any] | None:
+        """根据据点的 boss_zone_mode 与 Boss 距离解析所属 Boss 点：
+        - 'normal'：强制按普通奇波据点处理，返回 None（不走 Boss 每日上限、原地等刷新与面向 Boss 强锁）；
+        - 'boss'：强制按 Boss 据点处理，绑定附近最近的 Boss 点（放宽绑定半径至 max(r+35m, 80m)）；
+        - 'auto'（默认/兼容老线路）：沿用既有距离阈值 <= max(r+15m, 35m)。
+        """
+        if not _real_boss_sites:
+            return None
+        mode = str(st_obj.get("boss_zone_mode") or "auto").strip().lower()
+        if mode == "normal":
+            return None
+        sx, sy = float(st_obj["x"]), float(st_obj["y"])
+        best_s = None
+        best_d2 = float("inf")
+        for _bs in _real_boss_sites:
+            _d2 = (sx - float(_bs["x"])) ** 2 + (sy - float(_bs["y"])) ** 2
+            if _d2 < best_d2:
+                best_d2 = _d2
+                best_s = _bs
+        if best_s is None:
+            return None
+        dist_m = math.sqrt(best_d2) / max(0.5, units)
+        rm = float(radius_override_m if radius_override_m is not None else st_obj.get("radius_m", 20.0))
+        if mode == "boss":
+            return best_s if dist_m <= max(rm + 35.0, 80.0) else None
+        return best_s if dist_m <= max(rm + 15.0, 35.0) else None
+
+    boss_daily_store = _BossDailyKillStore(getattr(task, "storage_root", None) or getattr(task, "data_root", None))
     boss_fight_state: dict[str, Any] = {
         "active": False,
         "name": "",
@@ -1362,11 +1580,40 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         "total_bars": 0,
         "furious": False,
         "last_log_t": 0.0,
+        "started_t": 0.0,
+        "last_seen_t": 0.0,
+        "miss_since_t": 0.0,
+        "last_hp_ratio": 1.0,
+        "min_hp_ratio": 1.0,
     }
+
+    def _reset_boss_fight_state() -> None:
+        boss_fight_state.update(
+            active=False,
+            name="",
+            ocr_tried=False,
+            bars=0,
+            total_bars=0,
+            furious=False,
+            last_log_t=0.0,
+            started_t=0.0,
+            last_seen_t=0.0,
+            miss_since_t=0.0,
+            last_hp_ratio=1.0,
+            min_hp_ratio=1.0,
+        )
 
     def _boss_proximity_state() -> tuple[dict[str, Any] | None, float, bool, bool]:
         """返回 (最近Boss点, 距离_m, 是否允许识别Boss血条<=37m, 是否关闭普通血条识别<=35m)。"""
+        # 空中飞行转场期间路过 Boss 区域不开战，关闭 Boss 血条检测与叠加框
+        if getattr(task, "_farm_flight_leg_active", False):
+            return None, float("inf"), False, False
+        # 据点显式设为「刷附近普通奇波」时：全程屏蔽 Boss 顶部血条检测、保留普通奇波红血条识别
+        if active_zone_boss_mode == "normal":
+            return None, float("inf"), False, False
         if not _real_boss_sites:
+            if active_zone_boss_mode == "boss":
+                return None, float("inf"), True, True
             return None, float("inf"), False, False
         px, py = float(cur_pos[0]), float(cur_pos[1])
         best_site = None
@@ -1377,15 +1624,42 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 best_d2 = d2
                 best_site = s
         dist_m = math.sqrt(best_d2) / max(0.5, units)
+        if active_zone_boss_mode == "boss":
+            return best_site, dist_m, True, True
         return best_site, dist_m, (dist_m <= BOSS_DETECT_RANGE_M), (dist_m <= BOSS_SUPPRESS_NORMAL_HP_RANGE_M)
 
-    def _observe_boss_status(boss_st, nearest_boss: dict[str, Any] | None) -> None:
+    def _observe_boss_status(boss_st, nearest_boss: dict[str, Any] | None, *, frame=None, hud_visible: bool | None = None) -> None:
+        now_b = time.perf_counter()
         if boss_st is None:
-            if boss_fight_state["active"]:
-                bname = boss_fight_state["name"] or (nearest_boss.get("name") if nearest_boss else "") or "Boss"
-                task.log_info(f"【Boss战结束】「{bname}」血条消失")
-                boss_fight_state.update(active=False, name="", ocr_tried=False, bars=0, total_bars=0, furious=False)
+            if not boss_fight_state["active"]:
+                return
+            # 大招演出/过场动画隐藏 UI 时，直接冻结 Boss 存活状态，绝不误判为血条消失
+            eff_hud_vis = hud_visible
+            if eff_hud_vis is None and frame is not None:
+                try:
+                    from src.perception.combat_target import read_skill_readiness
+                    eff_hud_vis = bool(read_skill_readiness(frame).hud_visible)
+                except Exception:
+                    eff_hud_vis = True
+            if eff_hud_vis is False:
+                return
+            if float(boss_fight_state.get("miss_since_t", 0.0) or 0.0) <= 0.0:
+                boss_fight_state["miss_since_t"] = now_b
+                return
+            miss_dur = now_b - float(boss_fight_state["miss_since_t"])
+            was_low_final = (
+                int(boss_fight_state.get("bars", 1) or 1) <= 1
+                and float(boss_fight_state.get("last_hp_ratio", 1.0)) <= 0.25
+            )
+            need_miss_s = 1.6 if was_low_final else 3.2
+            if miss_dur < need_miss_s:
+                return
+            bname = boss_fight_state["name"] or (nearest_boss.get("name") if nearest_boss else "") or "Boss"
+            task.log_info(f"【Boss战结束】「{bname}」血条连续消失 {miss_dur:.1f}s")
+            _reset_boss_fight_state()
             return
+        boss_fight_state["miss_since_t"] = 0.0
+        boss_fight_state["last_seen_t"] = now_b
         if not boss_fight_state["name"]:
             ocr_name = (getattr(boss_st, "boss_name", "") or "").strip()
             site_name = (nearest_boss.get("name") if nearest_boss else "") or ""
@@ -1395,7 +1669,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         bname = boss_fight_state["name"] or "Boss"
         total_b = max(int(boss_fight_state["total_bars"]), int(boss_st.total_bars))
         bars_b = min(total_b, int(boss_st.bars_remaining)) if total_b > 0 else int(boss_st.bars_remaining)
-        eff_total_hp = (float(bars_b - 1) + float(boss_st.hp_ratio)) / float(max(1, total_b))
+        cur_hp_r = float(boss_st.hp_ratio)
+        eff_total_hp = (float(bars_b - 1) + cur_hp_r) / float(max(1, total_b))
         is_fur = bool(boss_st.fury_detected or eff_total_hp <= 0.50)
 
         if not boss_fight_state["active"]:
@@ -1404,14 +1679,22 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 bars=bars_b,
                 total_bars=total_b,
                 furious=is_fur,
-                last_log_t=time.perf_counter(),
+                last_log_t=now_b,
+                started_t=now_b,
+                last_seen_t=now_b,
+                miss_since_t=0.0,
+                last_hp_ratio=cur_hp_r,
+                min_hp_ratio=eff_total_hp,
             )
             task.log_info(
-                f"【Boss战】锁定「{bname}」（{bars_b}/{total_b}条血 · HP {int(round(boss_st.hp_ratio * 100))}% · 破刃 {int(round(boss_st.break_ratio * 100))}%）"
+                f"【Boss战】锁定「{bname}」（{bars_b}/{total_b}条血 · HP {int(round(cur_hp_r * 100))}% · 破刃 {int(round(boss_st.break_ratio * 100))}%）"
             )
             return
 
         boss_fight_state["total_bars"] = total_b
+        boss_fight_state["last_hp_ratio"] = cur_hp_r
+        if eff_total_hp < float(boss_fight_state.get("min_hp_ratio", 1.0)):
+            boss_fight_state["min_hp_ratio"] = eff_total_hp
         if bars_b < int(boss_fight_state["bars"]):
             boss_fight_state["bars"] = bars_b
             task.log_info(f"【Boss换血】「{bname}」剩余 {bars_b}/{total_b} 条血")
@@ -1434,7 +1717,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             read_boss_name=need_name,
         )
         if allow_b:
-            _observe_boss_status(det.get("boss") if isinstance(det, dict) else None, nearest_b)
+            _observe_boss_status(det.get("boss") if isinstance(det, dict) else None, nearest_b, frame=frame)
         return det
 
     task.log_info(
@@ -1647,14 +1930,18 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 pass
         if localizer is not None:
             try:
+                in_flight_leg = bool(getattr(task, "_farm_flight_leg_active", False))
                 prev_px, prev_py = cur_pos[0], cur_pos[1]
                 dt_since_fix = now - last_fix_ok_t
                 stale_fix = (not first_fix_done) or (dt_since_fix >= 1.5)
-                # 步行时沿当前朝向做轻量速度前推作为方案 D 搜索起点（不改 cur_pos），
-                # 避免单帧间隔稍长时高斯-牛顿先验偏移 >15px 掉入 300ms+ SIFT 回退循环。
+                # 步行/飞行时沿当前朝向做速度前推作为搜索起点（不改 cur_pos）：
+                # 飞行段按 ~16m/s 前推并切方案 F，步行段按 ~4.2m/s 前推。
                 if first_fix_done and is_walking and 0.03 <= dt_since_fix <= 0.80:
                     rad_p = math.radians(cur_heading)
-                    lead_u = min(4.0, dt_since_fix * 4.2) * units
+                    if in_flight_leg:
+                        lead_u = min(12.0, dt_since_fix * 16.0) * units
+                    else:
+                        lead_u = min(4.0, dt_since_fix * 4.2) * units
                     prior_xy = (prev_px + math.cos(rad_p) * lead_u, prev_py + math.sin(rad_p) * lead_u)
                 else:
                     prior_xy = (prev_px, prev_py)
@@ -1666,6 +1953,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     force_sift=stale_fix,
                     moving=is_walking,
                     heading_hint=cur_heading,
+                    flight_mode=in_flight_leg,
                 )
                 setattr(_update_pose, "_last_loc_ms", (time.perf_counter() - t_loc0) * 1000.0)
                 if fix is not None and getattr(fix, "accepted", False) and fix.position is not None:
@@ -1674,11 +1962,25 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     v89_dead_man_braking = False
                     if first_fix_done and not got_arrow_hdg and is_walking:
                         mdx, mdy = cur_pos[0] - prev_px, cur_pos[1] - prev_py
-                        if math.hypot(mdx, mdy) >= 2.0 * units:
+                        disp_u = math.hypot(mdx, mdy)
+                        if in_flight_leg:
+                            # 飞行段禁止单帧位移毛刺直接覆盖朝向，仅在位移显著且与当前朝向夹角 <=50° 时平滑微调
+                            if disp_u >= 3.0 * units:
+                                disp_hdg = math.degrees(math.atan2(mdy, mdx)) % 360.0
+                                diff_d = ((disp_hdg - cur_heading + 180.0) % 360.0) - 180.0
+                                if abs(diff_d) <= 50.0:
+                                    cur_heading = (cur_heading + diff_d * 0.25) % 360.0
+                        elif disp_u >= 2.0 * units:
                             cur_heading = math.degrees(math.atan2(mdy, mdx)) % 360.0
                     first_fix_done = True
                     if not got_arrow_hdg and getattr(fix, "heading", None) is not None and math.isfinite(float(fix.heading)):
-                        cur_heading = float(fix.heading) % 360.0
+                        fh_deg = float(fix.heading) % 360.0
+                        if in_flight_leg:
+                            diff_fh = ((fh_deg - cur_heading + 180.0) % 360.0) - 180.0
+                            if abs(diff_fh) <= 50.0:
+                                cur_heading = (cur_heading + diff_fh * 0.35) % 360.0
+                        else:
+                            cur_heading = fh_deg
                 elif v89_mode in ("no_mesh_recorded", "mesh_astar") and first_fix_done and (now - last_fix_ok_t) >= 1.8:
                     v89_dead_man_braking = True
             except Exception as _loc_exc:
@@ -2783,6 +3085,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             last_hp_seen_at = time.perf_counter()
             switch_grace_until = 0.0
             last_combat_strafe_t = 0.0
+            no_lock_hp_streak = 0
+            last_combat_relock_t = 0.0
             # 若此前 35m 切人扫描停在了非输出角色上，进战时立刻切回选定的站场输出角色
             if smart_mash_chars and active_char not in smart_mash_chars:
                 target_c = smart_mash_main_char if smart_mash_main_char in smart_mash_chars else smart_mash_chars[0]
@@ -2813,7 +3117,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     need_bname_sm = bool(allow_b_sm and not boss_fight_state["ocr_tried"])
                     boss_sm = detect_boss_hud(f_sm, ocr_engine=getattr(task, "ocr", None) if need_bname_sm else None, read_name=need_bname_sm) if allow_b_sm else None
                     if allow_b_sm:
-                        _observe_boss_status(boss_sm, nearest_b_sm)
+                        _observe_boss_status(boss_sm, nearest_b_sm, frame=f_sm)
                     stars_sm = detect_lockon_star(f_sm)
                     raw_hps_sm = [] if suppress_n_sm else detect_enemy_hp_bars(f_sm)
                     hps_sm = _filter_farm_hp_bars(raw_hps_sm, stars_sm, in_combat_already=True) if raw_hps_sm else []
@@ -2853,6 +3157,17 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     if not in_switch_grace:
                         _maybe_red_ring_dodge(f_sm, now_sm, stars_sm)
                         last_combat_strafe_t = _combat_strafe_reface(f_sm, stars_sm, hps_sm, now_s=now_sm, last_strafe_t=last_combat_strafe_t)
+                        if hps_sm and (not stars_sm) and boss_sm is None and bool(getattr(rd_sm, "hud_visible", True)):
+                            no_lock_hp_streak += 1
+                            if no_lock_hp_streak >= 3 and (now_sm - last_combat_relock_t) >= 3.0:
+                                _dispatch_mmb(task, screen_guard=world_guard)
+                                last_combat_relock_t = time.perf_counter()
+                                no_lock_hp_streak = 0
+                                task.log_info("【战斗补锁】普通奇波有红血条但连续未锁定，已补按中键锁定")
+                        else:
+                            no_lock_hp_streak = 0
+                    else:
+                        no_lock_hp_streak = 0
                     # 1) 按主C / 副角色站场时长自动轮切（自动跳过已阵亡槽位，避免切人失步）
                     alive_sm_chars = [c for c in smart_mash_chars if not death_tracker.is_slot_dead(int(c))]
                     if len(alive_sm_chars) > 1:
@@ -3068,6 +3383,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         no_hit_since = last_hp_seen_at
         miss_checks = 0
         last_hud_frame = None
+        no_lock_hp_streak_m = 0
+        last_combat_relock_t_m = 0.0
         last_hud_t = 0.0
         switch_grace_until = 0.0
         last_combat_strafe_t = 0.0
@@ -3100,7 +3417,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     need_bname_m = bool(allow_b_m and not boss_fight_state["ocr_tried"])
                     boss_m = detect_boss_hud(f_mid, ocr_engine=getattr(task, "ocr", None) if need_bname_m else None, read_name=need_bname_m) if allow_b_m else None
                     if allow_b_m:
-                        _observe_boss_status(boss_m, nearest_b_m)
+                        _observe_boss_status(boss_m, nearest_b_m, frame=f_mid)
                     stars_m = detect_lockon_star(f_mid)
                     raw_hps_m = [] if suppress_n_m else detect_enemy_hp_bars(f_mid)
                     hps_m = _filter_farm_hp_bars(raw_hps_m, stars_m, in_combat_already=True) if raw_hps_m else []
@@ -3131,6 +3448,16 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     if not in_switch_grace:
                         _maybe_red_ring_dodge(f_mid, now_t, stars_m)
                         last_combat_strafe_t = _combat_strafe_reface(f_mid, stars_m, hps_m, now_s=now_t, last_strafe_t=last_combat_strafe_t)
+                        hud_vis_m = bool(getattr(rd_m, "hud_visible", True)) if rd_m is not None else True
+                        if hps_m and (not stars_m) and boss_m is None and hud_vis_m:
+                            no_lock_hp_streak_m += 1
+                            if no_lock_hp_streak_m >= 2 and (now_t - last_combat_relock_t_m) >= 3.0:
+                                _dispatch_mmb(task, screen_guard=world_guard)
+                                last_combat_relock_t_m = time.perf_counter()
+                                no_lock_hp_streak_m = 0
+                                task.log_info("【战斗补锁】普通奇波有红血条但连续未锁定，已补按中键锁定")
+                        else:
+                            no_lock_hp_streak_m = 0
                         # 1) 低血量自动切人保命（勾选生效）
                         if low_hp_switch and party_m:
                             cur_slot_n = int(active_char) if active_char in ("1", "2", "3") else 1
@@ -4000,8 +4327,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 _dispatch_mmb(task, screen_guard=world_guard)
                 time.sleep(0.18)
 
-        def _try_mmb_lock(attempts: int = 1) -> dict[str, Any] | None:
-            """发鼠标中键索敌并留足识别余量（0.15s + 0.18s），避免连按过快把刚锁上的星又关掉。"""
+        def _try_mmb_lock(attempts: int = 1, *, require_lockon: bool = False) -> dict[str, Any] | None:
+            """发鼠标中键索敌并留足识别余量（0.15s + 0.18s），避免连按过快把刚锁上的星又关掉。
+            当 require_lockon=True（如 Boss 顶部血条已出现但尚未出现锁定米字星）时，只接受真实 locked=True，
+            防止被固定显示的 Boss 血条提前放行而漏锁。
+            """
             nonlocal cur_heading
             if _outside_fence():
                 return None
@@ -4021,8 +4351,64 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     if f_l is not None:
                         _update_pose(f_l)
                         d_l = _detect_combat_here(f_l)
-                        if d_l is not None and (d_l.get("locked") or d_l.get("in_combat")):
-                            return d_l
+                        if d_l is not None:
+                            if require_lockon:
+                                if d_l.get("locked"):
+                                    return d_l
+                            elif d_l.get("locked") or d_l.get("in_combat"):
+                                return d_l
+            return None
+
+        def _face_boss_and_lock(
+            boss_xy: tuple[float, float],
+            *,
+            max_attempts: int = 3,
+            step_in_if_far: bool = True,
+        ) -> dict[str, Any] | None:
+            """Boss 节点专属面向锁定：先将镜头对准 Boss 坐标中心再尝试中键锁定（强制校验锁定米字星），
+            若仍未锁中且距 Boss 中心 >10m，沿直线短步贴近后再补锁一次，彻底解决“血条已出却先绕外圈切线”的问题。
+            """
+            nonlocal cur_heading
+            bx, by = float(boss_xy[0]), float(boss_xy[1])
+            _stop_walking()
+            # 1) 转向面朝 Boss 坐标中心（最多 3 拍平滑转向，避免小地图朝向未就位时盲按中键）
+            for _ in range(3):
+                if not _alive():
+                    return None
+                dx_b = bx - float(cur_pos[0])
+                dy_b = by - float(cur_pos[1])
+                if math.hypot(dx_b, dy_b) < 1.5 * units:
+                    break
+                bearing_b = math.degrees(math.atan2(dy_b, dx_b)) % 360.0
+                err_b = ((bearing_b - cur_heading + 180.0) % 360.0) - 180.0
+                if abs(err_b) <= 10.0:
+                    break
+                cur_heading = _turn_toward_bearing(task, cur_heading, bearing_b, px_per_deg=px_per_deg, deadband_deg=8.0)
+                setattr(_update_pose, "_turn_lock_until", time.perf_counter() + 0.35)
+                time.sleep(0.08)
+            f_pre = _grab_world()
+            if f_pre is not None:
+                _update_pose(f_pre)
+                d_pre = _detect_combat_here(f_pre)
+                if d_pre is not None and d_pre.get("locked"):
+                    return d_pre
+            # 2) 面朝 Boss 尝试中键锁定（必须拿到锁定米字星，不被 620px 固定 Boss 血条糊弄）
+            d_lk = _try_mmb_lock(attempts=max_attempts, require_lockon=True)
+            if d_lk is not None:
+                return d_lk
+            # 3) 若仍在较远位置（>10m），面朝 Boss 直线走近一小段再补锁 2 次
+            dist_b_m = math.hypot(bx - float(cur_pos[0]), by - float(cur_pos[1])) / max(0.5, units)
+            if step_in_if_far and dist_b_m > 10.0 and not _outside_fence(extra_m=2.0):
+                _walk_forward(0.85)
+                f_step = _grab_world()
+                if f_step is not None:
+                    _update_pose(f_step)
+                    d_step = _detect_combat_here(f_step)
+                    if d_step is not None and d_step.get("locked"):
+                        return d_step
+                d_lk2 = _try_mmb_lock(attempts=2, require_lockon=True)
+                if d_lk2 is not None:
+                    return d_lk2
             return None
 
         def _star_ellipse_norm(frame_s, det_s: dict[str, Any] | None) -> tuple[float, float, float]:
@@ -4228,7 +4614,14 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 still_locked_local = bool(d_chk.get("locked") or d_chk.get("in_combat"))
                 if d_chk.get("in_combat"):
                     seen_hp_local = True
-                if int(d_chk.get("hp_total_width", 0) or 0) >= CLOSE_HP_WIDTH_PX:
+                # 普通小怪按浮动血条总宽 >= CLOSE_HP_WIDTH_PX 判近身；
+                # Boss 顶部固定血条恒为 ~620px，严禁用它直接判近身，改按距 Boss 坐标 <= 7.5m 或箭头绕怪旋转判近身
+                if d_chk.get("is_boss"):
+                    _, b_dist_m, _, _ = _boss_proximity_state()
+                    if b_dist_m <= 7.5 and (now_a - (t_lim - max_s)) >= 0.45:
+                        _stop_walking()
+                        return True, seen_hp_local, last_in_ellipse_local, True
+                elif int(d_chk.get("hp_total_width", 0) or 0) >= CLOSE_HP_WIDTH_PX:
                     _stop_walking()
                     return True, seen_hp_local, last_in_ellipse_local, True
                 rn, scx, scy = _star_ellipse_norm(f_chk, d_chk)
@@ -4275,6 +4668,66 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         seen_hp_local = True
             return still_locked_local, seen_hp_local, last_in_ellipse_local, close_by_spin
 
+        # 判断当前据点是否为 Boss 据点（供进圈锁定、死亡确认与跳过死后绕圈共享）
+        station_boss_site = _resolve_station_boss_site(st, radius_override_m=r_m)
+
+        def _confirm_boss_dead() -> tuple[str, dict[str, Any] | None]:
+            """多重 Boss 死亡确认（防开大 UI 瞬隐与阵亡误判）：
+            - 大招/过场导致技能 HUD 不可见时冻结计时，绝不误判死亡；
+            - 若中途触发队伍阵亡，立刻返回 death_retry（绝不计入击杀）；
+            - 消失前为末条低血（<=25%）需连续 1.6s 三无（无 Boss 血条/红点 + 无锁定星 + 无 COMBO）；
+              否则需连续 3.0s 三无并面朝 Boss 中心补按 1 次中键复核无目标，才确认 Boss 已死亡。
+            """
+            from src.perception.combat_target import read_skill_readiness
+            was_low_final = (
+                int(boss_fight_state.get("bars", 1) or 1) <= 1
+                and float(boss_fight_state.get("last_hp_ratio", 1.0)) <= 0.25
+            )
+            need_clear_s = 1.6 if was_low_final else 3.0
+            clear_acc = 0.0
+            t_start_cd = time.perf_counter()
+            max_wait_s = need_clear_s + 3.8
+            last_t_cd = t_start_cd
+            while _alive() and (time.perf_counter() - t_start_cd) < max_wait_s:
+                time.sleep(0.22)
+                now_cd = time.perf_counter()
+                dt_cd = max(0.0, now_cd - last_t_cd)
+                last_t_cd = now_cd
+                f_cd = _grab_world()
+                if f_cd is None:
+                    if _check_party_death(None, min_interval_s=0.8, allow_raw_revive_probe=True) == "death_retry":
+                        return "death_retry", None
+                    continue
+                if _check_party_death(f_cd, min_interval_s=0.8, allow_raw_revive_probe=True) == "death_retry":
+                    return "death_retry", None
+                _update_pose(f_cd)
+                # 大招演出/过场动画隐藏 HUD 时冻结死亡倒计时
+                try:
+                    if not bool(read_skill_readiness(f_cd).hud_visible):
+                        continue
+                except Exception:
+                    pass
+                d_cd = _detect_combat_here(f_cd, in_combat_already=True)
+                if d_cd is not None and (d_cd.get("locked") or d_cd.get("in_combat")):
+                    return "alive", d_cd
+                c_cd = combo_tracker.observe(f_cd, now_cd)
+                if c_cd.combo_active:
+                    clear_acc = 0.0
+                    continue
+                clear_acc += dt_cd
+                if clear_acc >= need_clear_s:
+                    # 高血量突然消失时，再面朝 Boss 中心补按 1 次中键复核，防镜头遮挡/意外脱锁误判死亡
+                    if (not was_low_final) and station_boss_site is not None:
+                        d_re = _face_boss_and_lock(
+                            (float(station_boss_site["x"]), float(station_boss_site["y"])),
+                            max_attempts=1,
+                            step_in_if_far=False,
+                        )
+                        if d_re is not None and (d_re.get("locked") or d_re.get("in_combat")):
+                            return "alive", d_re
+                    return "dead", None
+            return "uncertain", None
+
         def _engage_locked_loop(init_det: dict[str, Any]) -> str:
             """锁定后一条龙（纯红血条作为进入战斗的唯一依据 + 远程拉怪角色 + 电子围栏越界硬拦截 + 首杀 10 分钟 CD）。"""
             nonlocal fights, zone_end, active_char, smart_char_entered_at, smart_mash_combo_idx, smart_mash_combo_unlock_at, er_interlock_until, hud_miss_streak
@@ -4282,11 +4735,13 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             det_cur: dict[str, Any] | None = init_det
             melee_ok = False
             seen_hp_bar = bool(init_det.get("in_combat", False))
+            was_boss_fight = bool(init_det.get("is_boss", False) or boss_fight_state.get("active", False))
             last_star_in_ellipse = True
             was_locked_any = bool(init_det.get("locked", False))
             no_hp_approach_tries = 0
             tried_ranged_pull = False
             switched_to_pull_next = False
+            last_normal_relock_t = 0.0
             combo_tracker.reset()
             combat_ax, combat_ay = cur_pos[0], cur_pos[1]
             _set_combat_anchor(combat_ax, combat_ay, 20.0)
@@ -4301,6 +4756,42 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     fights += 1
                     is_locked = bool(det_cur.get("locked", False))
                     in_combat = bool(det_cur.get("in_combat", False))
+                    is_boss_tgt = bool(det_cur.get("is_boss", False))
+                    if is_boss_tgt:
+                        was_boss_fight = True
+                    # Boss 固定血条一靠近就会显示，若未拿到锁定米字星，先主动面向 Boss 坐标中心完成中键锁定
+                    if is_boss_tgt and not is_locked:
+                        nb_e, _, _, _ = _boss_proximity_state()
+                        b_xy_e = (float(nb_e["x"]), float(nb_e["y"])) if nb_e is not None else (cx, cy)
+                        d_boss_lk = _face_boss_and_lock(b_xy_e, max_attempts=3, step_in_if_far=True)
+                        if d_boss_lk is not None and d_boss_lk.get("locked"):
+                            det_cur = d_boss_lk
+                            is_locked = True
+                            in_combat = bool(det_cur.get("in_combat", False))
+                            is_boss_tgt = bool(det_cur.get("is_boss", False))
+                            task.log_info(f"【Boss面向锁定】据点「{st['name']}」已面朝 Boss 并命中锁定米字星")
+                    elif (not is_boss_tgt) and in_combat and (not is_locked) and (time.perf_counter() - last_normal_relock_t) >= 3.0:
+                        # 普通奇波已有红血条但未锁定：先复检 1 帧确认并非短暂特效遮挡，避免中键开关把已锁目标误解锁
+                        time.sleep(0.10)
+                        f_nl = _grab_world()
+                        d_nl = _detect_combat_here(f_nl, in_combat_already=True) if f_nl is not None else None
+                        if d_nl is not None and d_nl.get("locked"):
+                            det_cur = d_nl
+                            is_locked = True
+                            in_combat = bool(det_cur.get("in_combat", False)) or in_combat
+                        elif d_nl is not None and d_nl.get("in_combat") and (not d_nl.get("is_boss")):
+                            _dispatch_mmb(task, screen_guard=world_guard)
+                            last_normal_relock_t = time.perf_counter()
+                            time.sleep(0.10)
+                            f_nl2 = _grab_world()
+                            d_nl2 = _detect_combat_here(f_nl2, in_combat_already=True) if f_nl2 is not None else None
+                            if d_nl2 is not None and (d_nl2.get("locked") or d_nl2.get("in_combat")):
+                                det_cur = d_nl2
+                                is_locked = bool(det_cur.get("locked", False))
+                                in_combat = bool(det_cur.get("in_combat", False)) or in_combat
+                            task.log_info(
+                                f"【进战补锁】据点「{st['name']}」普通奇波有红血条但未锁定，已补按中键（锁定={'成功' if is_locked else '待续'}）"
+                            )
                     if is_locked:
                         was_locked_any = True
                     if in_combat:
@@ -4453,10 +4944,14 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         task.log_info(f"【拉怪放弃】据点「{st['name']}」远程梯度拉怪未打出红血条，解锁继续绕圈")
                         return "abandoned"
                     hp_w = int(det_cur.get("hp_total_width", 0) or 0)
-                    need_approach = (not in_combat) or (hp_w > 0 and hp_w < CLOSE_HP_WIDTH_PX and not melee_ok)
+                    if is_boss_tgt:
+                        _, b_dist_now, _, _ = _boss_proximity_state()
+                        need_approach = (not melee_ok) and (b_dist_now > 9.0)
+                    else:
+                        need_approach = (not in_combat) or (hp_w > 0 and hp_w < CLOSE_HP_WIDTH_PX and not melee_ok)
                     if need_approach:
                         _set_farm_state(f"{st['name']} · 贴近锁定目标")
-                        reached, app_hp, app_in_ell, _ = _approach_target(3.6 if not in_combat else 2.0, locked=is_locked)
+                        reached, app_hp, app_in_ell, _ = _approach_target(3.6 if not in_combat else 2.2, locked=is_locked)
                         if app_hp:
                             in_combat = True
                             seen_hp_bar = True
@@ -4480,7 +4975,9 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                             return "abandoned"
                         no_hp_approach_tries = 0
                         melee_ok = True
-                    elif hp_w >= CLOSE_HP_WIDTH_PX:
+                    elif (not is_boss_tgt) and hp_w >= CLOSE_HP_WIDTH_PX:
+                        melee_ok = True
+                    elif is_boss_tgt:
                         melee_ok = True
                     # 严格进战闸门：只有真正打出红血条才切主C进大轴，绝不凭箭头旋转对着空气输出
                     if not in_combat:
@@ -4564,6 +5061,34 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                             continue
                         # COMBO 已消失：区分「正常击杀（曾出红血条且星在椭圆内消失）」与「意外脱锁/屏外失锁」
                         if seen_hp_bar and last_star_in_ellipse:
+                            # Boss 据点专属：走多重死亡确认（防开大 UI 瞬隐误判），确认死亡后立刻结束本节点不绕圈
+                            if was_boss_fight and station_boss_site is not None:
+                                b_verdict, b_det = _confirm_boss_dead()
+                                if b_verdict == "death_retry":
+                                    return "death_retry"
+                                if b_verdict == "alive" and b_det is not None:
+                                    det_cur = b_det
+                                    was_locked_any = bool(b_det.get("locked"))
+                                    seen_hp_bar = bool(b_det.get("in_combat")) or seen_hp_bar
+                                    continue
+                                if b_verdict == "dead":
+                                    bname_k = boss_fight_state.get("name") or str(station_boss_site.get("name") or st["name"])
+                                    _reset_boss_fight_state()
+                                    task.log_info(f"【Boss击杀确认】「{bname_k}」已确认死亡，跳过剩余巡逻环绕圈")
+                                    if _check_shiny_stop(f_post):
+                                        return "shiny_stop"
+                                    return "boss_killed"
+                                # uncertain（例如大招/遮挡导致未确认死活）：绝不误记击杀或启动 6 分钟冷却，直接面向 Boss 重锁复核
+                                melee_ok = False
+                                tried_ranged_pull = False
+                                det_cur = _face_boss_and_lock(
+                                    (float(station_boss_site["x"]), float(station_boss_site["y"])),
+                                    max_attempts=2,
+                                    step_in_if_far=False,
+                                )
+                                was_locked_any = bool(det_cur and det_cur.get("locked"))
+                                seen_hp_bar = bool(det_cur and det_cur.get("in_combat")) or seen_hp_bar
+                                continue
                             _record_zone_kill(st)
                             if _check_shiny_stop(f_post):
                                 return "shiny_stop"
@@ -4611,12 +5136,19 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         task.log_info(f"进入电子围栏据点「{st['name']}」（R={r_m:.0f}m），开始绕外圈 + 中键索敌")
         mmb_abandon_until = 0.0
         edge_skip_until = 0.0
-        # 进圈先按一次中键，脚边有怪直接开打（越界则立刻回中心）
-        d0 = _try_mmb_lock(attempts=1)
+        if station_boss_site is not None:
+            d0 = _face_boss_and_lock(
+                (float(station_boss_site["x"]), float(station_boss_site["y"])),
+                max_attempts=3,
+                step_in_if_far=True,
+            )
+        else:
+            # 进圈先按一次中键，脚边有怪直接开打（越界则立刻回中心）
+            d0 = _try_mmb_lock(attempts=1)
         if d0 is not None:
             task.log_info(f"【中键索敌】据点「{st['name']}」命中锁定米字星，贴近开打")
             res_e0 = _engage_locked_loop(d0)
-            if res_e0 in ("shiny_stop", "death_retry"):
+            if res_e0 in ("shiny_stop", "death_retry", "boss_killed"):
                 return res_e0
             if res_e0 == "out_of_fence":
                 ret_e0 = _return_to_fence_center("进圈首战超出电子围栏")
@@ -4720,7 +5252,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 if now >= edge_skip_until and det_now is not None and det_now.get("in_combat"):
                     async_perc.invalidate()
                     res_e = _engage_locked_loop(det_now)
-                    if res_e in ("shiny_stop", "death_retry"):
+                    if res_e in ("shiny_stop", "death_retry", "boss_killed"):
                         return res_e
                     if res_e == "out_of_fence":
                         ret_c1 = _return_to_fence_center("战斗追击超出电子围栏")
@@ -4742,7 +5274,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     if d_lk is not None and (d_lk.get("locked") or d_lk.get("in_combat")):
                         task.log_info(f"【持续锁定】据点「{st['name']}」检测到已锁定目标，直接拉怪贴近（不重复按中键）")
                         res_e = _engage_locked_loop(d_lk)
-                        if res_e in ("shiny_stop", "death_retry"):
+                        if res_e in ("shiny_stop", "death_retry", "boss_killed"):
                             return res_e
                         if res_e == "out_of_fence":
                             ret_c2 = _return_to_fence_center("持续锁定追击超出电子围栏")
@@ -4764,7 +5296,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                             _stop_walking()
                             task.log_info(f"【中键索敌】据点「{st['name']}」绕圈中锁中目标，贴近开打")
                             res_e = _engage_locked_loop(cand)
-                            if res_e in ("shiny_stop", "death_retry"):
+                            if res_e in ("shiny_stop", "death_retry", "boss_killed"):
                                 return res_e
                             if res_e == "out_of_fence":
                                 ret_c3 = _return_to_fence_center("中键索敌追击超出电子围栏")
@@ -4998,8 +5530,138 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 return mv_c
         return "done"
 
+    def _dismount_to_foot(reason: str = "落地/退出骑乘") -> None:
+        """统一按 T 退出骑乘切换为角色陆行（飞行态与陆行坐骑态通用，绝不按 Ctrl 避免触发慢走）。"""
+        from src.interaction.flight import DEFAULT_DISMOUNT_KEY
+        _stop_walking()
+        try:
+            flight.release_all()
+        except Exception:
+            pass
+        dismount_k = str(getattr(flight, "dismount_key", DEFAULT_DISMOUNT_KEY) or "t")
+        task.log_info(f"[刷闪飞行] {reason}：按 {dismount_k.upper()} 退出骑乘切换陆行（绝不按 Ctrl）")
+        try:
+            flight.hold(dismount_k, 0.06, screen_guard=world_guard)
+        except Exception:
+            _tap_key(dismount_k, 0.06)
+        task._farm_pit_escape_grace_until = time.perf_counter() + 2.0
+        time.sleep(0.35)
+
+    def _run_air_vertical_actions(act_list: list[dict[str, Any]]) -> str:
+        """在飞行态下执行 ascend / descend 动作（仅下降动作使用 Ctrl，绝不在落地时按 Ctrl）。"""
+        for act in act_list:
+            kind = str(act.get("kind") or "").lower()
+            sec = float(act.get("seconds") or 0.0)
+            if kind not in ("ascend", "descend") or sec <= 0.0:
+                continue
+            v_key = str(getattr(flight, "ascend_key" if kind == "ascend" else "descend_key", "space" if kind == "ascend" else "ctrl"))
+            task.log_info(f"[刷闪飞行] 执行空中{'上升' if kind == 'ascend' else '下降'} {sec:.1f}s（按键 {v_key}）")
+            t_end = time.perf_counter() + sec
+            try:
+                task.send_key_down(v_key, activate=False, ttl_ms=max(1, math.ceil(sec * 1000) + 120))
+                while time.perf_counter() < t_end:
+                    if not _alive():
+                        return "stopped"
+                    f_v = _grab_world()
+                    if f_v is not None:
+                        _update_pose(f_v)
+                        if _check_shiny_stop(f_v):
+                            return "shiny_stop"
+                    time.sleep(min(0.16, max(0.03, t_end - time.perf_counter())))
+            finally:
+                try:
+                    task.send_key_up(v_key)
+                except Exception:
+                    pass
+        return "ok"
+
+    def _fly_to(
+        tx: float,
+        ty: float,
+        *,
+        arrive_m: float = 6.5,
+        timeout_s: float = 45.0,
+        departure_actions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        arrival_actions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        dismount_on_arrive: bool = True,
+        label: str = "",
+    ) -> str:
+        """刷闪混合路线飞行段执行器：按航点动作起飞/升降，空中直飞至目标点，落地统一按 T 退出骑乘。"""
+        nonlocal cur_heading, last_nav_log
+        task._farm_flight_leg_active = True
+        try:
+            _stop_walking()
+            dep_list = list(departure_actions or ())
+            arr_list = list(arrival_actions or ())
+            airborne_now, _ = _is_airborne_now()
+            if not airborne_now:
+                _set_farm_state(f"起飞准备 -> {label or '飞行点'}")
+                ok_air, cfg_m = _takeoff_and_ascend(0.0)
+                if not ok_air:
+                    task.log_info(f"[刷闪飞行] 起飞未确认离地（起飞方式={cfg_m}），继续尝试空中航段")
+            st_v = _run_air_vertical_actions(dep_list)
+            if st_v != "ok":
+                return st_v
+
+            t_start = time.perf_counter()
+            best_dist = float("inf")
+            arrived = False
+            try:
+                while _alive() and (time.perf_counter() - t_start) < timeout_s:
+                    f_fly = _grab_world()
+                    if f_fly is None:
+                        _stop_walking()
+                        time.sleep(0.06)
+                        continue
+                    _update_pose(f_fly)
+                    if _check_shiny_stop(f_fly):
+                        return "shiny_stop"
+                    dx = float(tx) - float(cur_pos[0])
+                    dy = float(ty) - float(cur_pos[1])
+                    dist_m = math.hypot(dx, dy) / max(0.5, units)
+                    if dist_m < best_dist:
+                        best_dist = dist_m
+                    if dist_m <= arrive_m or (best_dist <= arrive_m * 1.5 and dist_m > best_dist + 2.5):
+                        arrived = True
+                        break
+                    bearing = math.degrees(math.atan2(dy, dx)) % 360.0
+                    cur_heading = _turn_toward_bearing(task, cur_heading, bearing, px_per_deg=px_per_deg, deadband_deg=4.0)
+                    _keep_walking(1.6)
+                    now_f = time.perf_counter()
+                    if (now_f - last_nav_log) >= 2.5:
+                        last_nav_log = now_f
+                        loc_tag = str(getattr(localizer, "last_backend", "") or "none")
+                        task.log_info(
+                            f"[刷闪飞行] pos=({cur_pos[0]:.1f},{cur_pos[1]:.1f}) hdg={cur_heading:.0f}° "
+                            f"-> ({tx:.1f},{ty:.1f}) dist={dist_m:.1f}m bearing={bearing:.0f}° loc={loc_tag}"
+                        )
+                    time.sleep(0.04)
+            finally:
+                _stop_walking()
+
+            if not _alive():
+                return "stopped"
+            has_land_or_dismount = any(a.get("kind") in ("land", "dismount") for a in arr_list)
+            if has_land_or_dismount or dismount_on_arrive:
+                _dismount_to_foot(f"到达「{label or '落地点'}」")
+            else:
+                st_av = _run_air_vertical_actions(arr_list)
+                if st_av != "ok":
+                    return st_av
+            return "arrived" if arrived else "timeout"
+        finally:
+            task._farm_flight_leg_active = False
+
+    wps_planned = list(getattr(planned, "waypoints", ()) or ())
+    wp0_actions = _extract_wp_actions(wps_planned[0] if wps_planned else None, route_entries[0]) if route_entries else []
+    first_leg_flight = bool(stations) and (
+        (not bool(stations[0].get("ground_arrival", True)))
+        or any(a.get("kind") == "takeoff" for a in wp0_actions)
+    )
+
     f0 = _grab_world()
-    _ensure_dismounted(task, flight, f0)
+    if not first_leg_flight:
+        _ensure_dismounted(task, flight, f0)
     if f0 is not None:
         try:
             from src.perception.combat_target import read_party_status
@@ -5031,6 +5693,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             _publish_zone_cds()
             ready_zones = [s for s in stations if s["is_zone"] and _zone_cd_remaining(s) <= 0.0]
             round_death_retry = ""
+            pending_depart_actions = list(wp0_actions) if rounds_done == 0 else []
+            in_flight_mode = False
             for st_idx, st in enumerate(stations):
                 if not _alive() or time.perf_counter() >= deadline:
                     break
@@ -5040,15 +5704,52 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         mm_s = f"{int(rem_cd) // 60:02d}:{int(rem_cd) % 60:02d}"
                         task.log_info(f"【围栏冷却】据点「{st['name']}」冷却中（剩余 {mm_s}），跳过前往已刷新据点")
                         continue
-                _set_farm_state(f"陆行赶路 -> {st['name']}")
-                keep_moving = (not st["is_zone"]) and (st_idx + 1 < len(stations))
-                mv = _walk_to(
-                    st["x"],
-                    st["y"],
-                    arrive_m=4.5 if keep_moving else (3.5 if not st["is_zone"] else min(6.0, max(3.5, st["radius_m"] * 0.45))),
-                    use_astar=True if force_realtime_astar else bool(st.get("realtime_astar", True)),
-                    stop_on_arrive=not keep_moving,
-                )
+                st_actions = list(st.get("actions") or ())
+                has_takeoff_dep = any(a.get("kind") == "takeoff" for a in pending_depart_actions)
+                is_flight_leg = (not bool(st.get("ground_arrival", True))) or has_takeoff_dep
+                has_land_arr = any(a.get("kind") in ("land", "dismount") for a in st_actions)
+                next_is_ground = (st_idx + 1 < len(stations)) and bool(stations[st_idx + 1].get("ground_arrival", True))
+                need_dismount_arr = has_land_arr or bool(st["is_zone"]) or next_is_ground or (st_idx == len(stations) - 1)
+                if is_flight_leg:
+                    _set_farm_state(f"飞行赶路 -> {st['name']}")
+                    mv = _fly_to(
+                        st["x"],
+                        st["y"],
+                        arrive_m=6.5,
+                        departure_actions=pending_depart_actions,
+                        arrival_actions=st_actions,
+                        dismount_on_arrive=need_dismount_arr,
+                        label=st["name"],
+                    )
+                    in_flight_mode = not need_dismount_arr
+                else:
+                    if in_flight_mode or any(a.get("kind") in ("land", "dismount") for a in pending_depart_actions):
+                        _dismount_to_foot(f"切换陆行段 -> {st['name']}")
+                        in_flight_mode = False
+                    _set_farm_state(f"陆行赶路 -> {st['name']}")
+                    keep_moving = (not st["is_zone"]) and (st_idx + 1 < len(stations))
+                    is_boss_st = bool(st["is_zone"]) and (_resolve_station_boss_site(st) is not None)
+                    walk_arrive_m = (
+                        4.5
+                        if keep_moving
+                        else (
+                            3.5
+                            if not st["is_zone"]
+                            else (
+                                min(10.0, max(6.0, st["radius_m"] * 0.5))
+                                if is_boss_st
+                                else min(6.0, max(3.5, st["radius_m"] * 0.45))
+                            )
+                        )
+                    )
+                    mv = _walk_to(
+                        st["x"],
+                        st["y"],
+                        arrive_m=walk_arrive_m,
+                        use_astar=True if force_realtime_astar else bool(st.get("realtime_astar", True)),
+                        stop_on_arrive=not keep_moving,
+                    )
+                pending_depart_actions = [a for a in st_actions if a.get("kind") in ("takeoff", "ascend", "descend", "mount")] if need_dismount_arr else st_actions
                 if mv == "shiny_stop" or shiny_triggered_flag:
                     shiny_stopped = True
                     break
@@ -5066,7 +5767,131 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         route_fail_reason = f"未能到达据点「{st['name']}」（剩余 {rem_dist_m:.1f}m，状态={mv}）"
                         break
                     is_final_station = (st_idx == len(stations) - 1) and (loop_mode == "once" or (rounds_done + 1) >= max_rounds)
-                    res_z = _farm_inside_zone(st, return_to_center=not is_final_station)
+                    # 判断是否为 Boss 据点：支持原地 60s 刷新蹲守 + 每日 5 次有效击杀上限（阵亡/重试绝不误算）
+                    _cur_zone_bzm = str(st.get("boss_zone_mode") or "auto").strip().lower()
+                    active_zone_boss_mode = _cur_zone_bzm if _cur_zone_bzm in ("auto", "boss", "normal") else "auto"
+                    if active_zone_boss_mode == "normal":
+                        task.log_info(f"【据点目标】「{st['name']}」设为刷普通奇波（已关闭 Boss 血条与每日上限判定）")
+                    elif active_zone_boss_mode == "boss":
+                        task.log_info(f"【据点目标】「{st['name']}」设为刷 Boss（强制启用 Boss 血条与据点驻守）")
+                    st_boss_site = _resolve_station_boss_site(st)
+                    if st_boss_site is not None:
+                        b_key = _BossDailyKillStore.boss_key(mid, st_boss_site, (st["x"], st["y"]))
+                        b_name = str(st_boss_site.get("name") or st["name"])
+                        b_daily_lim = max(0, int(st.get("boss_daily_limit", DEFAULT_BOSS_DAILY_LIMIT)))
+                        b_camp_target = max(1, int(st.get("boss_camp_kills", b_daily_lim or 1)))
+                        b_respawn_s = max(5.0, float(st.get("boss_respawn_s", DEFAULT_BOSS_RESPAWN_S)))
+                        cur_today_kills = boss_daily_store.get_count(b_key)
+                        if b_daily_lim > 0 and cur_today_kills >= b_daily_lim:
+                            active_zone_boss_mode = "auto"
+                            task.log_info(
+                                f"【Boss每日上限】「{b_name}」今日已击杀 {cur_today_kills}/{b_daily_lim} 次，跳过该 Boss 据点"
+                            )
+                            continue
+                        boss_session_kills = 0
+                        res_z = "cleared"
+                        while _alive() and time.perf_counter() < deadline:
+                            res_z = _farm_inside_zone(st, return_to_center=False)
+                            if res_z in ("shiny_stop", "death_retry", "route_failed"):
+                                break
+                            if res_z == "boss_killed":
+                                today_cnt = boss_daily_store.increment(b_key)
+                                boss_session_kills += 1
+                                # 地图围栏冷却徽章同步显示 Boss 专属刷新时长（默认 01:00）与今日真实击杀数（清1..清5）
+                                _record_zone_kill(
+                                    st,
+                                    override_cd_s=b_respawn_s,
+                                    reset_timer=True,
+                                    override_kills=today_cnt,
+                                )
+                                lim_txt = f"{today_cnt}/{b_daily_lim}" if b_daily_lim > 0 else str(today_cnt)
+                                task.log_info(
+                                    f"【Boss击杀计数】「{b_name}」本次驻守第 {boss_session_kills}/{b_camp_target} 次有效击杀（今日累计 {lim_txt}）"
+                                )
+                                if (b_daily_lim > 0 and today_cnt >= b_daily_lim) or boss_session_kills >= b_camp_target:
+                                    task.log_info(
+                                        f"【Boss驻守完成】「{b_name}」已达驻守目标（今日 {lim_txt}），结束该据点"
+                                    )
+                                    break
+                                # 先回到 Boss 刷新点附近（<=8m）并面朝 Boss 中心站位，确保刷新瞬间血条即显、首拍即锁
+                                _stop_walking()
+                                bx_c, by_c = float(st_boss_site["x"]), float(st_boss_site["y"])
+                                dist_bc_m = math.hypot(bx_c - float(cur_pos[0]), by_c - float(cur_pos[1])) / max(0.5, units)
+                                if dist_bc_m > 8.0:
+                                    _set_farm_state(f"返回「{b_name}」刷新点等待")
+                                    mv_c = _walk_to(bx_c, by_c, arrive_m=6.0, timeout_s=10.0, allow_sprint=False)
+                                    if mv_c in ("shiny_stop", "death_retry"):
+                                        res_z = mv_c
+                                        break
+                                for _ in range(3):
+                                    if not _alive():
+                                        break
+                                    dx_w = bx_c - float(cur_pos[0])
+                                    dy_w = by_c - float(cur_pos[1])
+                                    if math.hypot(dx_w, dy_w) < 1.5 * units:
+                                        break
+                                    br_w = math.degrees(math.atan2(dy_w, dx_w)) % 360.0
+                                    if abs(((br_w - cur_heading + 180.0) % 360.0) - 180.0) <= 10.0:
+                                        break
+                                    cur_heading = _turn_toward_bearing(task, cur_heading, br_w, px_per_deg=px_per_deg, deadband_deg=8.0)
+                                    setattr(_update_pose, "_turn_lock_until", time.perf_counter() + 0.35)
+                                    time.sleep(0.08)
+                                # 原地等待 Boss 刷新（默认 60s），期间持续遇闪守护与阵亡监控，20s 后若提前检测到 Boss 血条立刻开打
+                                wait_end = min(deadline, time.perf_counter() + b_respawn_s)
+                                wait_start = time.perf_counter()
+                                task.log_info(
+                                    f"【Boss原地等刷新】「{b_name}」已面朝刷新点原地等待 {int(round(b_respawn_s))}s（今日 {lim_txt}）"
+                                )
+                                from src.perception.combat_target import detect_boss_hud
+                                wait_aborted = False
+                                boss_respawn_seen = False
+                                while _alive() and time.perf_counter() < wait_end:
+                                    rem_w = max(0, int(math.ceil(wait_end - time.perf_counter())))
+                                    _set_farm_state(f"等待「{b_name}」刷新 ({rem_w}s) · 今日 {lim_txt}")
+                                    f_w = _grab_world()
+                                    if f_w is not None:
+                                        _update_pose(f_w)
+                                        if _check_shiny_stop(f_w):
+                                            res_z = "shiny_stop"
+                                            wait_aborted = True
+                                            break
+                                        if _check_party_death(f_w, min_interval_s=1.2, allow_raw_revive_probe=True) == "death_retry":
+                                            res_z = "death_retry"
+                                            wait_aborted = True
+                                            break
+                                        if (time.perf_counter() - wait_start) >= min(20.0, b_respawn_s * 0.5):
+                                            if detect_boss_hud(f_w) is not None:
+                                                boss_respawn_seen = True
+                                                task.log_info(f"【Boss提前刷新】检测到「{b_name}」血条重现，提前结束等待开打")
+                                                break
+                                    time.sleep(0.45)
+                                if wait_aborted or (not _alive()):
+                                    break
+                                # 若满 60s 仍未见到 Boss 血条：给 10s 宽限期面朝刷新点补按中键探测；仍无目标则说明已达游戏每日上限，直接跳过不死等
+                                if not boss_respawn_seen:
+                                    grace_end = min(deadline, time.perf_counter() + 10.0)
+                                    while _alive() and time.perf_counter() < grace_end:
+                                        _dispatch_mmb(task, screen_guard=world_guard)
+                                        time.sleep(0.35)
+                                        f_g = _grab_world()
+                                        if f_g is not None:
+                                            _update_pose(f_g)
+                                            d_g = _detect_combat_here(f_g)
+                                            if d_g is not None and (d_g.get("locked") or d_g.get("in_combat")):
+                                                boss_respawn_seen = True
+                                                break
+                                        time.sleep(0.85)
+                                    if not boss_respawn_seen:
+                                        task.log_info(
+                                            f"【Boss未刷新跳过】等待 {int(round(b_respawn_s))}s + 10s 后仍未检测到「{b_name}」刷新（可能已达游戏今日上限），结束该 Boss 据点"
+                                        )
+                                        break
+                                continue
+                            # 非 boss_killed（如到点时 Boss 仍在冷却或今日已达游戏上限未刷新）则正常退出本据点，不死等
+                            break
+                    else:
+                        res_z = _farm_inside_zone(st, return_to_center=not is_final_station)
+                    active_zone_boss_mode = "auto"
                     if res_z == "shiny_stop" or shiny_triggered_flag:
                         shiny_stopped = True
                         break
@@ -5155,22 +5980,23 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         _clear_combat_anchor()
         flight.release_all()
         task._farm_pit_escape_active = False
+        task._farm_flight_leg_active = False
+        shiny_avoided = bool(report.get("shiny_avoided", False))
+        shiny_stop_all_flag = bool(shiny_stopped and not shiny_avoided)
+        report["farm_workstation"] = {
+            "purpose": purpose,
+            "rotation_name": rotation_name,
+            "zones": zone_count,
+            "rounds_done": rounds_done,
+            "fights": fights,
+            "actions_executed": actions_executed,
+            "shiny_stopped": shiny_stop_all_flag,
+            "shiny_avoided": shiny_avoided,
+            "route_failed": route_failed,
+            "route_fail_reason": route_fail_reason,
+            "elapsed_seconds": round(time.perf_counter() - started, 1),
+        }
 
-    shiny_avoided = bool(report.get("shiny_avoided", False))
-    shiny_stop_all_flag = bool(shiny_stopped and not shiny_avoided)
-    report["farm_workstation"] = {
-        "purpose": purpose,
-        "rotation_name": rotation_name,
-        "zones": zone_count,
-        "rounds_done": rounds_done,
-        "fights": fights,
-        "actions_executed": actions_executed,
-        "shiny_stopped": shiny_stop_all_flag,
-        "shiny_avoided": shiny_avoided,
-        "route_failed": route_failed,
-        "route_fail_reason": route_fail_reason,
-        "elapsed_seconds": round(time.perf_counter() - started, 1),
-    }
     return {
         "status": status,
         "shiny_stopped": shiny_stop_all_flag,

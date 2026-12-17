@@ -48,7 +48,8 @@ class TeleportRegistrationTests(unittest.TestCase):
             _bigmap_registrar=registrar, log_info=Mock(), sleep=self.sleep,
             ocr=Mock(return_value=[]), lang=SimpleNamespace(patrol=SimpleNamespace(custom_marker_panel='标点')),
             _patrol_map_input=Mock(), _patrol_teleport_button=Mock(return_value=(1700, 900)),
-            _patrol_wait_tp_arrival=Mock(side_effect=ArrivalReached), _open_bigmap=Mock(return_value=True))
+            _patrol_wait_tp_arrival=Mock(side_effect=ArrivalReached), _open_bigmap=Mock(return_value=True),
+            _patrol_tp_error=lambda cls, msg: cls(msg))
         task._first_fresh_frames = Mock(side_effect=self.fresh_frames)
         task._patrol_read_map_identity = lambda frame, state: Task._patrol_read_map_identity(task, frame, state)
         task._patrol_tp_registration_frame = lambda **kw: Task._patrol_tp_registration_frame(task, **kw)
@@ -223,6 +224,54 @@ class TeleportRegistrationTests(unittest.TestCase):
         self.assertEqual(self.task._classify_screen.call_count, 1)
         self.task._patrol_current_map_name.assert_not_called()
         self.assertEqual(sum(bool(call.kwargs.get('wheel')) for call in self.task._patrol_map_input.call_args_list), 3)
+
+    def test_transient_unreadable_retries_and_recovers_on_next_frame(self):
+        self.task._classify_screen.side_effect = [
+            ScreenState('bigmap', ADVENTURE_MAP, '', (), 'ocr'),
+            ScreenState('bigmap', ADVENTURE_MAP, '弗利斯城邦', (), 'ocr'),
+        ]
+        with self.assertRaises(ArrivalReached):
+            self.teleport()
+        self.assertEqual(self.task._classify_screen.call_count, 2)
+        self.task._bigmap_registrar.solve_affine.assert_called_once_with(self.retry)
+        rows = self.task._first_report['teleport']['registration_frames']
+        self.assertEqual([r['identity']['source'] for r in rows], ['unreadable', 'title'])
+
+    def test_persistent_unreadable_on_snow_uses_target_affine_and_rejects_if_affine_fails(self):
+        frame3 = np.full((2, 2, 3), 4, dtype=np.uint8)
+        self.frames = iter([(self.fresh, 101.), (self.retry, 102.), (frame3, 103.)])
+        self.task._classify_screen.return_value = ScreenState('bigmap', ADVENTURE_MAP, '', (), 'ocr')
+        with self.assertRaises(ArrivalReached):
+            self.teleport()
+        rows = self.task._first_report['teleport']['registration_frames']
+        self.assertEqual([r['identity']['source'] for r in rows], ['unreadable', 'unreadable', 'affine_confirmed'])
+
+        self.task._first_report = {}
+        self.task._bigmap_registrar.solve_affine.reset_mock()
+        self.task._bigmap_registrar.solve_affine.return_value = None
+        self.task._patrol_map_input.reset_mock()
+        self.clock = 100.
+        self.frames = iter([(self.fresh, 101.), (self.retry, 102.), (frame3, 103.)])
+        with self.assertRaisesRegex(NavigationError, '地图身份未确认'):
+            self.teleport()
+        self.task._patrol_map_input.assert_not_called()
+
+    def test_world_map_reset_fallback_recovers_when_identity_unconfirmed(self):
+        frame3 = np.full((2, 2, 3), 4, dtype=np.uint8)
+        frame4 = np.full((2, 2, 3), 5, dtype=np.uint8)
+        self.frames = iter([(self.fresh, 101.), (self.retry, 102.), (frame3, 103.), (frame4, 104.)])
+        self.task._classify_screen.side_effect = [
+            ScreenState('bigmap', ADVENTURE_MAP, '', (), 'ocr'),
+            ScreenState('bigmap', ADVENTURE_MAP, '', (), 'ocr'),
+            ScreenState('bigmap', ADVENTURE_MAP, '', (), 'ocr'),
+            ScreenState('bigmap', ADVENTURE_MAP, '弗利斯城邦', (), 'ocr'),
+        ]
+        self.task._bigmap_registrar.solve_affine.side_effect = [None, self.matrix]
+        self.task._patrol_click_world_map_button = Mock()
+        with self.assertRaises(ArrivalReached):
+            self.teleport()
+        self.task._patrol_click_world_map_button.assert_called_once()
+        self.assertEqual(self.task._patrol_ensure_target_adventure_map.call_count, 2)
 
 
 if __name__ == '__main__':

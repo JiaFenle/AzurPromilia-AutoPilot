@@ -71,14 +71,14 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
   const showGearNoticeDot = uiPrefs !== undefined && (
     purpose === 'farm'
       ? uiPrefs.seen_farm_yolo_notice === false
-      : uiPrefs.seen_int8_default_notice === false
+      : uiPrefs.seen_profile_v1_default_notice === false
   )
   const handleSettingsPopoverOpenChange = (open: boolean) => {
     if (!open || !showGearNoticeDot || uiPrefsWrite.isPending) return
     if (purpose === 'farm') {
       uiPrefsWrite.mutate({ seen_farm_yolo_notice: true })
     } else {
-      uiPrefsWrite.mutate({ seen_int8_default_notice: true })
+      uiPrefsWrite.mutate({ seen_profile_v1_default_notice: true })
     }
   }
   const hud = useConfigItem('游戏内巡航HUD')
@@ -212,7 +212,7 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
             {showGearNoticeDot && (
               <span
                 aria-hidden
-                title={purpose === 'farm' ? '刷闪特殊奇波增强（YOLO）默认开启，有一定开销，点开可按需调整' : '默认识别模型已更新为新-int8，点开可查看或按需切换'}
+                title={purpose === 'farm' ? '刷闪特殊奇波增强（YOLO）默认开启，有一定开销，点开可按需调整' : '默认识别模型已更新为轻量精准（默认推荐），点开可查看或按需切换'}
                 className="pointer-events-none absolute -right-0.5 -top-0.5 size-2.5 rounded-full bg-rose-500 ring-2 ring-background"
               />
             )}
@@ -235,7 +235,7 @@ export function PatrolPanel({ purpose = 'patrol' }: { purpose?: 'patrol' | 'farm
                   <div className="flex items-center justify-between gap-3">
                     <span className="flex min-w-0 items-center gap-1.5">
                       <span className="whitespace-nowrap text-xs font-medium text-foreground">巡航特殊奇波增强</span>
-                      <Tip content="独立 YOLO 后台异步兜底（仅增强巡航 3D 特殊奇波浮标），不影响上方 3 档通用基础模型" side="top">
+                      <Tip content="独立 YOLO 后台异步兜底（仅增强巡航 3D 特殊奇波浮标），不影响上方 4 档通用基础模型" side="top">
                         <CircleHelp className="size-3.5 shrink-0 text-muted-foreground" />
                       </Tip>
                     </span>

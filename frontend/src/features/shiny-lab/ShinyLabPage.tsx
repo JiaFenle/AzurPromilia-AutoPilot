@@ -1811,6 +1811,7 @@ export function ShinyLabPage({
                 route={route}
                 point={sel}
                 index={idx}
+                geometry={geometry.data}
                 change={(patch, groupKey) =>
                   draft.edit((current) => {
                     const target = current.waypoints.find((p) => p.id === sel.id)

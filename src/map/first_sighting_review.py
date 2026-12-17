@@ -83,7 +83,9 @@ def _centers(frame, detector):
         raise ValueError('小地图识别模型不可用')
     eggs = [tuple(map(float, e[0])) for e in detect_egg_minimap(frame, world_visible=True)]
     scale = frame.shape[0] / 1080.
-    strong = [i for i in icons if i.confidence >= .90 and getattr(i, 'mode', None) != 'tracked'
+    is_profile_v1 = (str(getattr(detector, '_effective', '') or '') == 'profile_v1')
+    min_conf = .46 if is_profile_v1 else .90
+    strong = [i for i in icons if i.confidence >= min_conf and getattr(i, 'mode', None) != 'tracked'
               and not any(math.dist(e, i.center) <= 6*scale for e in eggs)]
     mini = [tuple(map(float, i.center)) for i in strong]
     world = [tuple(map(float, c)) for c, _ in detect_world_marker(frame, world_visible=True)
@@ -145,10 +147,9 @@ class BrakeUnconfirmed(NavigationError):
 
 
 def cancel_auto_move(task, *, clock=time, context='首次疑似复检'):
-    """松开 W 不会解除游戏内的移动锁。只有收到另一方向键的释放回执才可复检。"""
+    """松开前序移动键后统一轻点 W 键解除游戏内自动前进/惯性滑行，收到释放回执后才可复检。"""
     flight = task._flight
-    direction = flight.direction_held
-    key = 'A' if direction == 'S' else 'S'
+    key = 'W'
     if flight.release_all() is False:
         raise BrakeUnconfirmed(context, key, '前序按键释放未确认', False)
     clock.sleep(.06)
@@ -200,6 +201,7 @@ def review_stationary(task, journal, *, clock=time, records=None, motion=None, c
     directory = store.directory / folder / ids[0]
     frames, proof, support = [], {}, {}
     rescan_evidence = None
+    buoy_evidence = {}
     started = previous = due = clock.perf_counter()
     deadline = started + DURATION
     with ExitStack() as turns:
@@ -240,6 +242,13 @@ def review_stationary(task, journal, *, clock=time, records=None, motion=None, c
                 entry['matched'] = list(matches)
                 for key, pair in matches.items():
                     proof.setdefault(key, dict(frame=len(frames), frame_size=[frame.shape[1], frame.shape[0]], **pair))
+                    if key not in buoy_evidence and pair.get('minimap'):
+                        center = pair['minimap']
+                        score = (hits['scores'][hits['minimap'].index(center)]
+                                 if center in hits.get('minimap', ()) and hits['minimap'].index(center) < len(hits.get('scores', ()))
+                                 else 0.6)
+                        buoy_evidence[key] = (frame.copy(), center,
+                                              clock.time()-(clock.perf_counter()-stamp), float(score))
                     if folder == 'rescan' and rescan_evidence is None:
                         from src.map.review_motion import _position
                         measured = _position(nav, frame, stamp, store.units)
@@ -285,6 +294,18 @@ def review_stationary(task, journal, *, clock=time, records=None, motion=None, c
                           world_buoy_confirmed=bool(match))
             record.pop('suspected_reason', None)
             if match:
+                if (record.get('source') == 'world_marker_fallback'
+                        and key in buoy_evidence
+                        and not record.get('candidate_spawns')
+                        and hasattr(store, 'backfill_review_minimap')):
+                    ev_frame, ev_center, ev_ts, ev_score = buoy_evidence[key]
+                    ev_pose = (motion or {}).get('position') or record.get('player_pose')
+                    store.backfill_review_minimap(
+                        record, ev_frame, ev_center,
+                        pose=ev_pose, timestamp=ev_ts,
+                        capture_timestamp=clock.perf_counter(),
+                        confidence=ev_score,
+                    )
                 if record['id'] not in journal._unnotified_ids:
                     journal._unnotified_ids.append(record['id'])
                 record['world_marker_confirmed_at'] = clock.time() - elapsed + frames[match['frame']-1]['elapsed']

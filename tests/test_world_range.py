@@ -10,12 +10,14 @@ class WorldRangeTests(unittest.TestCase):
     def setUp(self):
         self.frame=np.zeros((1080,1920,3),np.uint8)
         self.hit=((600.,700.),120,45)
+        self.enterContext(patch('src.image.actual_special_kibo.get_active_icon_model_variant', return_value='experimental_int8'))
 
     def label(self, text='48m', x=585, y=730, confidence=.95):
         return SimpleNamespace(name=text,x=x,y=y,width=30,height=16,confidence=confidence)
 
     def detect(self, labels, eggs=None, *, icon_counts=None):
-        with patch('src.image.minimap_special_icon.detect_egg_world',return_value=eggs if eggs is not None else [self.hit]), \
+        with patch('src.image.actual_special_kibo.get_active_icon_model_variant', return_value='experimental_int8'), \
+                patch('src.image.minimap_special_icon.detect_egg_world',return_value=eggs if eggs is not None else [self.hit]), \
                 patch('src.image.minimap_special_icon.detect_world_marker',return_value=[]):
             return read_world_ranges(self.frame,Mock(return_value=labels),icon_counts=icon_counts)
 

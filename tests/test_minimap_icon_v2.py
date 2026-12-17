@@ -269,6 +269,13 @@ class VariantSelectionContracts(unittest.TestCase):
             template.parent.mkdir(parents=True)
             with patch.dict('os.environ', {'APAP_SPECIAL_ICON_DETECTOR': ''}):
                 self.assertEqual(
+                    ActualSpecialKiboDetector._resolve_variant(None, template, None), 'profile_v1')
+            config.write_text(json.dumps({
+                'special_icon_model': 'experimental',
+                'profile_v1_default_migrated': True,
+            }), encoding='utf-8')
+            with patch.dict('os.environ', {'APAP_SPECIAL_ICON_DETECTOR': ''}):
+                self.assertEqual(
                     ActualSpecialKiboDetector._resolve_variant(None, template, None), 'experimental')
             with patch.dict('os.environ', {'APAP_SPECIAL_ICON_DETECTOR': 'existing'}):
                 self.assertEqual(

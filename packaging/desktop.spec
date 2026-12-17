@@ -57,6 +57,7 @@ for distribution in ('windows-capture', 'onnxocr-ppocrv5', 'openvino', 'pywin32'
 hidden = collect_submodules('uvicorn') + ['webview.platforms.winforms', 'webview.platforms.edgechromium',
     'clr', 'pythonnet', 'clr_loader', 'websockets.legacy.server', 'websockets.legacy.handshake',
     'windows_capture', 'windows_capture.windows_capture', 'onnxocr.onnx_paddleocr', 'openvino',
+    'src.perception.discovery_profile_v1', 'src.perception.minimap_icon_v2',
     'winrt', 'winrt.runtime', 'winrt.windows.foundation', 'winrt.windows.foundation.collections',
     'winrt.windows.globalization', 'winrt.windows.graphics.imaging',
     'winrt.windows.media.ocr', 'winrt.windows.storage.streams']

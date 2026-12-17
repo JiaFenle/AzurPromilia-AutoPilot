@@ -155,7 +155,7 @@ class FirstReviewTests(unittest.TestCase):
         r._budget_cap=lambda:None
         r._sync_hold=Mock()
         r._tick_control(self.clock.now)
-        self.assertEqual(events,['release','S','release','halt','review','resume'])
+        self.assertEqual(events,['release','W','release','halt','review','resume'])
         r.brain.resume.assert_called_once()
         r.est.hold_in_place.assert_called_once()
         self.assertEqual(self.r['first_review']['status'],'other')

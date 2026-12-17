@@ -15,21 +15,21 @@ DEFAULT_ROTATION: dict[str, Any] = {
     "use_e": True,
     "use_r": True,
     "scan_switch_enabled": True,
-    "smart_mash_chars": [1, 2, 3],
+    "smart_mash_chars": [1],
     "smart_mash_main_char": 1,
     "smart_mash_main_s": 24.0,
     "smart_mash_sub_s": 6.0,
-    "smart_mash_combo_char": 0,
-    "smart_mash_combo": [],
-    "smart_mash_r_after_s": 4.5,
-    "smart_mash_e_after_s": 2.5,
+    "smart_mash_combo_char": 1,
+    "smart_mash_combo": ["lmb_hold", "wait05", "lmb", "lmb", "lmb", "lmb", "lmb"],
+    "smart_mash_r_after_s": 3.0,
+    "smart_mash_e_after_s": 1.5,
     "step_interval_ms": 140,
     "lmb_hold_s": 0.65,
-    "ranged_pull_char": 0,
+    "ranged_pull_char": 1,
     "ranged_pull_next_char": 0,
     "auto_f_break": True,
     "auto_ult_switch": False,
-    "low_hp_switch": False,
+    "low_hp_switch": True,
     "death_retry_count": 0,
     "actions": ["2", "e", "r", "1", "q", "e", "lmb", "lmb", "lmb", "r", "3", "e", "1"],
     "rotation_name": "智能滚键盘",
@@ -50,13 +50,13 @@ def _normalize_rotation(raw: Any) -> dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
     out: dict[str, Any] = {
         "smart_mash": bool(src.get("smart_mash", DEFAULT_ROTATION["smart_mash"])),
-        "use_q": bool(src.get("use_q", True)),
-        "use_e": bool(src.get("use_e", True)),
-        "use_r": bool(src.get("use_r", True)),
-        "scan_switch_enabled": bool(src.get("scan_switch_enabled", True)),
-        "auto_f_break": bool(src.get("auto_f_break", True)),
-        "auto_ult_switch": bool(src.get("auto_ult_switch", False)),
-        "low_hp_switch": bool(src.get("low_hp_switch", False)),
+        "use_q": bool(src.get("use_q", DEFAULT_ROTATION["use_q"])),
+        "use_e": bool(src.get("use_e", DEFAULT_ROTATION["use_e"])),
+        "use_r": bool(src.get("use_r", DEFAULT_ROTATION["use_r"])),
+        "scan_switch_enabled": bool(src.get("scan_switch_enabled", DEFAULT_ROTATION["scan_switch_enabled"])),
+        "auto_f_break": bool(src.get("auto_f_break", DEFAULT_ROTATION["auto_f_break"])),
+        "auto_ult_switch": bool(src.get("auto_ult_switch", DEFAULT_ROTATION["auto_ult_switch"])),
+        "low_hp_switch": bool(src.get("low_hp_switch", DEFAULT_ROTATION["low_hp_switch"])),
     }
 
     raw_chars = src.get("smart_mash_chars")
@@ -70,7 +70,7 @@ def _normalize_rotation(raw: Any) -> dict[str, Any]:
             if ci in (1, 2, 3) and ci not in chars:
                 chars.append(ci)
     if not chars:
-        chars = [1, 2, 3]
+        chars = list(DEFAULT_ROTATION["smart_mash_chars"])
     out["smart_mash_chars"] = chars
 
     try:
@@ -93,18 +93,22 @@ def _normalize_rotation(raw: Any) -> dict[str, Any]:
             v = default
         return max(lo, min(hi, v))
 
-    out["smart_mash_main_s"] = _f("smart_mash_main_s", 24.0, 2.0, 120.0)
-    out["smart_mash_sub_s"] = _f("smart_mash_sub_s", 6.0, 1.0, 60.0)
-    out["smart_mash_combo_char"] = _i("smart_mash_combo_char", 0, 0, 3)
+    out["smart_mash_main_s"] = _f("smart_mash_main_s", float(DEFAULT_ROTATION["smart_mash_main_s"]), 2.0, 120.0)
+    out["smart_mash_sub_s"] = _f("smart_mash_sub_s", float(DEFAULT_ROTATION["smart_mash_sub_s"]), 1.0, 60.0)
+    out["smart_mash_combo_char"] = _i("smart_mash_combo_char", int(DEFAULT_ROTATION["smart_mash_combo_char"]), 0, 3)
     raw_combo = src.get("smart_mash_combo")
-    out["smart_mash_combo"] = [str(t).strip().lower() for t in raw_combo[:24] if str(t).strip()] if isinstance(raw_combo, list) else []
-    out["smart_mash_r_after_s"] = _f("smart_mash_r_after_s", 4.5, 0.0, 10.0)
-    out["smart_mash_e_after_s"] = _f("smart_mash_e_after_s", 2.5, 0.0, 10.0)
-    out["step_interval_ms"] = _i("step_interval_ms", 140, 40, 1000)
-    out["lmb_hold_s"] = _f("lmb_hold_s", 0.65, 0.15, 3.0)
-    out["ranged_pull_char"] = _i("ranged_pull_char", 0, 0, 3)
-    out["ranged_pull_next_char"] = _i("ranged_pull_next_char", 0, 0, 3)
-    out["death_retry_count"] = _i("death_retry_count", 0, 0, 2)
+    out["smart_mash_combo"] = (
+        [str(t).strip().lower() for t in raw_combo[:24] if str(t).strip()]
+        if isinstance(raw_combo, list)
+        else list(DEFAULT_ROTATION["smart_mash_combo"])
+    )
+    out["smart_mash_r_after_s"] = _f("smart_mash_r_after_s", float(DEFAULT_ROTATION["smart_mash_r_after_s"]), 0.0, 10.0)
+    out["smart_mash_e_after_s"] = _f("smart_mash_e_after_s", float(DEFAULT_ROTATION["smart_mash_e_after_s"]), 0.0, 10.0)
+    out["step_interval_ms"] = _i("step_interval_ms", int(DEFAULT_ROTATION["step_interval_ms"]), 40, 1000)
+    out["lmb_hold_s"] = _f("lmb_hold_s", float(DEFAULT_ROTATION["lmb_hold_s"]), 0.15, 3.0)
+    out["ranged_pull_char"] = _i("ranged_pull_char", int(DEFAULT_ROTATION["ranged_pull_char"]), 0, 3)
+    out["ranged_pull_next_char"] = _i("ranged_pull_next_char", int(DEFAULT_ROTATION["ranged_pull_next_char"]), 0, 3)
+    out["death_retry_count"] = _i("death_retry_count", int(DEFAULT_ROTATION["death_retry_count"]), 0, 2)
 
     raw_actions = src.get("actions")
     if isinstance(raw_actions, list):

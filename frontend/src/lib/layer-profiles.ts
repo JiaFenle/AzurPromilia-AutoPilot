@@ -94,7 +94,7 @@ const presets: Record<MapViewPage, LayerFlags> = {
   eggthief: { ...base, eggs: true, tp: true },
   gathering: { ...base, planned: true, tp: true },
   routes: { ...base, planned: true, spawns: true, visited: true },
-  shinylab: { ...base, planned: true, spawns: true, tp: true },
+  shinylab: { ...base, planned: true, spawns: true, tp: true, sightings: true },
   history: { ...base, planned: true, coverage: true, estimated: true, estCoverage: true, target: true },
 }
 export const isMapView = (value: unknown): value is MapViewPage => MAP_VIEWS.some((page) => page === value)

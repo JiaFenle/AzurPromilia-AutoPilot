@@ -43,8 +43,8 @@ class SpecialIconModelApiTests(unittest.TestCase):
         self.assertEqual(body['effective'], 'existing')
         self.assertEqual(body['reason'], '')
         self.assertEqual([option['id'] for option in body['options']],
-                         ['existing', 'experimental', 'experimental_int8'])
-        existing, experimental, experimental_int8 = body['options']
+                         ['existing', 'experimental', 'experimental_int8', 'profile_v1'])
+        existing, experimental, experimental_int8, profile_v1 = body['options']
         self.assertEqual(existing, {'id': 'existing', 'label': '现有模型', 'experimental': False,
                                     'ready': True, 'detail': '12,028 参数 · 46KB', 'reason': ''})
         self.assertEqual(experimental, {'id': 'experimental', 'label': '新训练模型', 'experimental': True,
@@ -54,6 +54,10 @@ class SpecialIconModelApiTests(unittest.TestCase):
                                              'experimental': True, 'ready': False,
                                              'detail': '21,443,847 参数 · 约21MB · 多尺度',
                                              'reason': '模型文件或推理管线未就绪'})
+        self.assertEqual(profile_v1, {'id': 'profile_v1', 'label': '轻量精准',
+                                      'experimental': True, 'ready': False,
+                                      'detail': '7.6KB 特征模板 · 双尺度全屏 · 三重门控',
+                                      'reason': '模型文件或推理管线未就绪'})
 
     def test_selected_experimental_falls_back_to_existing(self):
         UiPreferences(self.root).patch({'special_icon_model': 'experimental'})

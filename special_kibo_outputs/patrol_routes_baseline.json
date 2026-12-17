@@ -1770,6 +1770,7 @@
             "use_r": true,
             "auto_ult_switch": false,
             "low_hp_switch": false,
+            "death_retry_count": 0,
             "auto_f_break": true,
             "ranged_pull_char": 0,
             "ranged_pull_next_char": 0,
@@ -2227,6 +2228,7 @@
             "use_r": true,
             "auto_ult_switch": false,
             "low_hp_switch": false,
+            "death_retry_count": 0,
             "auto_f_break": true,
             "ranged_pull_char": 0,
             "ranged_pull_next_char": 0,
@@ -3204,8 +3206,8 @@
         },
         "shiny-afdb3f7e-6f26-4b84-ad96-452fd406e24e": {
           "id": "shiny-afdb3f7e-6f26-4b84-ad96-452fd406e24e",
-          "name": "BOSS击杀测试A",
-          "updatetime": "2026-12-17T05:42:02+08:00",
+          "name": "BOSS森彩灵蝶5次击杀测试",
+          "updatetime": "2026-12-17T21:59:31+08:00",
           "farm_profile": {
             "purpose": "shiny",
             "loop_mode": "once",
@@ -3241,6 +3243,7 @@
             "use_r": true,
             "auto_ult_switch": false,
             "low_hp_switch": false,
+            "death_retry_count": 0,
             "auto_f_break": true,
             "ranged_pull_char": 0,
             "ranged_pull_next_char": 2,
@@ -3298,8 +3301,8 @@
             },
             {
               "id": "wp-e5671cfe-982a-4394-ae65-0916d228f67c",
-              "x": -1107.0050082854218,
-              "y": 656.4172195307447,
+              "x": -1224.4503079049023,
+              "y": 618.7981527351635,
               "name": "",
               "must_reach": false,
               "altitude_seconds": 0.0,
@@ -3387,6 +3390,215 @@
                 [
                   -1251.21,
                   770.77
+                ]
+              ],
+              "boss_respawn_s": 60.0
+            }
+          ]
+        },
+        "shiny-55aedf28-8719-4957-9515-f50609f8542f": {
+          "id": "shiny-55aedf28-8719-4957-9515-f50609f8542f",
+          "name": "BOSS晶晶萤5次击杀测试",
+          "updatetime": "2026-12-17T21:59:47+08:00",
+          "farm_profile": {
+            "purpose": "shiny",
+            "loop_mode": "once",
+            "loop_value": 1,
+            "roam_shape": "zone",
+            "fence_radius_m": 20.0,
+            "actions": [
+              "2",
+              "e",
+              "r",
+              "1",
+              "q",
+              "e",
+              "lmb",
+              "lmb",
+              "lmb",
+              "r",
+              "3",
+              "e",
+              "1"
+            ],
+            "target_name": "",
+            "scan_switch_enabled": false,
+            "refresh_interval_s": 0.0,
+            "refresh_keys": [
+              "1",
+              "2",
+              "3"
+            ],
+            "suspected_action": "pause",
+            "use_q": true,
+            "use_e": true,
+            "use_r": true,
+            "auto_ult_switch": false,
+            "low_hp_switch": false,
+            "death_retry_count": 0,
+            "auto_f_break": true,
+            "ranged_pull_char": 0,
+            "ranged_pull_next_char": 2,
+            "smart_mash": true,
+            "smart_mash_chars": [
+              1,
+              2,
+              3
+            ],
+            "smart_mash_main_char": 1,
+            "smart_mash_main_s": 24.0,
+            "smart_mash_sub_s": 6.0,
+            "smart_mash_combo_char": 1,
+            "smart_mash_combo": [
+              "lmb_hold",
+              "wait05",
+              "lmb",
+              "lmb",
+              "lmb",
+              "lmb",
+              "lmb"
+            ],
+            "smart_mash_r_after_s": 4.5,
+            "smart_mash_e_after_s": 2.5,
+            "step_interval_ms": 140,
+            "lmb_hold_s": 0.65,
+            "rotation_name": "智能滚键盘",
+            "char_roles": {
+              "1": "主C",
+              "2": "辅助",
+              "3": "副C"
+            },
+            "patrol_loop_inset": 0.4,
+            "patrol_loop_repeats": 1,
+            "realtime_astar": true
+          },
+          "actions_version": 1,
+          "waypoints": [
+            {
+              "id": "wp-29df5fc1-5ac3-40d9-9709-536e94573ac8",
+              "x": 317.1,
+              "y": -1692.0,
+              "name": "Boss · 角斗蜥",
+              "must_reach": false,
+              "altitude_seconds": 0.0,
+              "ground_arrival": false,
+              "landing_seconds": 0.0,
+              "actions": [
+                {
+                  "id": "action-98a2562d-ad70-476b-bb16-51457954a5a7",
+                  "kind": "takeoff"
+                },
+                {
+                  "id": "action-16b2884b-f9b7-4420-8e20-1f301cdacf58",
+                  "kind": "ascend",
+                  "seconds": 6.0,
+                  "mode": "stop"
+                }
+              ],
+              "departure_ref": {
+                "map_id": "sprout_valley",
+                "kind": "boss",
+                "x": 317.1,
+                "y": -1692
+              }
+            },
+            {
+              "id": "wp-d65e7f68-f00c-4aba-9473-608d2901c913",
+              "x": 718.359179443356,
+              "y": -2192.5782527173888,
+              "name": "",
+              "must_reach": false,
+              "altitude_seconds": 0.0,
+              "ground_arrival": false,
+              "landing_seconds": 0.0,
+              "actions": [
+                {
+                  "id": "action-b47ca58c-72ab-42e3-91f2-099810cbee72",
+                  "kind": "land",
+                  "seconds": 0.0
+                }
+              ]
+            },
+            {
+              "id": "wp-ad75a10e-5d74-4c91-b3a3-a240059e174e",
+              "x": 738.5257589297262,
+              "y": -2214.489694683687,
+              "name": "",
+              "must_reach": false,
+              "altitude_seconds": 0.0,
+              "ground_arrival": true,
+              "landing_seconds": 0.0,
+              "actions": [],
+              "farm_seconds": 45.0,
+              "farm_mode": "orbit",
+              "farm_fence_radius_m": 20.0,
+              "farm_idle_leave_s": 8.0,
+              "soft_fence": [
+                [
+                  745.0,
+                  -2284.47
+                ],
+                [
+                  791.34,
+                  -2265.27
+                ],
+                [
+                  810.53,
+                  -2218.93
+                ],
+                [
+                  791.34,
+                  -2172.59
+                ],
+                [
+                  745.0,
+                  -2153.4
+                ],
+                [
+                  698.66,
+                  -2172.59
+                ],
+                [
+                  679.46,
+                  -2218.93
+                ],
+                [
+                  698.66,
+                  -2265.27
+                ]
+              ],
+              "patrol_loop": [
+                [
+                  745.0,
+                  -2258.25
+                ],
+                [
+                  772.8,
+                  -2246.74
+                ],
+                [
+                  784.32,
+                  -2218.93
+                ],
+                [
+                  772.8,
+                  -2191.13
+                ],
+                [
+                  745.0,
+                  -2179.61
+                ],
+                [
+                  717.19,
+                  -2191.13
+                ],
+                [
+                  705.68,
+                  -2218.93
+                ],
+                [
+                  717.19,
+                  -2246.74
                 ]
               ]
             }

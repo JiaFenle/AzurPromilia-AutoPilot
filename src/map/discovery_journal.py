@@ -585,7 +585,8 @@ class DiscoveryJournal:
                         return False
                     if rr.get('source') == 'world_marker_fallback' or rr.get('capture_timestamp') is None:
                         return False
-                    if abs(float(rr['capture_timestamp']) - now_ts) > 4.0:
+                    max_age = 12.0 if rr.get('confirmed_via_buoy_review') else 4.0
+                    if abs(float(rr['capture_timestamp']) - now_ts) > max_age:
                         return False
                     bt = rr.get('bearing_track') or ()
                     last_bt = bt[-1] if bt and isinstance(bt[-1], dict) else {}
@@ -799,17 +800,23 @@ class DiscoveryJournal:
                             return False
                         if (rr.get('first_review') or {}).get('status') == 'linked':
                             return False
-                        if rr.get('source') != 'world_marker_fallback':
+                        buoy_confirmed = bool(rr.get('confirmed_via_buoy_review'))
+                        if rr.get('source') != 'world_marker_fallback' and not buoy_confirmed:
                             return False
                         if rr.get('frame_id') == result.frame_id:
                             return False
                         if result.frame_id in (rr.get('co_frame_buoy_ids') or ()):
                             return False
+                        if rr.get('capture_timestamp') is None or rr.get('ocr_distance_m') is None or not rr.get('buoy_icon_center'):
+                            return False
+                        max_dt = 20.0 if buoy_confirmed else 10.0
+                        max_dm = 55 if buoy_confirmed else 45
+                        max_px = 220.0 if buoy_confirmed else 140.0
                         return (tuple(str(rr.get(key)) for key in ('run_id', 'route_id', 'map_id')) == result.context
                                 and math.floor((rr['first_seen'] + DAY_OFFSET) / 86400) == cycle
-                                and 0 < now_ts - rr['capture_timestamp'] <= 10.0
-                                and abs(rr['ocr_distance_m'] - dm) <= 45
-                                and math.dist(rr['buoy_icon_center'], rd_center) <= 140.0)
+                                and 0 < now_ts - float(rr['capture_timestamp']) <= max_dt
+                                and abs(float(rr['ocr_distance_m']) - dm) <= max_dm
+                                and math.dist(rr['buoy_icon_center'], rd_center) <= max_px)
 
                     dup = min((row for row in reversed(target_rows) if _is_fallback_dup(row)),
                               key=lambda row: math.dist(row['buoy_icon_center'], rd_center), default=None)
@@ -1345,10 +1352,13 @@ class DiscoveryJournal:
             candidates.append(icon)
         eggs = detect_egg_minimap(frame, world_visible=True)
         # 启用小地图模型（老 CNN / 新-fp32 / 新-int8）时，旧蛋模板/轮廓只作初筛提案，
-        # 统一交由当前选中的模型批量复核（低置信进入候选弱信号，其余否决）。
-        classify_fn = getattr(self.detector, 'classify_icon_centers', None) if cnn_selected else None
-        clf = getattr(self.detector, 'classifier', None) if cnn_selected else None
-        is_v2_model = str(getattr(self.detector, '_effective', '') or '').startswith('minimap_icon_v2')
+        # 统一交由当前选中的模型批量复核（低置信进入候选弱信号，其余否决）；
+        # profile_v1 模式下 detect_egg_minimap 已通过 L1+中心色+色相占比三重门控，直接采用。
+        eff_det = str(getattr(self.detector, '_effective', '') or '')
+        is_profile_v1 = (eff_det == 'profile_v1')
+        classify_fn = getattr(self.detector, 'classify_icon_centers', None) if (cnn_selected and not is_profile_v1) else None
+        clf = getattr(self.detector, 'classifier', None) if (cnn_selected and not is_profile_v1) else None
+        is_v2_model = eff_det.startswith('minimap_icon_v2')
         egg_min_conf = 0.80 if is_v2_model else 0.85
         egg_min_margin = 0.35 if is_v2_model else 0.40
         if (callable(classify_fn) or clf is not None) and eggs:

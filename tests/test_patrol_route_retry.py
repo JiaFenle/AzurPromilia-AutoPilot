@@ -181,7 +181,7 @@ class RouteRetryTests(unittest.TestCase):
         self.assertEqual(f.cardinal_pulse.call_count, 2)
         self.assertEqual(rec['recovery']['brake_retries'], 1)
         sent.assert_called_once()
-        t.executor.interaction.send_key_up.assert_called_once_with('s')
+        t.executor.interaction.send_key_up.assert_called_once_with('w')
         r._resume.assert_called_once()
 
     def test_unconfirmed_s_key_up_stops_batch_without_replaying_descent(self):

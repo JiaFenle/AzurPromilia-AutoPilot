@@ -2,7 +2,7 @@
   "name": "azurpromilia-autopilot-frontend",
   "private": true,
   "license": "AGPL-3.0-only",
-  "version": "0.3.1-91",
+  "version": "0.3.2-92",
   "type": "module",
   "scripts": {
     "dev": "vite",

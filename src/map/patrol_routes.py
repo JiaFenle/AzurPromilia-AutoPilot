@@ -31,7 +31,9 @@ DEFAULT_ROUTE_IDS = frozenset(
     + [f'qs-felis-{n:03d}' for n in range(1, 10)] + [f'qs-sv-{n:03d}' for n in range(1, 10)]
     + ['farm-491a45dd-e920-43ac-be55-9432a3aa50fe',
        'shiny-360776ed-a6bb-4a67-aada-a73970bf7f5e',
-       'shiny-ea5d79435e']
+       'shiny-ea5d79435e',
+       'shiny-afdb3f7e-6f26-4b84-ad96-452fd406e24e',
+       'shiny-55aedf28-8719-4957-9515-f50609f8542f']
 )
 _BASELINE_PATH = DEFAULT_PATH.with_name('patrol_routes_baseline.json')
 MAX_ROUTE_DOCUMENT_BYTES = 4 * 1024 * 1024
@@ -133,6 +135,14 @@ class RouteWaypoint:
     patrol_loop_repeats: int = 1
     #: 到达本航点的路段在运行时是否启用无 Mesh 实时 A* 寻路。
     realtime_astar: bool = False
+    #: Boss 据点单次驻守目标击杀次数（None 时运行时默认 5 次）。
+    boss_camp_kills: int | None = None
+    #: Boss 据点原地等待刷新时长（秒，None 时运行时默认 60s）。
+    boss_respawn_s: float | None = None
+    #: Boss 每日击杀上限（0=不限，None 时运行时默认 5 次）。
+    boss_daily_limit: int | None = None
+    #: 软围栏据点 Boss 目标模式：None/'auto'（按距离自动）| 'boss'（强制刷 Boss）| 'normal'（强制刷附近普通奇波）。
+    boss_zone_mode: str | None = None
 
 
 def effective_altitude_mode(seconds, mode=None):
@@ -241,7 +251,11 @@ class PatrolRoute:
              **({'soft_fence': [[pt[0], pt[1]] for pt in p.soft_fence]} if len(p.soft_fence) >= 3 else {}),
              **({'patrol_loop': [[pt[0], pt[1]] for pt in p.patrol_loop]} if len(p.patrol_loop) >= 2 else {}),
              **({'patrol_loop_repeats': p.patrol_loop_repeats} if p.patrol_loop_repeats != 1 else {}),
-             **({'realtime_astar': True} if p.realtime_astar else {})}
+             **({'realtime_astar': True} if p.realtime_astar else {}),
+             **({'boss_camp_kills': p.boss_camp_kills} if p.boss_camp_kills is not None else {}),
+             **({'boss_respawn_s': p.boss_respawn_s} if p.boss_respawn_s is not None else {}),
+             **({'boss_daily_limit': p.boss_daily_limit} if p.boss_daily_limit is not None else {}),
+             **({'boss_zone_mode': p.boss_zone_mode} if p.boss_zone_mode in ('boss', 'normal') else {})}
             for p in self.waypoints]}
 
 
@@ -601,12 +615,40 @@ def validate_route(data, world_map=None):
         else:
             patrol_loop_repeats = max(0, min(10, int(round(float(raw_repeats)))))
         realtime_astar = bool(p.get('realtime_astar', False))
+        raw_bck = p.get('boss_camp_kills')
+        boss_camp_kills = (
+            max(1, min(20, int(round(float(raw_bck)))))
+            if (raw_bck is not None and not isinstance(raw_bck, bool)
+                and isinstance(raw_bck, (int, float)) and math.isfinite(raw_bck))
+            else None
+        )
+        raw_brsp = p.get('boss_respawn_s')
+        boss_respawn_s = (
+            round(max(5.0, min(600.0, float(raw_brsp))), 1)
+            if (raw_brsp is not None and not isinstance(raw_brsp, bool)
+                and isinstance(raw_brsp, (int, float)) and math.isfinite(raw_brsp))
+            else None
+        )
+        raw_bdl = p.get('boss_daily_limit')
+        boss_daily_limit = (
+            max(0, min(50, int(round(float(raw_bdl)))))
+            if (raw_bdl is not None and not isinstance(raw_bdl, bool)
+                and isinstance(raw_bdl, (int, float)) and math.isfinite(raw_bdl))
+            else None
+        )
+        raw_bzm = p.get('boss_zone_mode')
+        boss_zone_mode = (
+            str(raw_bzm).strip().lower()
+            if isinstance(raw_bzm, str) and str(raw_bzm).strip().lower() in ('boss', 'normal')
+            else None
+        )
         result.append(RouteWaypoint(pid, float(p['x']), float(p['y']), point_name, must_reach, float(altitude_seconds),
                                     ground_arrival, float(landing_seconds), altitude_mode, intervals, ref, gap, track_t,
                                     actions, float(gather_seconds), gather_item,
                                     float(farm_seconds), farm_mode, farm_actions, farm_target,
                                     float(farm_fence_radius_m), float(farm_idle_leave_s),
-                                    soft_fence, patrol_loop, patrol_loop_repeats, realtime_astar))
+                                    soft_fence, patrol_loop, patrol_loop_repeats, realtime_astar,
+                                    boss_camp_kills, boss_respawn_s, boss_daily_limit, boss_zone_mode))
     mode, digest = data.get('departure_input'), data.get('departure_input_digest')
     if 'departure_input' in data or 'departure_input_digest' in data:
         from src.map.input_origin import departure_digest

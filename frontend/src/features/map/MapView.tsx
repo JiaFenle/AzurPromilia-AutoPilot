@@ -1397,9 +1397,9 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
             const prevActs = wpActionKinds(path[k - 1])
             const curr = path[k]
             if (prevActs.includes('mount') || prevActs.includes('takeoff')) onMount = true
-            if (prevActs.includes('dismount')) onMount = false
+            if (prevActs.includes('dismount') || prevActs.includes('land')) onMount = false
             // 非陆行段（飞行）必在坐骑上；陆行段若未显式上坐骑则按未上坐骑 35m 渲染
-            if (!curr.ground_arrival && !isFarmRouteCov && !prevActs.includes('dismount')) {
+            if (!curr.ground_arrival && !isFarmRouteCov && !prevActs.includes('dismount') && !prevActs.includes('land')) {
               onMount = true
             }
             const legUnmounted = !onMount || (Boolean(curr.ground_arrival) && !prevActs.includes('mount') && !onMount)
@@ -1579,11 +1579,13 @@ function LeafletMap({ tiles, tilesError, geometry }: { tiles?: TilesMeta; tilesE
         const endWp = leg.points[leg.points.length - 1] as PlannedWaypoint | undefined
         const endUnconfirmed = endWp?.status === 'unconfirmed'
         const endMissed = historic && !endUnconfirmed && endWp?.reached !== true
+        const isFlightLeg = !leg.ground
         L.polyline(
           leg.points.map((point) => toLatLng(point.x, point.y)),
           {
             color: hovered ? '#ffffff' : endMissed ? 'var(--destructive)' : color('planned'),
-            weight: hovered ? 4 : 3,
+            weight: hovered ? 4.5 : isFlightLeg && isFarmRouteCov ? 3.5 : 3,
+            opacity: isFlightLeg ? 0.95 : 0.9,
             dashArray: leg.ground ? '3 5' : endMissed ? '4 4' : planned ? undefined : '6 6',
           },
         )

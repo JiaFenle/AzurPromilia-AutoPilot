@@ -461,6 +461,14 @@ export interface Waypoint extends WorldPoint {
   patrol_loop_repeats?: number
   /** 到达该航点的路段运行时是否启用无 Mesh 实时 A* 寻路 */
   realtime_astar?: boolean
+  /** Boss 据点原地驻守目标击杀次数（默认 5） */
+  boss_camp_kills?: number
+  /** Boss 据点原地等待刷新时长（秒，默认 60） */
+  boss_respawn_s?: number
+  /** Boss 每日击杀上限（0=不限，默认 5） */
+  boss_daily_limit?: number
+  /** 软围栏据点目标模式：auto（按距离自动）| boss（刷 Boss）| normal（刷附近普通奇波） */
+  boss_zone_mode?: 'auto' | 'boss' | 'normal'
   point_id?: string
   reached?: boolean
   status?: 'reached' | 'skipped' | 'target' | 'unreached'
@@ -584,10 +592,12 @@ export interface UiPreferences {
   persistent_scan?: boolean
   persistent_auto_refresh?: boolean
   persistent_coverage?: 'off' | '60m' | '90m'
-  special_icon_model: 'existing' | 'experimental' | 'experimental_int8'
+  special_icon_model: 'existing' | 'experimental' | 'experimental_int8' | 'profile_v1'
   patrol_yolo_special_buoy?: boolean
   farm_yolo_special_buoy?: boolean
   seen_int8_default_notice?: boolean
+  seen_profile_v1_default_notice?: boolean
+  profile_v1_default_migrated?: boolean
   seen_farm_yolo_notice?: boolean
   game_map_overlay_enabled?: boolean
   discovery_layers?: Partial<Record<'sightings' | 'eggs' | 'weakSignals', boolean>>

@@ -10,12 +10,14 @@ PREFERENCE_KEY = 'special_icon_model'
 EXISTING = 'existing'
 EXPERIMENTAL = 'experimental'
 EXPERIMENTAL_INT8 = 'experimental_int8'
-IDS = (EXISTING, EXPERIMENTAL, EXPERIMENTAL_INT8)
+PROFILE_V1 = 'profile_v1'
+IDS = (EXISTING, EXPERIMENTAL, EXPERIMENTAL_INT8, PROFILE_V1)
 EXISTING_WEIGHTS = 'assets/map/special_kibo_cnn.npz'
 EXPERIMENTAL_MODEL = 'assets/map/special_kibo_cnn_v2.xml'
 EXPERIMENTAL_WEIGHTS = 'assets/map/special_kibo_cnn_v2.bin'
 EXPERIMENTAL_INT8_MODEL = 'assets/map/special_kibo_cnn_v2_int8.xml'
 EXPERIMENTAL_INT8_WEIGHTS = 'assets/map/special_kibo_cnn_v2_int8.bin'
+PROFILE_V1_FILE = 'assets/map/discovery_profile_v1.bin'
 # 实验模型推理管线已接入（src/perception/minimap_icon_v2.py），ready 反映文件就绪。
 ADAPTER_READY = True
 
@@ -23,15 +25,18 @@ _DETAILS = {
     EXISTING: '12,028 参数 · 46KB',
     EXPERIMENTAL: '21,443,847 参数 · 82MB · 多尺度',
     EXPERIMENTAL_INT8: '21,443,847 参数 · 约21MB · 多尺度',
+    PROFILE_V1: '7.6KB 特征模板 · 双尺度全屏 · 三重门控',
 }
 _LABELS = {
     EXISTING: '现有模型',
     EXPERIMENTAL: '新训练模型',
     EXPERIMENTAL_INT8: 'INT8 量化版',
+    PROFILE_V1: '轻量精准',
 }
 _MODELS = {
     EXPERIMENTAL: (EXPERIMENTAL_MODEL, EXPERIMENTAL_WEIGHTS),
     EXPERIMENTAL_INT8: (EXPERIMENTAL_INT8_MODEL, EXPERIMENTAL_INT8_WEIGHTS),
+    PROFILE_V1: (PROFILE_V1_FILE, PROFILE_V1_FILE),
 }
 _FALLBACK_REASON = '实验模型尚未就绪，当前回退现有模型'
 _NOT_READY_REASON = '模型文件或推理管线未就绪'
@@ -58,7 +63,7 @@ def model_status(root, selected, *, program_root=None):
         if program not in roots:
             roots.append(program)
     if selected not in IDS:
-        selected = EXPERIMENTAL_INT8
+        selected = PROFILE_V1
     existing_ready = any((base / EXISTING_WEIGHTS).is_file() for base in roots)
     ready = {model_id: _ready(roots, model_id, existing_ready) for model_id in IDS}
     reasons = {

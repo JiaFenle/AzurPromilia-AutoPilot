@@ -557,6 +557,19 @@ def detect_world_marker(
     """
     if not world_visible or frame is None or getattr(frame, "ndim", 0) != 3:
         return []
+    try:
+        from src.image.actual_special_kibo import (
+            get_active_icon_model_variant,
+            get_shared_profile_v1_detector_active,
+        )
+        if get_active_icon_model_variant() == "profile_v1":
+            prof = get_shared_profile_v1_detector_active()
+            if prof is not None:
+                hits = prof.detect_world_special(frame, world_visible=True)
+                _LAST_WORLD_MARKER_DIAG.update(purple_count=len(hits), borderline=False, ts=time.perf_counter())
+                return hits
+    except Exception:
+        pass
     height, width = frame.shape[:2]
     if height < 400 or width < 400:
         return []
@@ -816,6 +829,17 @@ def detect_egg_minimap(frame, *, world_visible=True):
     if (not world_visible or frame is None or getattr(frame, "ndim", 0) != 3 or
             frame.shape[2] < 3):
         return []
+    try:
+        from src.image.actual_special_kibo import (
+            get_active_icon_model_variant,
+            get_shared_profile_v1_detector_active,
+        )
+        if get_active_icon_model_variant() == "profile_v1":
+            prof = get_shared_profile_v1_detector_active()
+            if prof is not None:
+                return prof.detect_minimap_eggs(frame, world_visible=True)
+    except Exception:
+        pass
     height, width = frame.shape[:2]
     scale = height / 1080.0
     cx, cy = width * CENTER[0] / 1920, height * CENTER[1] / 1080
@@ -908,6 +932,17 @@ def detect_egg_world(frame, *, world_visible=True):
     if (not world_visible or frame is None or getattr(frame, "ndim", 0) != 3 or
             frame.shape[2] < 3):
         return []
+    try:
+        from src.image.actual_special_kibo import (
+            get_active_icon_model_variant,
+            get_shared_profile_v1_detector_active,
+        )
+        if get_active_icon_model_variant() == "profile_v1":
+            prof = get_shared_profile_v1_detector_active()
+            if prof is not None:
+                return prof.detect_world_eggs(frame, world_visible=True)
+    except Exception:
+        pass
     height, width = frame.shape[:2]
     if height < 400 or width < 400:
         return []
@@ -1079,7 +1114,7 @@ def _predict_world_buoy_active(frame, centers, scale: float, *, max_v2_candidate
     - 选 existing 或 v2 不可用时：回退到原 3D 浮标专用 CNN（world_buoy_cnn.npz）。
     返回 (preds_list, model_available, effective_variant)。
     """
-    variant = "experimental_int8"
+    variant = "profile_v1"
     try:
         from src.image.actual_special_kibo import (
             get_active_icon_model_variant,
@@ -1119,13 +1154,16 @@ def _predict_world_buoy_active(frame, centers, scale: float, *, max_v2_candidate
 
 
 def world_buoy_has_active_model() -> bool:
-    """当前是否存在可用的 3D 浮标四分类模型（v2 或专用 CNN），供上游跳过重复互斥推理。"""
+    """当前是否存在可用的 3D 浮标四分类模型（profile_v1 / v2 / 专用 CNN），供上游跳过重复互斥推理。"""
     try:
         from src.image.actual_special_kibo import (
             get_active_icon_model_variant,
             get_shared_icon_v2_detector,
+            get_shared_profile_v1_detector_active,
         )
         variant = get_active_icon_model_variant()
+        if variant == "profile_v1" and get_shared_profile_v1_detector_active() is not None:
+            return True
         if variant in ("experimental", "experimental_int8") and get_shared_icon_v2_detector(variant) is not None:
             return True
     except Exception:
@@ -1134,9 +1172,20 @@ def world_buoy_has_active_model() -> bool:
 
 
 def world_buoy_matches_kind(frame, center, kind: str, *, margin: float = 0.02, min_confidence: float = 0.72) -> bool:
-    """3D 浮标互斥复核：优先使用当前选中的四分类模型（v2 或 3D 浮标 CNN）互斥，回退双模板打分。"""
+    """3D 浮标互斥复核：优先使用当前选中的识别方案（profile_v1 / v2 / 3D 浮标 CNN）互斥，回退双模板打分。"""
     if frame is None or getattr(frame, "ndim", 0) != 3 or kind not in ("special", "egg"):
         return True
+    try:
+        from src.image.actual_special_kibo import (
+            get_active_icon_model_variant,
+            get_shared_profile_v1_detector_active,
+        )
+        if get_active_icon_model_variant() == "profile_v1":
+            prof = get_shared_profile_v1_detector_active()
+            if prof is not None:
+                return prof.verify_world_center(frame, center, kind)
+    except Exception:
+        pass
     height, width = frame.shape[:2]
     scale = height / 1080.0
     preds, model_ok, _ = _predict_world_buoy_active(frame, [center], scale, max_v2_candidates=1)

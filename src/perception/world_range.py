@@ -343,7 +343,14 @@ class WorldRangeProbe:
             return False
         context = tuple(str(source.get(key,'')) for key in ('run_id','route_id','map_id'))
         epoch = source.get('icon_epoch')
-        self.next_at = now+self.INTERVAL
+        interval = self.INTERVAL
+        try:
+            from src.image.actual_special_kibo import get_active_icon_model_variant
+            if get_active_icon_model_variant() == 'profile_v1':
+                interval = 0.22
+        except Exception:
+            pass
+        self.next_at = now + interval
         if self.worker.submit(self._run, frame, identity, stamp, context, epoch, self._generation):
             self.stats['submitted'] += 1
             return True

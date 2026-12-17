@@ -411,7 +411,7 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
             api.close_map_display()
             hub.stop()
 
-    app = FastAPI(title='AzurPromilia-AutoPilot API', version='v0.3.1-91', lifespan=lifespan)
+    app = FastAPI(title='AzurPromilia-AutoPilot API', version='v0.3.2-92', lifespan=lifespan)
     app.state.api = api
     app.state.hub = hub
     from skibo.github_update import CURRENT_VERSION, UpdateDownloader, check_github_updates

@@ -824,8 +824,10 @@ class SpecialKiboSightings:
                     projection=projection, now=now, units=self.units, scale=scale, claimed=claimed)
             evidence = tracking_data or {}
             witness = evidence.get('frame_id') or frame_id or now
+            from src.image.actual_special_kibo import get_active_icon_model_variant
+            min_strict_conf = .46 if get_active_icon_model_variant() == 'profile_v1' else .90
             strict = (not suspected_reason and getattr(detection, 'mode', None) != 'tracked'
-                      and float(detection.confidence) >= .90
+                      and float(detection.confidence) >= min_strict_conf
                       and (not evidence or (evidence.get('support', {}).get('kind') == 'strict'
                            and evidence.get('witness_frame_id') == witness)))
             single_site = site and pose_verified and len(detections) == 1 and strict
@@ -896,3 +898,78 @@ class SpecialKiboSightings:
         if persist:
             self.flush()
         return new
+
+    def backfill_review_minimap(self, record, frame, center, *, pose=None, timestamp=None,
+                                capture_timestamp=None, confidence=0.6):
+        """将 3D 浮标首次复检已证实的小地图图标与停稳位姿回填到原记录，避免因缺刷新点匹配被忽略或重复停机。"""
+        if frame is None or center is None:
+            return False
+        from src.image.actual_special_kibo import IconObservation
+        from src.image.minimap_special_icon import minimap_icon_edge_clamped, minimap_icon_geometry
+        height, width = frame.shape[:2]
+        scale = height / 1080.0
+        (cx, cy), _ = minimap_icon_geometry(width, height)
+        x, y = float(center[0]), float(center[1])
+        offset = (x - cx, y - cy)
+        detection = IconObservation(
+            (x, y), (round(x - 16), round(y - 16), 32, 32), float(confidence),
+            minimap_icon_edge_clamped(offset, scale=scale), offset,
+            math.degrees(math.atan2(offset[0], -offset[1])) % 360.0,
+        )
+        now = time.time() if timestamp is None else float(timestamp)
+        pose_ok = pose is not None and len(pose) == 2 and all(math.isfinite(float(v)) for v in pose)
+        projection, fields = _minimap_evidence(
+            detection.center, detection.pixel_offset,
+            width=width, height=height, radius_m=self.radius_m, units=self.units,
+            pose=tuple(map(float, pose)) if pose_ok else None,
+            pose_error=3.0 * self.units if pose_ok else 0.0,
+            pose_verified=pose_ok,
+            detector_edge=detection.edge_clamped,
+            raw_icon=asdict(detection),
+        )
+        candidate_ids = []
+        if projection.coordinate_eligible:
+            for point_id, position in self.candidates:
+                d = math.dist(position, projection.position)
+                if d <= max(projection.uncertainty_units, 12.0 * self.units):
+                    candidate_ids.append({"point_id": point_id, "position": list(position), "distance_units": round(d, 2)})
+            candidate_ids.sort(key=lambda c: c.get("distance_units", 0.0))
+        elif projection.pose_usable and fields["icon"].get("bearing_deg") is not None:
+            origin = projection.player_pose
+            bearing = fields["icon"]["bearing_deg"]
+            for point_id, position in self.candidates:
+                dx = position[0] - origin[0]
+                dy = position[1] - origin[1]
+                dist_units = math.hypot(dx, dy)
+                dist_m = dist_units / self.units
+                if 15.0 <= dist_m <= (ICON_PERSISTENCE_M + 15.0):
+                    azimuth = math.degrees(math.atan2(dx, dy)) % 360
+                    diff_angle = abs((azimuth - bearing + 180) % 360 - 180)
+                    if diff_angle <= 22.0:
+                        candidate_ids.append({
+                            "point_id": point_id,
+                            "position": list(position),
+                            "bearing_error_deg": round(diff_angle, 1),
+                            "distance_m": round(dist_m, 1),
+                        })
+            candidate_ids.sort(key=lambda c: (c.get("bearing_error_deg", 999.0), c.get("distance_m", 999.0)))
+        anchor_pos = candidate_ids[0]["position"] if (projection.coordinate_eligible and candidate_ids) else None
+        _update_evidence(record, projection, fields, now, anchor_position=anchor_pos)
+        cand_status = ("near_center_unverified" if (projection.coordinate_eligible and candidate_ids)
+                       else ("bearing_matched" if candidate_ids else "sensed_only"))
+        record.setdefault("first_icon", deepcopy(fields["icon"]))
+        record.update(
+            source="minimap",
+            confirmed_via_buoy_review=True,
+            frame_size=[width, height],
+            estimated_world=projection.position,
+            estimated_world_uncertainty_units=projection.uncertainty_units,
+            candidate_spawns=candidate_ids,
+            candidate_status=cand_status,
+            angular_uncertainty_deg=22,
+            detection_persistence_limit_m=ICON_PERSISTENCE_M,
+        )
+        if capture_timestamp is not None and math.isfinite(float(capture_timestamp)):
+            record["capture_timestamp"] = float(capture_timestamp)
+        self.last_seen[record["id"]] = now
+        return True

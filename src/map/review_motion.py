@@ -32,7 +32,7 @@ def wait_for_rest(task, nav=None, *, clock=time, hover_brake=None):
     scale = minimap_px_per_unit(units, task._patrol_minimap_radius_m)
     started = previous = clock.perf_counter()
     samples = []
-    for attempt in range(2):
+    for attempt in range(3):
         odo = MinimapOdometry(scale, key_age=(.30, .90), target_age=.42, min_interval=.28)
         start = clock.perf_counter()
         stable = moving = 0
@@ -64,15 +64,17 @@ def wait_for_rest(task, nav=None, *, clock=time, hover_brake=None):
                 if stable >= 2:
                     return dict(seconds=round(clock.perf_counter()-started, 3), brake_retries=attempt,
                                 samples=samples, position=pose or samples[-2]['position'])
-                if moving >= 2:
+                if attempt < 2 and moving >= 2:
                     break
             clock.sleep(.10)
-        if attempt == 0 and moving >= 2:
+        if attempt < 2 and moving >= 2:
             task.log_info('小地图仍在移动，再次解除自动前进')
             if hover_brake:
                 hover_brake()
             else:
                 cancel_auto_move(task, clock=clock)
+            # 补刹后给坐骑滑行减速留出短暂缓冲，避免惯性尾段立刻触发下一轮 moving>=2。
+            clock.sleep(.35)
         else:
             break
     raise RestVerificationTimeout('无法从小地图确认已停稳，保留待复检记录')

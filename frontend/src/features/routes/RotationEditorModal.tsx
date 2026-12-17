@@ -282,7 +282,7 @@ export function RotationEditorModal({
   const buildInitialLocal = (src: FarmProfile): FarmProfile => {
     const saved = src.smart_mash === undefined ? loadSavedRotationPrefs() : {}
     const merged: FarmProfile = { ...src, ...saved }
-    const initChars = merged.smart_mash_chars?.length ? [...merged.smart_mash_chars] : [1, 2, 3]
+    const initChars = merged.smart_mash_chars?.length ? [...merged.smart_mash_chars] : [1]
     const initMain = initChars.includes(merged.smart_mash_main_char ?? 1)
       ? (merged.smart_mash_main_char ?? 1)
       : initChars[0]
@@ -300,16 +300,18 @@ export function RotationEditorModal({
       smart_mash_main_char: initMain,
       smart_mash_main_s: merged.smart_mash_main_s ?? 24,
       smart_mash_sub_s: merged.smart_mash_sub_s ?? 6,
-      smart_mash_combo_char: merged.smart_mash_combo_char ?? 0,
-      smart_mash_combo: [...(merged.smart_mash_combo ?? [])],
-      smart_mash_r_after_s: merged.smart_mash_r_after_s ?? 4.5,
-      smart_mash_e_after_s: merged.smart_mash_e_after_s ?? 2.5,
+      smart_mash_combo_char: merged.smart_mash_combo_char ?? 1,
+      smart_mash_combo: [...(merged.smart_mash_combo ?? ['lmb_hold', 'wait05', 'lmb', 'lmb', 'lmb', 'lmb', 'lmb'])],
+      smart_mash_r_after_s: merged.smart_mash_r_after_s ?? 3.0,
+      smart_mash_e_after_s: merged.smart_mash_e_after_s ?? 1.5,
       step_interval_ms: merged.step_interval_ms ?? 140,
       lmb_hold_s: merged.lmb_hold_s ?? 0.65,
-      ranged_pull_char: merged.ranged_pull_char ?? 0,
+      ranged_pull_char: merged.ranged_pull_char ?? 1,
       ranged_pull_next_char: merged.ranged_pull_next_char ?? 0,
       death_retry_count: Math.max(0, Math.min(2, Number(merged.death_retry_count ?? 0) || 0)),
       auto_f_break: merged.auto_f_break ?? true,
+      auto_ult_switch: merged.auto_ult_switch ?? false,
+      low_hp_switch: merged.low_hp_switch ?? true,
     }
   }
 
@@ -717,6 +719,27 @@ export function RotationEditorModal({
                 </select>
               </label>
             </div>
+            {(local.ranged_pull_char ?? 0) > 0 &&
+              (local.ranged_pull_next_char ?? 0) === (local.ranged_pull_char ?? 0) &&
+              (local.smart_mash_main_char ?? 1) !== (local.ranged_pull_next_char ?? 0) && (
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                  <span>
+                    提示：「拉怪后优先切」与远程拉怪角色同为 {local.ranged_pull_char}号位，拉到怪后会先在 {local.ranged_pull_char}号位站满副槽时长再轮切；若想拉到怪立刻切主C，建议改为 {local.smart_mash_main_char ?? 1}号位。
+                  </span>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded border border-amber-500/50 bg-background/80 px-2 py-0.5 text-[11px] font-medium text-amber-900 hover:bg-amber-500/20 dark:text-amber-100"
+                    onClick={() =>
+                      setLocal((prev) => ({
+                        ...prev,
+                        ranged_pull_next_char: prev.smart_mash_main_char ?? 1,
+                      }))
+                    }
+                  >
+                    改为切 {local.smart_mash_main_char ?? 1}号位主C
+                  </button>
+                </div>
+              )}
 
             {/* 定时切人扫描兜底（遇闪停机及 3D 浮标识别档位统一在巡航页底部控制） */}
             <div className={`flex flex-wrap items-center justify-between gap-2 border-t pt-2.5 text-xs transition-opacity ${!scanSwitchOn ? 'opacity-45' : ''}`}>

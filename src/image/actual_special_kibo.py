@@ -29,7 +29,9 @@ EXPERIMENTAL_XML = "special_kibo_cnn_v2.xml"
 EXPERIMENTAL_BIN = "special_kibo_cnn_v2.bin"
 EXPERIMENTAL_INT8_XML = "special_kibo_cnn_v2_int8.xml"
 EXPERIMENTAL_INT8_BIN = "special_kibo_cnn_v2_int8.bin"
-VARIANTS = ("legacy", "existing", "experimental", "experimental_int8")
+PROFILE_V1_FILE = "discovery_profile_v1.bin"
+VARIANTS = ("legacy", "existing", "experimental", "experimental_int8", "profile_v1")
+_ACTIVE_VARIANTS = ("existing", "experimental", "experimental_int8", "profile_v1")
 
 
 def _variant_root(template_path):
@@ -42,14 +44,18 @@ def _variant_root(template_path):
 
 
 def _stored_preference(root):
-    """读取 ui_preferences.special_icon_model；缺失时默认 experimental_int8，不覆盖老用户已存选项。"""
+    """读取 ui_preferences.special_icon_model；缺失或未完成 profile_v1 一次性迁移时默认 profile_v1。"""
     try:
         payload = json.loads((Path(root) / "config" / "ui_preferences.json")
                              .read_text(encoding="utf-8"))
-        value = payload.get("special_icon_model") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            return "profile_v1"
+        if payload.get("profile_v1_default_migrated") is not True:
+            return "profile_v1"
+        value = payload.get("special_icon_model")
     except (OSError, ValueError, UnicodeError, RecursionError):
-        return "experimental_int8"
-    return value if value in ("existing", "experimental", "experimental_int8") else "experimental_int8"
+        return "profile_v1"
+    return value if value in _ACTIVE_VARIANTS else "profile_v1"
 
 
 def _program_root():
@@ -60,12 +66,28 @@ def _program_root():
         return None
 
 
+_REGISTERED_PREF_ROOTS: list[Path] = []
+
+
+def register_preference_root(root) -> None:
+    """登记当前运行的数据根目录（如 --data-root），确保无参偏好查询与界面设置同源。"""
+    if root is None:
+        return
+    try:
+        p = Path(root).resolve()
+    except Exception:
+        return
+    if p in _REGISTERED_PREF_ROOTS:
+        _REGISTERED_PREF_ROOTS.remove(p)
+    _REGISTERED_PREF_ROOTS.insert(0, p)
+
+
 def _preference_roots():
-    roots = []
+    roots = list(_REGISTERED_PREF_ROOTS)
     try:
         from skibo.desktop import data_root
         dr = data_root()
-        if dr is not None:
+        if dr is not None and Path(dr) not in roots:
             roots.append(Path(dr))
     except Exception:
         pass
@@ -103,17 +125,45 @@ def is_farm_yolo_special_buoy_enabled() -> bool:
 
 
 def get_active_icon_model_variant() -> str:
-    """返回当前生效的图标识别模型档位（existing / experimental / experimental_int8）。"""
+    """返回当前生效的图标识别模型档位（existing / experimental / experimental_int8 / profile_v1）。"""
     env = os.environ.get("APAP_SPECIAL_ICON_DETECTOR", "").strip().lower()
-    if env in ("existing", "experimental", "experimental_int8"):
+    if env in _ACTIVE_VARIANTS:
         return env
     for root in _preference_roots():
         pref_path = root / "config" / "ui_preferences.json"
         if pref_path.is_file():
             val = _stored_preference(root)
-            if val in ("existing", "experimental", "experimental_int8"):
+            if val in _ACTIVE_VARIANTS:
                 return val
-    return "experimental_int8"
+    return "profile_v1"
+
+
+def _profile_v1_path(template_path=None) -> Path:
+    """按数据根、程序根顺序返回 discovery_profile_v1.bin 候选路径。"""
+    roots = [_variant_root(template_path)]
+    program = _program_root()
+    if program is not None and Path(program) not in roots:
+        roots.append(Path(program))
+    for root in _preference_roots():
+        if Path(root) not in roots:
+            roots.append(Path(root))
+    for root in roots:
+        cand = Path(root) / "assets" / "map" / PROFILE_V1_FILE
+        if cand.is_file():
+            return cand
+    return Path(roots[0]) / "assets" / "map" / PROFILE_V1_FILE
+
+
+def get_shared_profile_v1_detector_active():
+    """返回进程内共享的 APAP-NEXT profile-v1 检测器；文件缺失或加载失败时返回 None。"""
+    path = _profile_v1_path(None)
+    if not path.is_file():
+        return None
+    try:
+        from src.perception.discovery_profile_v1 import get_shared_profile_v1_detector
+        return get_shared_profile_v1_detector(path)
+    except Exception:
+        return None
 
 
 def get_shared_icon_v2_detector(variant: str | None = None):
@@ -179,6 +229,8 @@ class ActualSpecialKiboDetector:
 
     def __init__(self, template_path=None, *, model_path=None, variant=None, offline=False):
         path = Path(template_path) if template_path else ASSET_DIR / "special_kibo_core8_source.png"
+        if template_path is not None:
+            register_preference_root(_variant_root(path))
         self.template = read_image(path)
         if self.template is not None and (self.template.shape != (8, 8, 3) or self.template.dtype != np.uint8):
             self.template = None
@@ -188,7 +240,7 @@ class ActualSpecialKiboDetector:
         self.cnn_selected = False
         self.cnn_rejected = []
         self.cnn_diagnostics = {}
-        requested = self._resolve_variant(variant, path, model_path)
+        requested = self._resolve_variant(variant, path if template_path is not None else None, model_path)
         # 显式 False 或 legacy 选择可独立回退；不改变蛋识别设置。
         rollback = model_path is False or requested == "legacy"
         requested = "legacy" if rollback else requested
@@ -210,10 +262,13 @@ class ActualSpecialKiboDetector:
             self._load_experimental(path)
         elif requested == "experimental_int8":
             self._load_experimental_int8(path)
+        elif requested == "profile_v1":
+            self._load_profile_v1(path)
         if not self.cnn_selected and not rollback:
             self._load_existing(path, model_path)
         if self.cnn_enabled:
-            self.cnn_status["layout_verification"] = "core8"
+            if self._effective != "profile_v1":
+                self.cnn_status["layout_verification"] = "core8"
             if offline and self._effective in ("minimap_icon_v2", "minimap_icon_v2_int8"):
                 # 归档原图相隔数十米，逐张复检时禁止按推理耗时跳帧。
                 self._cnn.min_interval_seconds = 0.
@@ -222,6 +277,8 @@ class ActualSpecialKiboDetector:
                 self.cnn_status["reason"] = "实验模型不可用且现有模型缺失，已回退legacy"
             elif requested == "experimental_int8":
                 self.cnn_status["reason"] = "INT8 模型不可用且现有模型缺失，已回退legacy"
+            elif requested == "profile_v1":
+                self.cnn_status["reason"] = "NEXT 特征模板不可用且现有模型缺失，已回退legacy"
             if self.template is None:
                 raise ValueError(f"特殊奇波8×8 BGR模板不可用，检测已禁用：{path}")
 
@@ -238,6 +295,8 @@ class ActualSpecialKiboDetector:
         env = os.environ.get("APAP_SPECIAL_ICON_DETECTOR", "").strip().lower()
         if env in VARIANTS:
             return env
+        if template_path is None:
+            return get_active_icon_model_variant()
         return _stored_preference(_variant_root(template_path))
 
     def _load_experimental(self, template_path):
@@ -311,6 +370,37 @@ class ActualSpecialKiboDetector:
             suspect_special_threshold=detector.suspect_special_threshold,
             scales=list(detector.scales), max_candidates=detector.max_candidates,
             model_bin_path=str(binary))
+        self.cnn_status.pop("reason", None)
+        self.cnn_status.pop("error", None)
+        self.cnn_status.pop("experimental_error", None)
+        return True
+
+    def _load_profile_v1(self, template_path):
+        """尝试加载 APAP-NEXT 轻量特征模板包（profile-v1）；缺失或损坏时回退现有模型。"""
+        prof_path = _profile_v1_path(template_path)
+        self.cnn_status.update(model_path=str(prof_path), version="discovery-profile-v1")
+        if not prof_path.is_file():
+            message = f"NEXT 特征模板文件缺失：{prof_path}"
+            self.cnn_status.update(state="profile_v1_missing",
+                                   reason="NEXT 特征模板缺失，已回退现有模型",
+                                   experimental_error=message, error=message)
+            return False
+        try:
+            from src.perception.discovery_profile_v1 import get_shared_profile_v1_detector
+            detector = get_shared_profile_v1_detector(prof_path)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            self.cnn_status.update(state="profile_v1_load_error",
+                                   reason="NEXT 特征模板加载失败，已回退现有模型",
+                                   experimental_error=message, error=message)
+            return False
+        self._cnn = detector
+        self.cnn_selected = True
+        self.cnn_enabled = True
+        self._effective = "profile_v1"
+        self.cnn_status.update(state="ready", selected=True, enabled=True,
+            effective="profile_v1", model_sha256=detector.model_sha256,
+            version=detector.VERSION, classes=list(detector.CLASSES))
         self.cnn_status.pop("reason", None)
         self.cnn_status.pop("error", None)
         self.cnn_status.pop("experimental_error", None)

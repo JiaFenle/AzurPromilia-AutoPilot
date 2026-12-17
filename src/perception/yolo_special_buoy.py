@@ -176,7 +176,17 @@ def detect_yolo_special_buoy_verified(
         y_conf = float(scores[idx])
         if not _in_world_buoy_ellipse(bx_c, by_c, width, height):
             continue
-        # YOLO 提框 -> 当前主模型 N=1 单框极速复核（~8ms），防未见地图误报
+        # YOLO 提框 -> 当前主模型 N=1 单框极速复核，防未见地图误报
+        from src.image.actual_special_kibo import (
+            get_active_icon_model_variant,
+            get_shared_profile_v1_detector_active,
+        )
+        if get_active_icon_model_variant() == "profile_v1":
+            prof = get_shared_profile_v1_detector_active()
+            if prof is not None:
+                if prof.verify_world_center(frame, (bx_c, by_c), "special"):
+                    verified.append(((bx_c, by_c), round(max(0.90, y_conf), 4)))
+                continue
         c_preds, model_ok, _ = _predict_world_buoy_active(frame, [(bx_c, by_c)], sy, max_v2_candidates=1)
         if model_ok and c_preds and c_preds[0] is not None:
             cp = c_preds[0]

@@ -1232,19 +1232,26 @@ def detect_boss_hud(
     red_mask = (hr >= 150) & ((hr - hg) >= 42) & ((hr - hb) >= 30)
     col_red = red_mask.mean(axis=0) >= 0.35
     red_cols = int(col_red.sum())
-    if red_cols < max(12, int(bar_w * 0.03)):
-        return None
-    # 血条从左向右填充，左端前 12% 必须有红条像素，防止顶部红色天空/特效误报
-    if not bool(col_red[:max(10, int(bar_w * 0.12))].any()):
-        return None
+    left_red = bool(col_red[:max(10, int(bar_w * 0.12))].any())
+    has_normal_red_bar = (red_cols >= max(12, int(bar_w * 0.03))) and left_red
 
-    red_idx = np.where(col_red)[0]
-    rightmost_red = int(red_idx[-1]) + 1
-    hp_ratio = max(0.01, min(1.0, float(rightmost_red) / float(bar_w)))
+    # 半透明暗色血条槽背景仅作宽松辅助判断（亮天空背景下半透明槽可能发灰，不可作为硬门槛）
+    hmax = np.maximum(np.maximum(hb, hg), hr)
+    hmin = np.minimum(np.minimum(hb, hg), hr)
+    dark_track_mask = (hmax <= 145) & ((hmax - hmin) <= 55)
+    track_coverage = float(((red_mask | dark_track_mask).mean(axis=0) >= 0.35).mean())
+    rel_darker = False
+    ref_y0 = max(0, y0 - max(4, bar_h))
+    if ref_y0 < y0:
+        above_roi = frame[ref_y0:y0, x0:x1]
+        if above_roi.size > 0 and hp_roi.size > 0:
+            rel_darker = float(hp_roi.mean()) <= float(above_roi.mean()) - 10.0
 
-    # 2) 右上角红点计数（2条血有左/右两个点：x=1242, 1262；1条血通常无点）
+    # 2) 右上角红点计数（支持 1~3 条血红点，间距约 20px：x=1221/1241/1261；无红点且无红条即视为Boss已死亡）
     dy0 = max(0, int(round(fh * (66.0 / 1080.0))))
     dy1 = min(fh, int(round(fh * (77.0 / 1080.0))))
+    extra_dot_x0 = max(0, int(round(fw * (1221.0 / 1920.0))))
+    extra_dot_x1 = min(fw, int(round(fw * (1233.0 / 1920.0))))
     left_dot_x0 = max(0, int(round(fw * (1241.0 / 1920.0))))
     left_dot_x1 = min(fw, int(round(fw * (1253.0 / 1920.0))))
     right_dot_x0 = max(0, int(round(fw * (1261.0 / 1920.0))))
@@ -1257,23 +1264,44 @@ def detect_boss_hud(
         pb = patch[:, :, 0].astype(np.int16)
         pg = patch[:, :, 1].astype(np.int16)
         pr = patch[:, :, 2].astype(np.int16)
-        return float(((pr >= 155) & ((pr - pg) >= 38) & ((pr - pb) >= 28)).mean()) >= 0.22
+        dot_mask = (pr >= 165) & ((pr - pg) >= 48) & ((pr - pb) >= 38)
+        center_red = float(dot_mask.mean())
+        if center_red < 0.22:
+            return False
+        # 局部孤立性校验：真实 Boss 红点四周应为非红背景环，排除暖色天空/红褐地形/植被等大面积偏红背景误检
+        pad_x = max(3, int(round(fw * (4.0 / 1920.0))))
+        pad_y = max(3, int(round(fh * (4.0 / 1080.0))))
+        ox0 = max(0, dx_a - pad_x)
+        ox1 = min(fw, dx_b + pad_x)
+        oy0 = max(0, dy0 - pad_y)
+        oy1 = min(fh, dy1 + pad_y)
+        outer = frame[oy0:oy1, ox0:ox1]
+        ob = outer[:, :, 0].astype(np.int16)
+        og = outer[:, :, 1].astype(np.int16)
+        or_ = outer[:, :, 2].astype(np.int16)
+        outer_red = (or_ >= 165) & ((or_ - og) >= 48) & ((or_ - ob) >= 38)
+        iy0 = dy0 - oy0
+        iy1 = dy1 - oy0
+        ix0 = dx_a - ox0
+        ix1 = dx_b - ox0
+        ring_total = int(outer_red.size) - int(dot_mask.size)
+        if ring_total > 0:
+            ring_red_cnt = int(outer_red.sum()) - int(outer_red[iy0:iy1, ix0:ix1].sum())
+            ring_red = float(ring_red_cnt) / float(ring_total)
+            if ring_red > 0.16 or (center_red - ring_red) < 0.16:
+                return False
+        return True
 
+    dot_extra = _is_dot_red(extra_dot_x0, extra_dot_x1)
     dot_left = _is_dot_red(left_dot_x0, left_dot_x1)
     dot_right = _is_dot_red(right_dot_x0, right_dot_x1)
-    if dot_left and dot_right:
-        bars_remaining, total_bars = 2, 2
-    elif dot_left or dot_right:
-        bars_remaining, total_bars = 1, 2
-    else:
-        bars_remaining, total_bars = 1, 1
-
-    total_hp_ratio = max(0.0, min(1.0, (float(bars_remaining - 1) + hp_ratio) / float(total_bars)))
+    dot_count = int(dot_extra) + int(dot_left) + int(dot_right)
 
     # 3) 血条下方白色破刃条（韧性条，1080p: y=105..107）
     by0 = max(0, int(round(fh * (105.0 / 1080.0))))
     by1 = min(fh, int(round(fh * (107.0 / 1080.0))))
     break_ratio = 0.0
+    has_break_bar = False
     if by1 > by0:
         brk_roi = frame[by0:by1, x0:x1]
         bb = brk_roi[:, :, 0].astype(np.int16)
@@ -1283,7 +1311,9 @@ def detect_boss_hud(
         bmin = np.minimum(np.minimum(bb, bg), br)
         wht_mask = (bmin >= 180) & ((bmax - bmin) <= 90)
         col_wht = wht_mask.mean(axis=0) >= 0.45
-        if int(col_wht.sum()) >= 6:
+        wht_cols = int(col_wht.sum())
+        if wht_cols >= 6:
+            has_break_bar = True
             break_ratio = max(0.0, min(1.0, float(int(np.where(col_wht)[0][-1]) + 1) / float(bar_w)))
 
     # 4) 血条正下方 FURY 狂暴字样检测（1080p: x=874..1046, y=108..144）
@@ -1302,6 +1332,38 @@ def detect_boss_hud(
         if fury_px >= fury_thresh:
             fury_detected = True
 
+    # 5) 综合判定 Boss HUD 是否存在（以右上角红点为核心存活依据）：
+    #    - 常规：红条 >= 3% 且左端有红；
+    #    - 丝血/空槽兜底：
+    #      a) 右上角仍有 >=2 个红点：直接判存活（不依赖半透明暗槽，避免亮天空背景漏检）；
+    #      b) 右上角仍有 1 个红点：只需任一宽松佐证（微量红条 / 破刃条 / FURY / 半透明槽略暗于上方背景）；
+    #      c) 无红点（dot_count == 0）且无常规红条：直接判 Boss 已死亡（返回 None）。
+    if not has_normal_red_bar:
+        multi_dot_alive = dot_count >= 2
+        single_dot_alive = (dot_count == 1) and (
+            red_cols >= 2 or has_break_bar or fury_detected or track_coverage >= 0.30 or rel_darker
+        )
+        if not (multi_dot_alive or single_dot_alive):
+            return None
+
+    red_idx = np.where(col_red)[0]
+    if red_idx.size > 0 and left_red:
+        rightmost_red = int(red_idx[-1]) + 1
+        hp_ratio = max(0.005, min(1.0, float(rightmost_red) / float(bar_w)))
+    else:
+        rightmost_red = 0
+        hp_ratio = 0.0
+
+    if dot_count >= 3:
+        bars_remaining, total_bars = 3, 3
+    elif dot_count == 2:
+        bars_remaining, total_bars = 2, 2
+    elif dot_count == 1:
+        bars_remaining, total_bars = 1, 2
+    else:
+        bars_remaining, total_bars = 1, 1
+
+    total_hp_ratio = max(0.0, min(1.0, (float(bars_remaining - 1) + hp_ratio) / float(total_bars)))
     is_furious = bool(fury_detected or (total_hp_ratio <= 0.50))
 
     # 5) 可选 Boss 名称 OCR（1080p: x=645..1160, y=56..90）

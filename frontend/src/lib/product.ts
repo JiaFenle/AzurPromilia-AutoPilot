@@ -2,7 +2,7 @@
 export const PRODUCT_NAME = 'AzurPromilia-AutoPilot'
 export const PRODUCT_SHORT_NAME = 'APAP'
 export const PRODUCT_WORDMARK = ['AzurPromilia', 'AutoPilot'] as const
-export const PRODUCT_VERSION = 'v0.3.1-91'
+export const PRODUCT_VERSION = 'v0.3.2-92'
 /** 界面短版本号：去掉预发布后缀。 */
 export const PRODUCT_VERSION_SHORT = PRODUCT_VERSION.split('-')[0] || PRODUCT_VERSION
 export const PRODUCT_REPOSITORY = 'https://github.com/xeKapw/AzurPromilia-AutoPilot'
