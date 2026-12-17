@@ -492,6 +492,8 @@ export interface FarmProfile {
   use_r?: boolean
   auto_ult_switch?: boolean
   low_hp_switch?: boolean
+  /** 非全员阵亡时触发治疗传送并重试当前线路的阵亡人数阈值（0=关闭，1=阵亡1人，2=阵亡2人；全员阵亡始终自动点「复苏」兜底） */
+  death_retry_count?: number
   auto_f_break?: boolean
   ranged_pull_char?: number
   ranged_pull_next_char?: number
@@ -591,6 +593,7 @@ export interface UiPreferences {
   discovery_layers?: Partial<Record<'sightings' | 'eggs' | 'weakSignals', boolean>>
   player_cursor?: string
   background_auto_mute?: boolean
+  ocr_engine?: 'hybrid' | 'windows' | 'onnx'
 }
 export interface KiboCursorVariant {
   id: string

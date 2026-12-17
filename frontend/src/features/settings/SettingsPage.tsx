@@ -4,6 +4,7 @@ import { AppearancePage } from './AppearancePage'
 import { StoragePage } from './StoragePage'
 import { SpecialKiboAlarmSettings } from './SpecialKiboAlarmSettings'
 import { BackgroundAutoMuteSettings } from './BackgroundAutoMuteSettings'
+import { OcrEngineSettings } from './OcrEngineSettings'
 import { ResourceSetupPanel } from '@/features/setup/ResourceSetupPanel'
 import { OptimizationModules } from './OptimizationModules'
 import { TriangleAlert } from 'lucide-react'
@@ -337,6 +338,7 @@ export function SettingsPage() {
                 </h2>
                 <SpecialKiboAlarmSettings locked={locked} />
                 <BackgroundAutoMuteSettings />
+                <OcrEngineSettings />
               </section>
             </div>
           )}

@@ -602,11 +602,37 @@ class SkillReadiness:
         return False
 
 
-def read_skill_readiness(frame: np.ndarray) -> SkillReadiness:
+def read_e_button_brightness(frame: np.ndarray) -> float | None:
+    """读取右下角 E 技能按钮圆盘内部平均亮度 V（<0.1ms），用于施放前后变暗差分防吞键校验。"""
+    if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3:
+        return None
+    fh, fw = frame.shape[:2]
+    if fw < 640 or fh < 360:
+        return None
+    cx = int(round(fw * 0.9070))
+    cy = int(round(fh * 0.9134))
+    rad = max(12, int(round(fh * 0.0356)))
+    x0, y0 = max(0, cx - rad), max(0, cy - rad)
+    x1, y1 = min(fw, cx + rad + 1), min(fh, cy + rad + 1)
+    if x1 - x0 < rad or y1 - y0 < rad:
+        return None
+    patch = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    v_ch = patch[:, :, 2]
+    yy, xx = np.ogrid[:patch.shape[0], :patch.shape[1]]
+    dx = xx - (cx - x0)
+    dy = yy - (cy - y0)
+    btn_m = (dx * dx + dy * dy) <= (rad * 0.92) ** 2
+    if not np.any(btn_m):
+        return None
+    return float(np.mean(v_ch[btn_m]))
+
+
+def read_skill_readiness(frame: np.ndarray, *, ocr_engine=None) -> SkillReadiness:
     """自研技能冷却/充能读取（零模板，按实机 16:9 截图精标）：
-    - Q / R：未充满时外环为蓝色逆时针进度环，充满后整圈外环转为纯白光圈（16 扇区全亮）；
-      以纯白光圈闭合度判定是否充满可按（w_secs >= 12/16 -> True，w_secs <= 4/16 -> False）；
-    - E：检测按钮正中央白色冷却数字笔画 + 顺时针半透明黑色冷却遮罩低分位压暗（v_p25 <= 145）。
+    - Q / R：未充满时外环为蓝色逆时针进度环，充满后整圈外环转为纯白光圈（四象限均衡闭合）；
+      以纯白光圈闭合度判定是否充满可按（w_ratio >= 0.28 且四象限均衡 -> True，w_ratio <= 0.08 -> False）；
+    - E：检测按钮正中央白色冷却数字笔画 + 顺时针半透明黑色冷却遮罩低分位压暗（v_p25 <= 135）；
+      当传入 ocr_engine 且疑似命中冷却数字时，对中心极小裁剪区做一次按需微 OCR 复核（正常就绪时零额外开销）。
     """
     if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3:
         return SkillReadiness()
@@ -709,7 +735,33 @@ def read_skill_readiness(frame: np.ndarray) -> SkillReadiness:
                     has_center_digit = True
                     break
             if has_center_digit and v_p25 <= 135.0:
-                res[k] = False
+                is_confirmed_cd = True
+                if ocr_engine is not None:
+                    # 仅在命中疑似冷却数字笔画且暗罩成立时按需微 OCR 复核（~80x80 极小裁剪，正常就绪时零开销）
+                    fx0 = max(0, ox_base + x0 + cx0)
+                    fy0 = max(0, oy_base + y0 + cy0)
+                    fx1 = min(fw, ox_base + x0 + cx1)
+                    fy1 = min(fh, oy_base + y0 + cy1)
+                    if fx1 - fx0 >= 12 and fy1 - fy0 >= 12:
+                        crop_e = frame[fy0:fy1, fx0:fx1]
+                        up_e = cv2.resize(
+                            crop_e,
+                            (crop_e.shape[1] * 2, crop_e.shape[0] * 2),
+                            interpolation=cv2.INTER_CUBIC,
+                        )
+                        try:
+                            e_boxes = ocr_engine.ocr(up_e, box=None) or []
+                            e_txt = "".join(
+                                str(getattr(b, "name", "") or "").strip()
+                                for b in e_boxes
+                                if float(getattr(b, "confidence", 0) or 0) >= 0.45
+                            )
+                            # 若 OCR 识别出非空文本但完全不含数字，说明是技能图标自带白色图案而非冷却倒计时
+                            if e_txt and not any(ch.isdigit() for ch in e_txt):
+                                is_confirmed_cd = False
+                        except Exception:
+                            pass
+                res[k] = not is_confirmed_cd
             else:
                 # 仅在明确出现“中央冷却倒计时数字 + 顺时针暗罩”时才判 E 冷却；其余视作就绪，避免深色/亮色技能图标长期返回 None 不放 E
                 res[k] = True

@@ -13,9 +13,15 @@ dependencies = [
     "pynput",
     "psutil",
     "comtypes",
-    # ── OCR（大地图层级识别 / 距离标签）──
+    # ── OCR（大地图层级识别 / 距离标签 / Windows OCR 加速）──
     "onnxocr-ppocrv5==0.0.14",
     "openvino==2026.0.0",
+    "winrt-runtime>=3.0 ; sys_platform == 'win32'",
+    "winrt-Windows.Foundation>=3.0 ; sys_platform == 'win32'",
+    "winrt-Windows.Globalization>=3.0 ; sys_platform == 'win32'",
+    "winrt-Windows.Graphics.Imaging>=3.0 ; sys_platform == 'win32'",
+    "winrt-Windows.Media.Ocr>=3.0 ; sys_platform == 'win32'",
+    "winrt-Windows.Storage.Streams>=3.0 ; sys_platform == 'win32'",
     # ── 图像辅助 ──
     "Pillow",
     # ── 杂项 ──

@@ -252,6 +252,9 @@ class Api:
                     self._game_map_overlay.set_enabled(bool(preferences.get('game_map_overlay_enabled', False)))
                 if self._background_auto_mute is not None and 'background_auto_mute' in patch:
                     self._background_auto_mute.set_enabled(bool(preferences.get('background_auto_mute', False)))
+                if 'ocr_engine' in patch:
+                    from src.core.ocr import set_ocr_engine_mode
+                    set_ocr_engine_mode(str(preferences.get('ocr_engine') or 'hybrid'))
                 if self._pre_task_overlay_prefs is not None:
                     for key in ('persistent_scan', 'persistent_auto_refresh', 'game_map_overlay_enabled'):
                         if key in patch:

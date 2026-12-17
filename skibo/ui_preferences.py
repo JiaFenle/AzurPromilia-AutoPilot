@@ -34,7 +34,8 @@ def _defaults():
                 game_map_overlay_enabled=False,
                 discovery_layers=dict(_DEFAULT_DISCOVERY_LAYERS),
                 player_cursor='default',
-                background_auto_mute=False)
+                background_auto_mute=False,
+                ocr_engine='hybrid')
 
 
 def _identifier(value, *, run=False):
@@ -69,6 +70,8 @@ def _validated(value):
     result['discovery_layers'] = merged_layers
     if type(result['background_auto_mute']) is not bool:
         raise PreferencesError('后台自动静音偏好必须是布尔值，原文件保持不变。')
+    if result['ocr_engine'] not in ('hybrid', 'windows', 'onnx'):
+        raise PreferencesError('OCR 识别引擎偏好无效，原文件保持不变。')
     if result['special_icon_model'] not in ('existing', 'experimental', 'experimental_int8'):
         raise PreferencesError('识别模型偏好无效，原文件保持不变。')
     for _bool_key, _bool_label in (
@@ -150,9 +153,9 @@ class UiPreferences:
             'persistent_auto_refresh', 'persistent_coverage', 'special_icon_model',
             'patrol_yolo_special_buoy', 'farm_yolo_special_buoy',
             'seen_int8_default_notice', 'seen_farm_yolo_notice',
-            'game_map_overlay_enabled', 'discovery_layers', 'player_cursor', 'background_auto_mute',
+            'game_map_overlay_enabled', 'discovery_layers', 'player_cursor', 'background_auto_mute', 'ocr_engine',
         }:
-            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、特殊奇波增强、提示状态、游戏内地图叠加、发现图层、光标与后台自动静音；最近航线由实际执行事件记录。')
+            raise PreferencesError('仅可修改最近地图、常驻HUD、常驻扫描、自动刷新、常驻覆盖范围、识别模型、特殊奇波增强、提示状态、游戏内地图叠加、发现图层、光标、后台自动静音与OCR引擎；最近航线由实际执行事件记录。')
         with _LOCK:
             stored = _read(self.path)
             base = {**stored, **self._override}

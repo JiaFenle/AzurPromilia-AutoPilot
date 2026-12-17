@@ -100,6 +100,20 @@ class _FarmPlanFLocalizer:
             except Exception:
                 pass
 
+    def reset_after_teleport(self) -> None:
+        """传送或复活落地后清空历史位姿缓存，强制下一帧按新落点重新定位。"""
+        self._last_t = 0.0
+        self._miss_streak = 0
+        self._last_wide_t = 0.0
+        self._clear_pending_jumps()
+        if self.ground is not None:
+            try:
+                self.ground._last_pos = None
+                self.ground._last_t = 0.0
+                self.ground._blind_since = None
+            except Exception:
+                pass
+
     def _accept_position(self, px: float, py: float, prior, captured_at: float, *, source: str = "primary") -> bool:
         """速度感知跳变共识门控：主层与兜底层各自独立维护待确认跳变槽，避免双层互覆死锁。"""
         if source == "primary" and self.adaptive is not None:
@@ -192,6 +206,227 @@ class _FarmPlanFLocalizer:
                     return fix_g
         self._miss_streak += 1
         return None
+
+
+HEALING_TP_KINDS = ("星脉节点", "简易星脉")
+MAX_CONSECUTIVE_DEATH_RETRIES = 3
+
+
+class PartyDeathTracker:
+    """队伍存活槽位追踪与全灭/部分阵亡分类器（自动适配 1/2/3 人编队）。
+
+    - 通过正常世界帧上观测到的 `hp_ratio > 0.08` 动态确认当前队伍的有效编队槽位集合
+      `seen_alive_slots`（避免 1 人或 2 人队把空槽位误判为阵亡）。
+    - 优先级铁律：先判全员阵亡（所有已知编队槽位 HP <= 0.03 -> `full_wipe`），
+      仅当仍有存活角色（`alive >= 1`）且阵亡数达到用户设置的阈值（1 或 2）时才触发 `partial_death`。
+    """
+
+    def __init__(self, death_retry_count: int = 0) -> None:
+        self.death_retry_count = max(0, min(2, int(death_retry_count or 0)))
+        self.seen_alive_slots: set[int] = set()
+        self.last_hp_map: dict[int, float] = {}
+
+    def observe(self, party_statuses, *, is_world_frame: bool = True) -> dict[str, Any]:
+        hp_map: dict[int, float] = {}
+        for st in (party_statuses or ()):
+            slot = int(getattr(st, "slot", 0) or 0)
+            if slot in (1, 2, 3):
+                hp = float(getattr(st, "hp_ratio", 0.0) or 0.0)
+                hp_map[slot] = hp
+                if is_world_frame and hp > 0.08:
+                    self.seen_alive_slots.add(slot)
+        if hp_map:
+            self.last_hp_map = hp_map
+
+        if not self.seen_alive_slots:
+            if hp_map and all(hp_map.get(s, 0.0) <= 0.02 for s in (1, 2, 3)):
+                return {
+                    "status": "suspect_wipe",
+                    "alive_slots": set(),
+                    "dead_slots": set(),
+                    "squad_size": 0,
+                }
+            return {
+                "status": "ok",
+                "alive_slots": set(),
+                "dead_slots": set(),
+                "squad_size": 0,
+            }
+
+        alive_slots = {s for s in self.seen_alive_slots if hp_map.get(s, self.last_hp_map.get(s, 0.0)) > 0.03}
+        dead_slots = self.seen_alive_slots - alive_slots
+        squad_size = len(self.seen_alive_slots)
+
+        if len(alive_slots) == 0:
+            return {
+                "status": "full_wipe",
+                "alive_slots": alive_slots,
+                "dead_slots": dead_slots,
+                "squad_size": squad_size,
+            }
+
+        if self.death_retry_count in (1, 2) and len(dead_slots) >= self.death_retry_count:
+            return {
+                "status": "partial_death",
+                "alive_slots": alive_slots,
+                "dead_slots": dead_slots,
+                "squad_size": squad_size,
+            }
+
+        return {
+            "status": "ok",
+            "alive_slots": alive_slots,
+            "dead_slots": dead_slots,
+            "squad_size": squad_size,
+        }
+
+    def is_slot_dead(self, slot: int) -> bool:
+        if slot not in self.seen_alive_slots:
+            return False
+        if slot not in self.last_hp_map:
+            return False
+        return self.last_hp_map[slot] <= 0.03
+
+    def reset_after_revive(self) -> None:
+        self.last_hp_map.clear()
+
+
+def _find_revive_button_in_ocr_boxes(boxes, frame_w: int, frame_h: int) -> tuple[float, float] | None:
+    """在 OCR 识别框中定位全灭「复苏」按钮（带 CHALLENGE FAILED / 提升队伍实力 锚点复核）。"""
+    if not boxes or frame_w <= 0 or frame_h <= 0:
+        return None
+    has_anchor = False
+    btn_candidates: list[tuple[int, float, float, float]] = []
+    for box in boxes:
+        raw_txt = str(getattr(box, "name", "") or getattr(box, "text", "") or "")
+        compact = "".join(raw_txt.split())
+        if not compact:
+            continue
+        low = compact.lower()
+        if "challengefailed" in low or "提升队伍实力" in compact or "通过以下途径" in compact:
+            has_anchor = True
+        if compact in ("复苏", "复活"):
+            bx = float(getattr(box, "x", 0.0))
+            by = float(getattr(box, "y", 0.0))
+            bw = float(getattr(box, "width", 0.0))
+            bh = float(getattr(box, "height", 0.0))
+            conf = float(getattr(box, "confidence", 1.0) or 1.0)
+            rx = (bx + bw * 0.5) / float(frame_w)
+            ry = (by + bh * 0.5) / float(frame_h)
+            if 0.32 <= rx <= 0.68 and 0.60 <= ry <= 0.92:
+                prio = 2 if compact == "复苏" else 1
+                btn_candidates.append((prio, conf, rx, ry))
+    if not btn_candidates:
+        return None
+    btn_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    _, best_conf, rx, ry = btn_candidates[0]
+    if has_anchor:
+        return (rx, ry)
+    if best_conf >= 0.85 and 0.42 <= rx <= 0.58 and 0.68 <= ry <= 0.84:
+        return (rx, ry)
+    return None
+
+
+def _ocr_find_revive_button(task, frame) -> tuple[float, float] | None:
+    """调用任务 OCR 引擎在屏幕中轴区域检索全灭复苏按钮坐标（归一化 0~1），减少整帧扫描开销。"""
+    if frame is None or not hasattr(frame, "shape") or len(frame.shape) < 2:
+        return None
+    fh, fw = int(frame.shape[0]), int(frame.shape[1])
+    if fw < 100 or fh < 100:
+        return None
+    # 复苏弹窗标题与「复苏」按钮固定在屏幕中轴（x: 28%~72%, y: 22%~88%），裁剪后面积减少 ~71%
+    ox = int(round(fw * 0.28))
+    oy = int(round(fh * 0.22))
+    x1 = min(fw, int(round(fw * 0.72)))
+    y1 = min(fh, int(round(fh * 0.88)))
+    crop = frame[oy:y1, ox:x1]
+    boxes = None
+    ocr_fn = getattr(task, "ocr", None)
+    if callable(ocr_fn):
+        try:
+            boxes = ocr_fn(frame=crop)
+        except Exception:
+            boxes = None
+    if boxes is None:
+        try:
+            from src.core.ocr import get_ocr_engine
+            eng = get_ocr_engine()
+            boxes = eng.ocr(crop)
+        except Exception:
+            boxes = None
+    if not boxes:
+        return None
+    from src.core.geometry import Box
+    shifted = [
+        Box(
+            x=ox + int(getattr(b, "x", 0)),
+            y=oy + int(getattr(b, "y", 0)),
+            width=int(getattr(b, "width", 0)),
+            height=int(getattr(b, "height", 0)),
+            confidence=float(getattr(b, "confidence", 0.0)),
+            name=str(getattr(b, "name", "")),
+        )
+        for b in boxes
+    ]
+    return _find_revive_button_in_ocr_boxes(shifted, fw, fh)
+
+
+def _is_route_start_healing_tp(tp_entry: dict[str, Any] | None, world) -> bool:
+    """判断当前线路起点 TP 是否本身就是可满血治疗的纯传送点（星脉节点 / 简易星脉，排除 Boss TP）。"""
+    if not isinstance(tp_entry, dict):
+        return False
+    dep = tp_entry.get("departure_ref") if isinstance(tp_entry.get("departure_ref"), dict) else {}
+    dep_kind = str(dep.get("kind") or "").strip().lower()
+    if dep_kind == "boss":
+        return False
+    tp_x = float(dep.get("x", tp_entry.get("x", 0.0)))
+    tp_y = float(dep.get("y", tp_entry.get("y", 0.0)))
+    if world is not None:
+        for b in (getattr(world, "bosses", None) or ()):
+            if isinstance(b, dict) and "x" in b and "y" in b:
+                if math.hypot(tp_x - float(b["x"]), tp_y - float(b["y"])) <= 35.0:
+                    return False
+        for t in (getattr(world, "teleports", None) or ()):
+            if isinstance(t, dict) and "x" in t and "y" in t:
+                t_kind = str(t.get("kind") or "").strip()
+                if (not t_kind or t_kind in HEALING_TP_KINDS or t_kind.lower() == "teleport") and (
+                    math.hypot(tp_x - float(t["x"]), tp_y - float(t["y"])) <= 35.0
+                ):
+                    return True
+    return dep_kind != "boss"
+
+
+def _pick_nearest_healing_tp(pos_xy: tuple[float, float], world) -> dict[str, Any] | None:
+    """从当前地图的纯传送点（星脉节点 / 简易星脉）中选出距离当前位置最近的一个，严格排除 Boss 传送点。"""
+    if world is None:
+        return None
+    px, py = float(pos_xy[0]), float(pos_xy[1])
+    boss_coords = [
+        (float(b["x"]), float(b["y"]))
+        for b in (getattr(world, "bosses", None) or ())
+        if isinstance(b, dict) and "x" in b and "y" in b
+    ]
+    best_tp: dict[str, Any] | None = None
+    best_d2 = float("inf")
+    for t in (getattr(world, "teleports", None) or ()):
+        if not isinstance(t, dict) or "x" not in t or "y" not in t:
+            continue
+        t_kind = str(t.get("kind") or "").strip()
+        if t_kind and t_kind not in HEALING_TP_KINDS and t_kind.lower() != "teleport":
+            continue
+        tx, ty = float(t["x"]), float(t["y"])
+        if any(math.hypot(tx - bx, ty - by) <= 20.0 for bx, by in boss_coords):
+            continue
+        d2 = (tx - px) ** 2 + (ty - py) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_tp = {
+                "x": tx,
+                "y": ty,
+                "name": str(t.get("name") or t_kind or "星脉节点"),
+                "kind": "teleport",
+            }
+    return best_tp
 
 
 def _build_localizer_for_farm(task, route_id: str, map_id: str):
@@ -885,6 +1120,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
     use_r = bool(fp.get("use_r", True))
     auto_ult_switch = bool(fp.get("auto_ult_switch", False)) and use_r
     low_hp_switch = bool(fp.get("low_hp_switch", False))
+    death_retry_count = max(0, min(2, int(fp.get("death_retry_count", 0) or 0)))
+    death_tracker = PartyDeathTracker(death_retry_count=death_retry_count)
+    death_retry_triggered = ""
+    consecutive_death_retries = 0
+    last_death_poll_t = 0.0
     auto_f_break = bool(fp.get("auto_f_break", True))
     raw_rpc = str(fp.get("ranged_pull_char", 0) or "0").strip()
     ranged_pull_char = raw_rpc if raw_rpc in ("1", "2", "3") else ""
@@ -905,8 +1145,14 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
     smart_mash_e_after_s = max(0.0, min(10.0, float(fp.get("smart_mash_e_after_s", 2.5) if fp.get("smart_mash_e_after_s") is not None else 2.5)))
     smart_mash_combo_idx = 0
     smart_mash_combo_unlock_at = 0.0
+    er_interlock_until = 0.0
     last_er_key = ""
     skill_ready_since: dict[tuple[str, str], float] = {}
+    hud_miss_streak = 0
+    smart_slot_stats: dict[str, int] = {
+        "r": 0, "e": 0, "q": 0,
+        "e_cd": 0, "e_lock": 0, "e_deb": 0, "e_swallow": 0,
+    }
     smart_mash = bool(fp.get("smart_mash", False))
     raw_sm_chars = fp.get("smart_mash_chars")
     smart_mash_chars = [str(c) for c in raw_sm_chars if str(c) in ("1", "2", "3")] if isinstance(raw_sm_chars, list) else ["1", "2", "3"]
@@ -1695,30 +1941,283 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         except Exception as exc:
             task.log_info(f"【遇闪保护】停手脱战检测异常：{type(exc).__name__}: {exc}")
 
-    def _teleport_back_to_route_start() -> tuple[bool, str]:
-        """遇闪后立即打开大地图并传送回当前刷闪线路的 TP 起点。"""
+    def _teleport_to_point(tp_target: dict[str, Any], *, log_prefix: str = "【自动传送】") -> tuple[bool, str]:
+        tp_name = str(tp_target.get("name") or "目标传送点")
+        tp_x = float(tp_target.get("x", 0.0))
+        tp_y = float(tp_target.get("y", 0.0))
+        if not hasattr(task, "_patrol_teleport"):
+            task.log_info(f"{log_prefix}当前执行环境不支持自动传送，请手动传送回「{tp_name}」")
+            return False, tp_name
+        try:
+            from src.map.geometry import Point
+
+            task.log_info(f"{log_prefix}正在打开大地图传送至「{tp_name}」({tp_x:.1f}, {tp_y:.1f})…")
+            task._patrol_teleport(tp_target, Point(cur_pos[0], cur_pos[1]), 20.0, skip_arrival_calibration=True)
+            task.log_info(f"{log_prefix}已传送至「{tp_name}」")
+            return True, tp_name
+        except Exception as exc:
+            task.log_info(f"{log_prefix}传送至「{tp_name}」失败：{type(exc).__name__}: {exc}")
+            return False, tp_name
+
+    def _route_start_tp_target() -> dict[str, Any] | None:
         tp_entry = route_entries[0] if route_entries else None
         if not isinstance(tp_entry, dict):
-            return False, ""
+            return None
         tp_name = str(tp_entry.get("name") or "线路起点")
         dep = tp_entry.get("departure_ref") if isinstance(tp_entry.get("departure_ref"), dict) else {}
         tp_x = float(dep.get("x", tp_entry.get("x", 0.0)))
         tp_y = float(dep.get("y", tp_entry.get("y", 0.0)))
         tp_kind = str(dep.get("kind") or "teleport")
-        tp_target = {"x": tp_x, "y": tp_y, "name": tp_name, "kind": tp_kind}
-        if not hasattr(task, "_patrol_teleport"):
-            task.log_info(f"【遇闪回城】当前执行环境不支持自动传送，请手动传送回「{tp_name}」")
-            return False, tp_name
-        try:
-            from src.map.geometry import Point
+        return {"x": tp_x, "y": tp_y, "name": tp_name, "kind": tp_kind}
 
-            task.log_info(f"【遇闪回城】正在打开大地图传送回线路起点「{tp_name}」({tp_x:.1f}, {tp_y:.1f})…")
-            task._patrol_teleport(tp_target, Point(cur_pos[0], cur_pos[1]), 20.0, skip_arrival_calibration=True)
-            task.log_info(f"【遇闪回城】已传送回线路起点「{tp_name}」")
-            return True, tp_name
-        except Exception as exc:
-            task.log_info(f"【遇闪回城】传送回「{tp_name}」失败：{type(exc).__name__}: {exc}")
-            return False, tp_name
+    def _teleport_back_to_route_start(*, log_prefix: str = "【遇闪回城】") -> tuple[bool, str]:
+        """打开大地图并传送回当前刷闪线路的 TP 起点。"""
+        tp_target = _route_start_tp_target()
+        if tp_target is None:
+            return False, ""
+        return _teleport_to_point(tp_target, log_prefix=log_prefix)
+
+    def _click_norm_pos(rx: float, ry: float) -> bool:
+        click_rel = getattr(task, "click_relative", None)
+        if callable(click_rel):
+            try:
+                return click_rel(float(rx), float(ry)) is not False
+            except Exception:
+                return False
+        inter = getattr(task, "_interaction", None)
+        if inter is not None and hasattr(inter, "click_relative"):
+            try:
+                return inter.click_relative(float(rx), float(ry)) is not False
+            except Exception:
+                return False
+        return False
+
+    def _release_all_combat_inputs() -> None:
+        _stop_walking()
+        try:
+            flight.release_all()
+        except Exception:
+            pass
+        try:
+            ex = getattr(task, "executor", None)
+            if ex is not None and hasattr(ex, "mouse_up"):
+                ex.mouse_up(key="left")
+        except Exception:
+            pass
+
+    def _handle_full_wipe_revive(*, watch_s: float = 7.5) -> bool:
+        """全队阵亡兜底：在复苏弹窗淡入前即停手观察，确认「复苏」按钮后点击并等待满血复活回大世界。
+
+        返回 True 表示已确认并完成全灭复苏；返回 False 表示期间队伍血量自行恢复（如大招动画/UI隐藏）可继续战斗。
+        """
+        nonlocal death_retry_triggered
+        from src.perception.combat_target import read_party_status
+
+        _release_all_combat_inputs()
+        _set_farm_state("全队血量归零 · 等待复苏界面")
+        task.log_info("【全队阵亡兜底】检测到队伍全员血量归零，停手进入复苏弹窗观察窗口…")
+        watch_end = time.perf_counter() + max(2.0, float(watch_s))
+        clicked_revive = False
+        while _alive() and time.perf_counter() < watch_end:
+            if shiny_triggered_flag:
+                return False
+            f_raw = task.next_frame()
+            if f_raw is not None:
+                btn_xy = _ocr_find_revive_button(task, f_raw)
+                if btn_xy is not None:
+                    rx, ry = btn_xy
+                    _set_farm_state("全队阵亡 · 点击「复苏」")
+                    task.log_info(
+                        f"【全队阵亡兜底】检测到「复苏」界面（按钮位置 {rx:.3f}, {ry:.3f}），点击复苏并等待满血复活",
+                        notify=True,
+                    )
+                    for click_try in range(3):
+                        if not _alive() or shiny_triggered_flag:
+                            return False
+                        _click_norm_pos(rx, ry)
+                        clicked_revive = True
+                        time.sleep(1.1)
+                        f_chk = task.next_frame()
+                        if f_chk is None:
+                            break
+                        still_btn = _ocr_find_revive_button(task, f_chk)
+                        if still_btn is None:
+                            break
+                        rx, ry = still_btn
+                        task.log_info(f"【全队阵亡兜底】「复苏」按钮仍在画面上，补点第 {click_try + 2} 次…")
+                    break
+                # 若仍处于正常大世界且有已知槽位血量恢复（如大招演出/瞬时UI闪烁），立刻恢复战斗不误触发
+                try:
+                    is_world_raw = (task._diagnostic_screen(f_raw) == "world")
+                except Exception:
+                    is_world_raw = False
+                if is_world_raw and death_tracker.seen_alive_slots:
+                    p_chk = read_party_status(f_raw)
+                    if any(
+                        p.slot in death_tracker.seen_alive_slots and p.hp_ratio > 0.05
+                        for p in p_chk
+                    ):
+                        death_tracker.observe(p_chk, is_world_frame=True)
+                        task.log_info("【全队阵亡兜底】观测窗口内队伍血量已恢复（疑似演出/UI瞬隐），恢复正常战斗")
+                        return False
+            time.sleep(0.55)
+
+        if not clicked_revive:
+            task.log_info("【全队阵亡兜底】观察窗口结束未检测到「复苏」按钮，继续外层检测")
+            return False
+
+        # 点击复苏后等待加载完成并返回大世界满血状态
+        _set_farm_state("全队阵亡 · 等待复苏加载")
+        wait_end = time.perf_counter() + 14.0
+        while _alive() and time.perf_counter() < wait_end:
+            f_w = _grab_world()
+            if f_w is not None:
+                p_w = read_party_status(f_w)
+                if any(p.hp_ratio > 0.20 for p in p_w):
+                    death_tracker.reset_after_revive()
+                    death_tracker.observe(p_w, is_world_frame=True)
+                    task.log_info("【全队阵亡兜底】已完成满血复苏并回到大世界，准备传回线路起点重试当前线路")
+                    break
+            time.sleep(0.45)
+        death_retry_triggered = "full_wipe"
+        return True
+
+    def _check_party_death(
+        frame,
+        *,
+        party=None,
+        min_interval_s: float = 0.0,
+        allow_raw_revive_probe: bool = False,
+    ) -> str:
+        """统一检测全队阵亡与非全灭部分阵亡；遇闪命中始终优先于阵亡重试。"""
+        nonlocal death_retry_triggered, last_death_poll_t
+        if shiny_triggered_flag:
+            return ""
+        if death_retry_triggered:
+            return "death_retry"
+        now_d = time.perf_counter()
+        if min_interval_s > 0.0 and (now_d - last_death_poll_t) < min_interval_s:
+            return ""
+        last_death_poll_t = now_d
+
+        if frame is None:
+            if allow_raw_revive_probe:
+                f_raw = task.next_frame()
+                if f_raw is not None and _ocr_find_revive_button(task, f_raw) is not None:
+                    if _handle_full_wipe_revive(watch_s=5.0):
+                        return "death_retry"
+            return ""
+
+        from src.perception.combat_target import read_party_status
+
+        p_st = party if party else read_party_status(frame)
+        obs = death_tracker.observe(p_st, is_world_frame=True)
+        st_code = obs["status"]
+        if st_code == "full_wipe":
+            if _handle_full_wipe_revive(watch_s=7.5):
+                return "death_retry"
+            return ""
+        if st_code == "suspect_wipe" and allow_raw_revive_probe:
+            if _ocr_find_revive_button(task, frame) is not None:
+                if _handle_full_wipe_revive(watch_s=5.0):
+                    return "death_retry"
+            return ""
+        if st_code == "partial_death":
+            # 二次采样复核（防单帧 UI 闪烁），并同步检查是否已升级为全灭
+            time.sleep(0.32)
+            if not _alive() or shiny_triggered_flag:
+                return ""
+            f_c = _grab_world()
+            if f_c is None:
+                # 画面已切离大世界，优先探测是否弹出全灭复苏界面
+                f_raw_c = task.next_frame()
+                if f_raw_c is not None and _ocr_find_revive_button(task, f_raw_c) is not None:
+                    if _handle_full_wipe_revive(watch_s=5.0):
+                        return "death_retry"
+                return ""
+            obs2 = death_tracker.observe(read_party_status(f_c), is_world_frame=True)
+            if obs2["status"] == "full_wipe":
+                if _handle_full_wipe_revive(watch_s=7.5):
+                    return "death_retry"
+                return ""
+            if obs2["status"] == "partial_death":
+                dead_list = sorted(obs2["dead_slots"])
+                task.log_info(
+                    f"【角色阵亡重试】检测到非全灭阵亡 {len(dead_list)} 人（槽位 {dead_list}，编队 {obs2['squad_size']} 人，"
+                    f"阈值={death_retry_count}），准备打开大地图传送至纯星脉节点治疗并重试当前线路",
+                    notify=True,
+                )
+                death_retry_triggered = "partial_death"
+                return "death_retry"
+        return ""
+
+    def _recover_from_death_and_reset_route(reason: str) -> bool:
+        """执行阵亡后治疗传送与回起点重置：
+        - partial_death：若线路起点本身是纯星脉节点/简易星脉，单跳直传起点同时满血+重置；
+          若线路起点是 Boss 传送点，先传最近纯星脉节点/简易星脉满血复活，再传回线路起点。
+        - full_wipe：已通过「复苏」满血复活，直接传送回线路起点。
+        """
+        nonlocal cur_pos, active_char, last_refresh_pos, first_fix_done, last_fix_ok_t, smart_char_entered_at
+        _release_all_combat_inputs()
+        start_tp = _route_start_tp_target()
+        if start_tp is None:
+            return False
+
+        if reason == "partial_death":
+            start_is_healer = _is_route_start_healing_tp(route_entries[0] if route_entries else None, _boss_world)
+            if start_is_healer:
+                _set_farm_state("阵亡重试 · 传送回起点星脉治疗")
+                task.log_info(f"【角色阵亡重试】当前线路起点「{start_tp['name']}」为纯星脉节点，单跳传送即可满血并重置起点")
+                tp_ok, _ = _teleport_to_point(start_tp, log_prefix="【阵亡治疗传送】")
+                if not tp_ok:
+                    return False
+            else:
+                heal_tp = _pick_nearest_healing_tp((cur_pos[0], cur_pos[1]), _boss_world)
+                if heal_tp is None:
+                    task.log_info("【角色阵亡重试】当前地图未找到可用纯星脉节点/简易星脉，回退直接传回线路起点")
+                else:
+                    _set_farm_state(f"阵亡重试 · 传送「{heal_tp['name']}」满血治疗")
+                    task.log_info(
+                        f"【角色阵亡重试】线路起点「{start_tp['name']}」为 Boss 传送点无法治疗，先传送至最近纯星脉「{heal_tp['name']}」满血复活"
+                    )
+                    heal_ok, _ = _teleport_to_point(heal_tp, log_prefix="【阵亡治疗传送】")
+                    if not heal_ok:
+                        return False
+                    cur_pos = [float(heal_tp["x"]), float(heal_tp["y"])]
+                    time.sleep(0.9)
+                _set_farm_state("阵亡重试 · 传回线路起点重开")
+                tp_ok, _ = _teleport_to_point(start_tp, log_prefix="【阵亡回起点】")
+                if not tp_ok:
+                    return False
+        else:
+            _set_farm_state("全灭复苏 · 传回线路起点重开")
+            tp_ok, _ = _teleport_to_point(start_tp, log_prefix="【复苏回起点】")
+            if not tp_ok:
+                return False
+
+        # 落地后重置坐标、定位器、队伍存活缓存与战斗状态，从第 1 站重新执行当前线路
+        cur_pos = [float(start_tp["x"]), float(start_tp["y"])]
+        last_refresh_pos = (cur_pos[0], cur_pos[1])
+        first_fix_done = False
+        last_fix_ok_t = time.perf_counter()
+        smart_char_entered_at = time.perf_counter()
+        if localizer is not None and hasattr(localizer, "reset_after_teleport"):
+            try:
+                localizer.reset_after_teleport()
+            except Exception:
+                pass
+        boss_fight_state.update(active=False, name="", ocr_tried=False, bars=0, total_bars=0, furious=False)
+        death_tracker.reset_after_revive()
+        async_perc.invalidate()
+        f_post_tp = _grab_world()
+        if f_post_tp is not None:
+            try:
+                from src.perception.combat_target import read_party_status
+                death_tracker.observe(read_party_status(f_post_tp), is_world_frame=True)
+            except Exception:
+                pass
+            _ensure_dismounted(task, flight, f_post_tp)
+        return True
 
     def _handle_shiny_hit(
         level: str,
@@ -2119,16 +2618,81 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         - 怪拉开距离（血条总宽 < min_hp_width）或连击数字 2.2s 未跳动且无掉血（打空气）：暂停打轴先追近；
         - 施放 Q/E/R 前实时读取右下技能槽冷却/充能状态，明确在 CD 时自动改补普攻不发呆。
         """
-        nonlocal active_char, actions_executed, smart_char_entered_at, smart_char_idx, last_f_break_at, smart_mash_combo_idx, smart_mash_combo_unlock_at, last_er_key
+        nonlocal active_char, actions_executed, smart_char_entered_at, smart_char_idx, last_f_break_at, smart_mash_combo_idx, smart_mash_combo_unlock_at, er_interlock_until, last_er_key, hud_miss_streak
         from src.perception.combat_target import (
             detect_boss_hud,
             detect_enemy_hp_bars,
             detect_f_break_prompt,
             detect_lockon_star,
             publish_combat_ui_overlay,
+            read_e_button_brightness,
             read_party_status,
             read_skill_readiness,
         )
+
+        def _flush_smart_slot_stats(slot_id: str, stay_s: float) -> None:
+            tot = sum(smart_slot_stats.values())
+            if tot > 0 and stay_s >= 1.5:
+                task.log_info(
+                    f"【技能统计】{slot_id}号位站场 {stay_s:.1f}s："
+                    f"R×{smart_slot_stats['r']} E×{smart_slot_stats['e']} Q×{smart_slot_stats['q']}"
+                    f"（E拦截: 冷却={smart_slot_stats['e_cd']} 互锁={smart_slot_stats['e_lock']} "
+                    f"防抖={smart_slot_stats['e_deb']} 吞键={smart_slot_stats['e_swallow']}）"
+                )
+            for _k in smart_slot_stats:
+                smart_slot_stats[_k] = 0
+
+        def _wait_ult_animation(cast_t0: float, slot_id: str, *, source: str = "常规") -> tuple[bool, float]:
+            """放宽大招起手 UI 隐藏捕获窗口至 0.65s，精确测量 UI 隐藏时长与 R 就绪态 True→False 耗时。"""
+            anim_start: float | None = None
+            r_false_at: float | None = None
+            last_r_ready: bool | None = None
+            capture_end = cast_t0 + 0.65
+            while _alive() and time.perf_counter() < capture_end:
+                time.sleep(0.10)
+                f_chk = _grab_world()
+                if f_chk is None:
+                    continue
+                rd_chk = read_skill_readiness(f_chk)
+                now_c = time.perf_counter()
+                if not rd_chk.hud_visible:
+                    anim_start = now_c
+                    break
+                last_r_ready = rd_chk.r_ready
+                if rd_chk.r_ready is False and r_false_at is None:
+                    r_false_at = now_c
+            if anim_start is not None:
+                _set_farm_state("大招动画中 · 等待 UI 恢复")
+                ult_end = anim_start + 5.5
+                anim_end = anim_start
+                while _alive() and time.perf_counter() < ult_end:
+                    time.sleep(0.14)
+                    f_u = _grab_world()
+                    if f_u is None:
+                        continue
+                    rd_u = read_skill_readiness(f_u)
+                    if rd_u.hud_visible:
+                        anim_end = time.perf_counter()
+                        last_r_ready = rd_u.r_ready
+                        if rd_u.r_ready is False and r_false_at is None:
+                            r_false_at = anim_end
+                        break
+                else:
+                    anim_end = time.perf_counter()
+                hide_dur = max(0.0, anim_end - anim_start)
+                total_dur = max(0.0, anim_end - cast_t0)
+                r_desc = f"已耗尽({r_false_at - cast_t0:.2f}s)" if r_false_at is not None else f"r_ready={last_r_ready}"
+                task.log_info(
+                    f"【大招演出】{slot_id}号位 R 动画结束（{source}）："
+                    f"UI隐藏 {hide_dur:.2f}s，按键至恢复 {total_dur:.2f}s，{r_desc}"
+                )
+                return True, anim_end
+            now_end = time.perf_counter()
+            r_desc = f"已耗尽({r_false_at - cast_t0:.2f}s)" if r_false_at is not None else f"r_ready={last_r_ready}"
+            task.log_info(
+                f"【大招演出】{slot_id}号位 R 未触发UI隐藏（{source}，0.65s内）：{r_desc}"
+            )
+            return False, now_end
         def _maybe_red_ring_dodge(f_chk, now_chk: float, stars_chk) -> bool:
             center_xy = (float(stars_chk[0].cx), float(stars_chk[0].cy)) if stars_chk else None
             if not red_dodge_tracker.update(now_chk, f_chk, center_xy=center_xy):
@@ -2227,6 +2791,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 smart_char_entered_at = time.perf_counter()
                 smart_mash_combo_idx = 0
                 smart_mash_combo_unlock_at = 0.0
+                er_interlock_until = 0.0
+                hud_miss_streak = 0
                 skill_ready_since.clear()
                 switch_grace_until = time.perf_counter() + 0.8
             for step_sm in range(18):
@@ -2262,10 +2828,12 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                             )
                         except Exception:
                             pass
-                    party_sm = read_party_status(f_sm) if (auto_ult_switch or low_hp_switch or bool(getattr(task, "config", {}).get("识别框叠加显示", False))) else []
-                    rd_sm = read_skill_readiness(f_sm)
+                    party_sm = read_party_status(f_sm)
+                    rd_sm = read_skill_readiness(f_sm, ocr_engine=getattr(task, "ocr", None))
                     c_obs_sm = combo_tracker.observe(f_sm, now_sm)
                     publish_combat_ui_overlay(f_sm, party=party_sm or None, skill_rd=rd_sm, combo_obs=c_obs_sm, include_targets=True, boss_status=boss_sm, skip_normal_hp=suppress_n_sm)
+                    if _check_party_death(f_sm, party=party_sm, allow_raw_revive_probe=True) == "death_retry":
+                        return False
                     # 0) 最高优先级检测「[F] 失衡击破」：亮起立刻暂停打轴，连点确认触发后再继续
                     if _try_trigger_f_break(f_sm):
                         last_hp_seen_at = time.perf_counter()
@@ -2280,30 +2848,46 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         # COMBO 已消失且无血条超过 1.6s：确认仇恨清空脱战
                         miss_lim = 1.2 if c_obs_sm.combo_active else 1.6
                         if (now_sm - last_hp_seen_at) >= miss_lim:
+                            _flush_smart_slot_stats(active_char, now_sm - smart_char_entered_at)
                             return False
                     if not in_switch_grace:
                         _maybe_red_ring_dodge(f_sm, now_sm, stars_sm)
                         last_combat_strafe_t = _combat_strafe_reface(f_sm, stars_sm, hps_sm, now_s=now_sm, last_strafe_t=last_combat_strafe_t)
-                    # 1) 按主C / 副角色站场时长自动轮切
-                    if len(smart_mash_chars) > 1:
+                    # 1) 按主C / 副角色站场时长自动轮切（自动跳过已阵亡槽位，避免切人失步）
+                    alive_sm_chars = [c for c in smart_mash_chars if not death_tracker.is_slot_dead(int(c))]
+                    if len(alive_sm_chars) > 1:
                         stay_lim = smart_mash_main_s if active_char == smart_mash_main_char else smart_mash_sub_s
-                        if (now_sm - smart_char_entered_at) >= stay_lim:
-                            if active_char in smart_mash_chars:
-                                smart_char_idx = (smart_mash_chars.index(active_char) + 1) % len(smart_mash_chars)
+                        if (now_sm - smart_char_entered_at) >= stay_lim or death_tracker.is_slot_dead(int(active_char) if active_char in ("1", "2", "3") else 1):
+                            if active_char in alive_sm_chars:
+                                nxt_c = alive_sm_chars[(alive_sm_chars.index(active_char) + 1) % len(alive_sm_chars)]
                             else:
-                                smart_char_idx = (smart_char_idx + 1) % len(smart_mash_chars)
-                            nxt_c = smart_mash_chars[smart_char_idx]
+                                nxt_c = alive_sm_chars[0]
+                            smart_char_idx = smart_mash_chars.index(nxt_c) if nxt_c in smart_mash_chars else 0
+                            _flush_smart_slot_stats(active_char, now_sm - smart_char_entered_at)
                             task.log_info(f"【智能轮切】{active_char}号位站场满 {stay_lim:.0f}s，切换至 {nxt_c}号位")
                             _tap_key(nxt_c, 0.08)
                             active_char = nxt_c
                             smart_char_entered_at = now_sm
                             smart_mash_combo_idx = 0
                             smart_mash_combo_unlock_at = 0.0
+                            er_interlock_until = 0.0
+                            hud_miss_streak = 0
                             skill_ready_since.clear()
                             switch_grace_until = time.perf_counter() + 1.0
                             time.sleep(0.20)
                             actions_executed += 1
                             continue
+                    elif len(alive_sm_chars) == 1 and active_char != alive_sm_chars[0]:
+                        nxt_c = alive_sm_chars[0]
+                        _flush_smart_slot_stats(active_char, now_sm - smart_char_entered_at)
+                        _tap_key(nxt_c, 0.08)
+                        active_char = nxt_c
+                        smart_char_entered_at = now_sm
+                        er_interlock_until = 0.0
+                        hud_miss_streak = 0
+                        switch_grace_until = time.perf_counter() + 0.8
+                        time.sleep(0.18)
+                        continue
                     # 2) 低血保命 / 大招 R 满自动切人
                     if low_hp_switch and party_sm:
                         cur_n = int(active_char) if active_char in ("1", "2", "3") else 1
@@ -2312,9 +2896,15 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                             healthy = [p for p in party_sm if p.slot != cur_n and p.hp_ratio >= 0.50]
                             if healthy:
                                 best_p = max(healthy, key=lambda p: p.hp_ratio)
+                                _flush_smart_slot_stats(active_char, now_sm - smart_char_entered_at)
+                                task.log_info(
+                                    f"【低血保命】{active_char}号位血量 {cur_st.hp_ratio * 100:.0f}%，切换至 {best_p.slot}号位"
+                                )
                                 _tap_key(str(best_p.slot), 0.05)
                                 active_char = str(best_p.slot)
                                 smart_char_entered_at = now_sm
+                                er_interlock_until = 0.0
+                                hud_miss_streak = 0
                                 switch_grace_until = time.perf_counter() + 1.0
                                 time.sleep(0.16)
                                 continue
@@ -2330,6 +2920,10 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         if ready_ult:
                             u_p = ready_ult[0]
                             last_auto_ult_at[u_p.slot] = now_sm
+                            _flush_smart_slot_stats(active_char, now_sm - smart_char_entered_at)
+                            task.log_info(
+                                f"【大招切人】后台 {u_p.slot}号位大招就绪，从 {active_char}号位切出施放 R"
+                            )
                             _tap_key(str(u_p.slot), 0.05)
                             active_char = str(u_p.slot)
                             smart_char_entered_at = now_sm
@@ -2338,22 +2932,19 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                             time.sleep(0.18)
                             r_u_t0 = time.perf_counter()
                             _tap_key("r", 0.10)
-                            time.sleep(0.28)
-                            f_ru = _grab_world()
-                            if f_ru is not None and not read_skill_readiness(f_ru).hud_visible:
-                                ult_end = time.perf_counter() + 5.5
-                                while _alive() and time.perf_counter() < ult_end:
-                                    time.sleep(0.16)
-                                    f_ru2 = _grab_world()
-                                    if f_ru2 is not None and read_skill_readiness(f_ru2).hud_visible:
-                                        break
+                            last_er_key = "r"
+                            smart_slot_stats["r"] += 1
+                            _, anim_end_u = _wait_ult_animation(r_u_t0, active_char, source="切人大招")
                             last_hp_seen_at = time.perf_counter()
                             smart_mash_combo_idx = 0
+                            # 仅在动画结束 + 0.35s 缓冲内互锁 E，动画结束后立刻允许副C/主C补放 E
+                            er_interlock_until = max(er_interlock_until, anim_end_u + 0.35)
                             smart_mash_combo_unlock_at = max(smart_mash_combo_unlock_at, r_u_t0 + smart_mash_r_after_s)
+                            hud_miss_streak = 0
                             skill_ready_since.clear()
                             actions_executed += 1
                             continue
-                    # 3) Q/E/R 稳定 1.0 秒就绪防抖（仅检测用户已勾选启用的技能），按下后全程保持穿插平A
+                    # 3) Q/E/R 优先级 R→E→Q；E 防抖缩短至 0.25s（R/Q 0.60s），容忍 ≤2 帧 HUD 瞬闪不清空计时
                     enabled_sm_skills = tuple(
                         (sk_k, sk_val)
                         for sk_k, sk_on, sk_val in (
@@ -2364,26 +2955,39 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         if sk_on
                     )
                     if rd_sm.hud_visible and enabled_sm_skills:
+                        hud_miss_streak = 0
                         for sk_k, sk_val in enabled_sm_skills:
                             if sk_val is True:
                                 skill_ready_since.setdefault((active_char, sk_k), now_sm)
                             elif sk_val is False:
                                 skill_ready_since.pop((active_char, sk_k), None)
+                                if sk_k == "e":
+                                    smart_slot_stats["e_cd"] += 1
                     else:
-                        skill_ready_since.clear()
+                        hud_miss_streak += 1
+                        if hud_miss_streak >= 3:
+                            skill_ready_since.clear()
                     cast_key = None
                     if rd_sm.hud_visible and enabled_sm_skills:
                         for sk_k, _ in enabled_sm_skills:
-                            # 后摇期间互锁“另一技能”（E后摇内禁按R、R后摇内禁按E），但允许同技能若仍稳定就绪满1s自动补按防吞键；Q不受限
-                            if sk_k in ("r", "e") and now_sm < smart_mash_combo_unlock_at and sk_k != last_er_key:
+                            # R/E 短互锁仅覆盖大招动画结束 + 0.35s 缓冲（与 1 号位重击短轴 smart_mash_combo_unlock_at 解耦）
+                            if sk_k in ("r", "e") and now_sm < er_interlock_until and sk_k != last_er_key:
+                                if sk_k == "e":
+                                    smart_slot_stats["e_lock"] += 1
                                 continue
                             since_t = skill_ready_since.get((active_char, sk_k))
-                            if (since_t is not None
-                                    and (now_sm - since_t) >= 1.0
-                                    and (now_sm - last_skill_cast.get((active_char, sk_k), -99.0)) >= 1.2):
+                            deb_s = 0.25 if sk_k == "e" else 0.60
+                            if since_t is None:
+                                continue
+                            if (now_sm - since_t) < deb_s:
+                                if sk_k == "e":
+                                    smart_slot_stats["e_deb"] += 1
+                                continue
+                            if (now_sm - last_skill_cast.get((active_char, sk_k), -99.0)) >= 1.2:
                                 cast_key = sk_k
                                 break
                     if cast_key is not None:
+                        e_v_before = read_e_button_brightness(f_sm) if cast_key == "e" else None
                         cast_t0 = time.perf_counter()
                         _tap_key(cast_key, 0.10)
                         last_skill_cast[(active_char, cast_key)] = cast_t0
@@ -2391,26 +2995,40 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         actions_executed += 1
                         if cast_key == "r":
                             last_er_key = "r"
-                            time.sleep(0.26)
-                            f_r0 = _grab_world()
-                            rd_r0 = read_skill_readiness(f_r0) if f_r0 is not None else None
-                            if rd_r0 is not None and not rd_r0.hud_visible:
-                                _set_farm_state("大招动画中 · 等待 UI 恢复")
-                                ult_end = time.perf_counter() + 5.5
-                                while _alive() and time.perf_counter() < ult_end:
-                                    time.sleep(0.16)
-                                    f_u0 = _grab_world()
-                                    if f_u0 is not None and read_skill_readiness(f_u0).hud_visible:
-                                        break
-                            # 以按下 R 的时刻起算 R 后摇（取 max 兼容 R/E 先后顺序）；期间继续穿插普通平A，满时长后启用短轴
+                            smart_slot_stats["r"] += 1
+                            _, anim_end_r = _wait_ult_animation(cast_t0, active_char, source="常规")
+                            # R→E 互锁仅持续至大招动画结束 + 0.35s；主C重击短轴仍受 smart_mash_r_after_s 控制
                             last_hp_seen_at = time.perf_counter()
                             smart_mash_combo_idx = 0
+                            er_interlock_until = max(er_interlock_until, anim_end_r + 0.35)
                             smart_mash_combo_unlock_at = max(smart_mash_combo_unlock_at, cast_t0 + smart_mash_r_after_s)
                         elif cast_key == "e":
                             last_er_key = "e"
-                            # 以按下 E 的时刻起算 E 后摇（取 max 兼容 R/E 先后顺序）；若吞键未放出，满1s稳定就绪会自动补按并刷新计时
-                            smart_mash_combo_idx = 0
-                            smart_mash_combo_unlock_at = max(smart_mash_combo_unlock_at, cast_t0 + smart_mash_e_after_s)
+                            # 施放后 0.26s 亮度差分 + 冷却复核：确认放成功则正常计入，若疑似被闪避/普攻吞键则 ~0.55s 后快速补按
+                            time.sleep(0.26)
+                            f_e0 = _grab_world()
+                            e_confirmed = True
+                            if f_e0 is not None:
+                                rd_e0 = read_skill_readiness(f_e0, ocr_engine=getattr(task, "ocr", None))
+                                e_v_after = read_e_button_brightness(f_e0)
+                                darkened = (
+                                    e_v_before is not None
+                                    and e_v_after is not None
+                                    and (e_v_before - e_v_after) >= 18.0
+                                )
+                                if rd_e0.hud_visible and rd_e0.e_ready is True and not darkened:
+                                    e_confirmed = False
+                            if e_confirmed:
+                                smart_slot_stats["e"] += 1
+                                er_interlock_until = max(er_interlock_until, cast_t0 + 0.45)
+                                smart_mash_combo_idx = 0
+                                smart_mash_combo_unlock_at = max(smart_mash_combo_unlock_at, cast_t0 + smart_mash_e_after_s)
+                            else:
+                                smart_slot_stats["e_swallow"] += 1
+                                # 回退部分冷却时间戳，使 E 在约 0.55s 后即可快速补按而不等待整套 2.2s
+                                last_skill_cast[(active_char, "e")] = cast_t0 - 0.65
+                        elif cast_key == "q":
+                            smart_slot_stats["q"] += 1
                         # Q 无后摇且不重置短轴；Q/E/R 按完后均不跳过，顺延穿插本步平A（140ms 间隔不变）
                         time.sleep(step_gap_s)
                 # 满 R/E 后摇后：选中角色切换为「平A+重击+延迟」短轴计数循环（不再自动穿插额外平A）
@@ -2498,9 +3116,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         except Exception:
                             pass
                     c_obs = combo_tracker.observe(f_mid, now_t)
-                    party_m = read_party_status(f_mid) if (auto_ult_switch or low_hp_switch or bool(getattr(task, "config", {}).get("识别框叠加显示", False))) else []
+                    party_m = read_party_status(f_mid)
                     rd_m = read_skill_readiness(f_mid) if bool(getattr(task, "config", {}).get("识别框叠加显示", False)) else None
                     publish_combat_ui_overlay(f_mid, party=party_m or None, skill_rd=rd_m, combo_obs=c_obs, include_targets=True, boss_status=boss_m, skip_normal_hp=suppress_n_m)
+                    if _check_party_death(f_mid, party=party_m, allow_raw_revive_probe=True) == "death_retry":
+                        return False
                     in_switch_grace = now_t < switch_grace_until
                     if hps_m or boss_m is not None:
                         last_hp_seen_at = now_t
@@ -2718,6 +3338,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         )
                         if res_sub == "shiny_stop":
                             return "shiny_stop"
+                        if res_sub == "death_retry" or death_retry_triggered:
+                            return "death_retry"
                         if not _alive() or res_sub == "stopped":
                             return "stopped"
                         if res_sub == "arrived":
@@ -2812,6 +3434,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         )
                         if res_sub == "shiny_stop":
                             return "shiny_stop"
+                        if res_sub == "death_retry" or death_retry_triggered:
+                            return "death_retry"
                         if not _alive() or res_sub == "stopped":
                             return "stopped"
                         if res_sub == "arrived":
@@ -2943,11 +3567,16 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 if frame is None:
                     _stop_walking()
                     walk_started_at = 0.0
+                    if _check_party_death(None, min_interval_s=1.2, allow_raw_revive_probe=True) == "death_retry":
+                        return "death_retry"
                     time.sleep(0.10)
                     continue
                 _ensure_dismounted(task, flight, frame)
                 _update_pose(frame)
                 _maybe_switch_refresh_35m()
+                if _check_party_death(frame, min_interval_s=1.0, allow_raw_revive_probe=True) == "death_retry":
+                    _stop_walking()
+                    return "death_retry"
                 now_wchk = time.perf_counter()
                 sh_stop_w, has_cb_w, d_walk = async_perc.poll()
                 if sh_stop_w:
@@ -3648,7 +4277,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
 
         def _engage_locked_loop(init_det: dict[str, Any]) -> str:
             """锁定后一条龙（纯红血条作为进入战斗的唯一依据 + 远程拉怪角色 + 电子围栏越界硬拦截 + 首杀 10 分钟 CD）。"""
-            nonlocal fights, zone_end, active_char, smart_char_entered_at, smart_mash_combo_idx, smart_mash_combo_unlock_at
+            nonlocal fights, zone_end, active_char, smart_char_entered_at, smart_mash_combo_idx, smart_mash_combo_unlock_at, er_interlock_until, hud_miss_streak
             fight_t0 = time.perf_counter()
             det_cur: dict[str, Any] | None = init_det
             melee_ok = False
@@ -3867,6 +4496,8 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         smart_char_entered_at = time.perf_counter()
                         smart_mash_combo_idx = 0
                         smart_mash_combo_unlock_at = 0.0
+                        er_interlock_until = 0.0
+                        hud_miss_streak = 0
                         skill_ready_since.clear()
                     _stop_walking()
                     _set_farm_state(f"{st['name']} · 打轴输出（已遇敌 {fights}）")
@@ -3877,8 +4508,15 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     )
                     if shiny_triggered_flag:
                         return "shiny_stop"
+                    if death_retry_triggered:
+                        return "death_retry"
                     f_post = _grab_world()
+                    if f_post is None:
+                        if _check_party_death(None, allow_raw_revive_probe=True) == "death_retry":
+                            return "death_retry"
                     if f_post is not None:
+                        if _check_party_death(f_post, allow_raw_revive_probe=True) == "death_retry":
+                            return "death_retry"
                         _update_pose(f_post)
                         if _outside_fence(extra_m=8.0 if seen_hp_bar else 3.5):
                             _ensure_unlocked()
@@ -3966,7 +4604,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
             ret_x, ret_y = _pick_safe_return_xy()
             task.log_info(f"【电子围栏回退】{reason}，先返回据点「{st['name']}」巡逻环安全点再重新绕圈索敌")
             mv_back = _walk_to(ret_x, ret_y, arrive_m=min(4.0, max(2.5, r_m * 0.18)), timeout_s=18.0, allow_sprint=False)
-            if mv_back in ("shiny_stop", "route_failed"):
+            if mv_back in ("shiny_stop", "route_failed", "death_retry"):
                 return mv_back
             return "ok"
 
@@ -3978,11 +4616,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         if d0 is not None:
             task.log_info(f"【中键索敌】据点「{st['name']}」命中锁定米字星，贴近开打")
             res_e0 = _engage_locked_loop(d0)
-            if res_e0 == "shiny_stop":
-                return "shiny_stop"
+            if res_e0 in ("shiny_stop", "death_retry"):
+                return res_e0
             if res_e0 == "out_of_fence":
                 ret_e0 = _return_to_fence_center("进圈首战超出电子围栏")
-                if ret_e0 in ("shiny_stop", "route_failed"):
+                if ret_e0 in ("shiny_stop", "route_failed", "death_retry"):
                     return ret_e0
             elif res_e0 == "edge_skip":
                 now_es0 = time.perf_counter()
@@ -4038,11 +4676,16 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     _stop_walking()
                     w_pulse_on_since = 0.0
                     in_ring_pulse_pause = False
+                    if _check_party_death(None, min_interval_s=1.2, allow_raw_revive_probe=True) == "death_retry":
+                        return "death_retry"
                     time.sleep(0.12)
                     continue
                 _ensure_dismounted(task, flight, frame)
                 _update_pose(frame)
                 _maybe_switch_refresh_35m()
+                if _check_party_death(frame, min_interval_s=1.0, allow_raw_revive_probe=True) == "death_retry":
+                    _stop_walking()
+                    return "death_retry"
                 sh_stop_z, has_cb_z, det_now = async_perc.poll()
                 if sh_stop_z:
                     return "shiny_stop"
@@ -4058,7 +4701,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 # 严格电子围栏边界：硬围栏 0 容差禁入，软围栏留 2.5m 绕圈防抖缓冲
                 if _outside_fence(extra_m=2.5):
                     ret_out = _return_to_fence_center("绕圈偏离超出电子围栏")
-                    if ret_out in ("shiny_stop", "route_failed"):
+                    if ret_out in ("shiny_stop", "route_failed", "death_retry"):
                         return ret_out
                     _reset_after_combat("out_of_fence")
                     continue
@@ -4077,11 +4720,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 if now >= edge_skip_until and det_now is not None and det_now.get("in_combat"):
                     async_perc.invalidate()
                     res_e = _engage_locked_loop(det_now)
-                    if res_e == "shiny_stop":
-                        return "shiny_stop"
+                    if res_e in ("shiny_stop", "death_retry"):
+                        return res_e
                     if res_e == "out_of_fence":
                         ret_c1 = _return_to_fence_center("战斗追击超出电子围栏")
-                        if ret_c1 in ("shiny_stop", "route_failed"):
+                        if ret_c1 in ("shiny_stop", "route_failed", "death_retry"):
                             return ret_c1
                     _reset_after_combat(res_e)
                     continue
@@ -4099,11 +4742,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     if d_lk is not None and (d_lk.get("locked") or d_lk.get("in_combat")):
                         task.log_info(f"【持续锁定】据点「{st['name']}」检测到已锁定目标，直接拉怪贴近（不重复按中键）")
                         res_e = _engage_locked_loop(d_lk)
-                        if res_e == "shiny_stop":
-                            return "shiny_stop"
+                        if res_e in ("shiny_stop", "death_retry"):
+                            return res_e
                         if res_e == "out_of_fence":
                             ret_c2 = _return_to_fence_center("持续锁定追击超出电子围栏")
-                            if ret_c2 in ("shiny_stop", "route_failed"):
+                            if ret_c2 in ("shiny_stop", "route_failed", "death_retry"):
                                 return ret_c2
                         _reset_after_combat(res_e)
                         continue
@@ -4121,11 +4764,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                             _stop_walking()
                             task.log_info(f"【中键索敌】据点「{st['name']}」绕圈中锁中目标，贴近开打")
                             res_e = _engage_locked_loop(cand)
-                            if res_e == "shiny_stop":
-                                return "shiny_stop"
+                            if res_e in ("shiny_stop", "death_retry"):
+                                return res_e
                             if res_e == "out_of_fence":
                                 ret_c3 = _return_to_fence_center("中键索敌追击超出电子围栏")
-                                if ret_c3 in ("shiny_stop", "route_failed"):
+                                if ret_c3 in ("shiny_stop", "route_failed", "death_retry"):
                                     return ret_c3
                             _reset_after_combat(res_e)
                             continue
@@ -4351,12 +4994,18 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 task.log_info(f"据点「{st['name']}」驻留时间到（已绕环线 {clean_pts_done}/{len(ring_pts)}），返回安全点后前往下一点")
             ret_x, ret_y = _pick_safe_return_xy()
             mv_c = _walk_to(ret_x, ret_y, arrive_m=3.0, timeout_s=12.0, allow_sprint=False)
-            if mv_c == "shiny_stop":
-                return "shiny_stop"
+            if mv_c in ("shiny_stop", "death_retry"):
+                return mv_c
         return "done"
 
     f0 = _grab_world()
     _ensure_dismounted(task, flight, f0)
+    if f0 is not None:
+        try:
+            from src.perception.combat_target import read_party_status
+            death_tracker.observe(read_party_status(f0), is_world_frame=True)
+        except Exception:
+            pass
 
     global _COMBAT_CROP_STORAGE_ROOT
     combat_crop_enabled = bool(getattr(task, "config", {}).get("战斗目标CNN切片采集", False))
@@ -4381,6 +5030,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
         while _alive() and rounds_done < max_rounds and time.perf_counter() < deadline:
             _publish_zone_cds()
             ready_zones = [s for s in stations if s["is_zone"] and _zone_cd_remaining(s) <= 0.0]
+            round_death_retry = ""
             for st_idx, st in enumerate(stations):
                 if not _alive() or time.perf_counter() >= deadline:
                     break
@@ -4399,8 +5049,11 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                     use_astar=True if force_realtime_astar else bool(st.get("realtime_astar", True)),
                     stop_on_arrive=not keep_moving,
                 )
-                if mv == "shiny_stop":
+                if mv == "shiny_stop" or shiny_triggered_flag:
                     shiny_stopped = True
+                    break
+                if mv == "death_retry" or death_retry_triggered:
+                    round_death_retry = death_retry_triggered or "full_wipe"
                     break
                 if mv == "route_failed":
                     route_failed = True
@@ -4414,15 +5067,36 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                         break
                     is_final_station = (st_idx == len(stations) - 1) and (loop_mode == "once" or (rounds_done + 1) >= max_rounds)
                     res_z = _farm_inside_zone(st, return_to_center=not is_final_station)
-                    if res_z == "shiny_stop":
+                    if res_z == "shiny_stop" or shiny_triggered_flag:
                         shiny_stopped = True
+                        break
+                    if res_z == "death_retry" or death_retry_triggered:
+                        round_death_retry = death_retry_triggered or "full_wipe"
                         break
                     if res_z == "route_failed":
                         route_failed = True
                         route_fail_reason = f"据点「{st['name']}」内掉坑起飞脱困(2次)及 A* 绕障均失败"
                         break
-            if shiny_stopped:
+            if shiny_stopped or shiny_triggered_flag:
+                shiny_stopped = True
                 break
+            if round_death_retry:
+                death_retry_triggered = ""
+                consecutive_death_retries += 1
+                reason_label = "全员阵亡复苏" if round_death_retry == "full_wipe" else "非全灭角色阵亡"
+                if consecutive_death_retries > MAX_CONSECUTIVE_DEATH_RETRIES:
+                    route_failed = True
+                    route_fail_reason = f"{reason_label}连续重试已达上限（{MAX_CONSECUTIVE_DEATH_RETRIES} 次），结束当前线路"
+                else:
+                    task.log_info(
+                        f"【阵亡线路重试】触发原因={reason_label}（第 {consecutive_death_retries}/{MAX_CONSECUTIVE_DEATH_RETRIES} 次），"
+                        f"正在执行恢复传送并从起点重跑当前线路",
+                        notify=True,
+                    )
+                    if _recover_from_death_and_reset_route(round_death_retry):
+                        continue
+                    route_failed = True
+                    route_fail_reason = f"{reason_label}恢复传送失败，无法重试当前线路"
             if route_failed:
                 status = "route_failed"
                 _set_farm_state("线路受阻 · 传回起点重来")
@@ -4438,6 +5112,7 @@ def run_farm_route(task, planned, route_entries: list[dict[str, Any]], report: d
                 _teleport_back_to_route_start()
                 rounds_done += 1
                 break
+            consecutive_death_retries = 0
             rounds_done += 1
             task.log_info(f"刷闪工作站完成第 {rounds_done} 轮（累计遇敌 {fights} 次，动作 {actions_executed} 次）")
     except Exception as exc:

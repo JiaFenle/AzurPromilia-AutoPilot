@@ -30,6 +30,7 @@ DEFAULT_ROTATION: dict[str, Any] = {
     "auto_f_break": True,
     "auto_ult_switch": False,
     "low_hp_switch": False,
+    "death_retry_count": 0,
     "actions": ["2", "e", "r", "1", "q", "e", "lmb", "lmb", "lmb", "r", "3", "e", "1"],
     "rotation_name": "智能滚键盘",
     "refresh_interval_s": 0,
@@ -103,6 +104,7 @@ def _normalize_rotation(raw: Any) -> dict[str, Any]:
     out["lmb_hold_s"] = _f("lmb_hold_s", 0.65, 0.15, 3.0)
     out["ranged_pull_char"] = _i("ranged_pull_char", 0, 0, 3)
     out["ranged_pull_next_char"] = _i("ranged_pull_next_char", 0, 0, 3)
+    out["death_retry_count"] = _i("death_retry_count", 0, 0, 2)
 
     raw_actions = src.get("actions")
     if isinstance(raw_actions, list):

@@ -308,6 +308,7 @@ export function RotationEditorModal({
       lmb_hold_s: merged.lmb_hold_s ?? 0.65,
       ranged_pull_char: merged.ranged_pull_char ?? 0,
       ranged_pull_next_char: merged.ranged_pull_next_char ?? 0,
+      death_retry_count: Math.max(0, Math.min(2, Number(merged.death_retry_count ?? 0) || 0)),
       auto_f_break: merged.auto_f_break ?? true,
     }
   }
@@ -338,7 +339,7 @@ export function RotationEditorModal({
     <div className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]">
       <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border bg-background shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 sm:px-5 sm:py-3.5">
           <div className="flex items-center gap-2.5">
             <Sparkles className="size-4 text-primary" />
             <div>
@@ -414,22 +415,22 @@ export function RotationEditorModal({
           ) : (
             <div className="space-y-3">
               {/* 智能滚键盘：站场输出角色与轮切时长 */}
-              <div className="grid grid-cols-1 gap-3 rounded-xl border bg-muted/20 p-3 sm:grid-cols-3">
-                <div className="space-y-1.5">
+              <div className="flex flex-wrap items-start gap-x-5 gap-y-3 rounded-xl border bg-muted/20 p-3">
+                <div className="min-w-0 space-y-1.5">
                   <div className="text-[11px] font-medium text-muted-foreground">站场输出角色（可单选）</div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {[1, 2, 3].map((slot) => {
                       const checked = smartChars.includes(slot)
                       return (
                         <label
                           key={slot}
-                          className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-xs transition ${
+                          className={`inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-xs transition ${
                             checked ? 'border-primary/50 bg-primary/10 text-foreground' : 'bg-background text-muted-foreground'
                           }`}
                         >
                           <input
                             type="checkbox"
-                            className="size-3 accent-primary"
+                            className="size-3 shrink-0 accent-primary"
                             checked={checked}
                             onChange={(e) => {
                               const next = e.target.checked
@@ -451,17 +452,17 @@ export function RotationEditorModal({
                     })}
                   </div>
                 </div>
-                <div className={`space-y-1.5 transition-opacity ${singleCharMode ? 'opacity-45' : ''}`}>
+                <div className={`min-w-0 space-y-1.5 transition-opacity ${singleCharMode ? 'opacity-45' : ''}`}>
                   <div className="text-[11px] font-medium text-muted-foreground">
                     主C角色 / 站场时长{singleCharMode ? '（单人模式不生效）' : ''}
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <select
                       aria-label="主C角色"
                       disabled={singleCharMode}
                       value={smartChars.includes(local.smart_mash_main_char ?? 1) ? (local.smart_mash_main_char ?? 1) : smartChars[0]}
                       onChange={(e) => setLocal((prev) => ({ ...prev, smart_mash_main_char: Number(e.target.value) || smartChars[0] }))}
-                      className="h-7 rounded-md border bg-background px-2 text-xs text-foreground disabled:cursor-not-allowed"
+                      className="h-7 shrink-0 rounded-md border bg-background px-2 text-xs text-foreground disabled:cursor-not-allowed"
                     >
                       {smartChars.map((slot) => (
                         <option key={slot} value={slot}>
@@ -477,16 +478,16 @@ export function RotationEditorModal({
                       disabled={singleCharMode}
                       value={local.smart_mash_main_s ?? 24}
                       onChange={(e) => setLocal((prev) => ({ ...prev, smart_mash_main_s: Math.max(2, Number(e.target.value) || 24) }))}
-                      className="h-7 w-16 text-xs"
+                      className="h-7 w-16 shrink-0 text-xs"
                     />
-                    <span className="text-xs text-muted-foreground">秒</span>
+                    <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">秒</span>
                   </div>
                 </div>
-                <div className={`space-y-1.5 transition-opacity ${singleCharMode ? 'opacity-45' : ''}`}>
+                <div className={`min-w-0 space-y-1.5 transition-opacity ${singleCharMode ? 'opacity-45' : ''}`}>
                   <div className="text-[11px] font-medium text-muted-foreground">
                     其他角色站场时长{singleCharMode ? '（单人模式不生效）' : ''}
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Input
                       type="number"
                       min={1}
@@ -495,9 +496,9 @@ export function RotationEditorModal({
                       disabled={singleCharMode}
                       value={local.smart_mash_sub_s ?? 6}
                       onChange={(e) => setLocal((prev) => ({ ...prev, smart_mash_sub_s: Math.max(1, Number(e.target.value) || 6) }))}
-                      className="h-7 w-20 text-xs"
+                      className="h-7 w-20 shrink-0 text-xs"
                     />
-                    <span className="text-xs text-muted-foreground">秒</span>
+                    <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">秒</span>
                   </div>
                 </div>
               </div>
@@ -545,7 +546,7 @@ export function RotationEditorModal({
 
               {/* 单角色 CD 填充短轴（与普通轴完全同款的可视化编辑器） */}
               <div className="space-y-2">
-                <div className="flex items-center gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-medium text-foreground">
                     {!useR && !useE ? '单角色平A / 重击输出短轴' : '技能 CD 期间单角色短轴（平A / 重击 / 延迟）'}
                   </span>
@@ -694,6 +695,27 @@ export function RotationEditorModal({
                   </select>
                 </label>
               )}
+              <label
+                className="inline-flex items-center gap-1.5"
+                title="非全员阵亡时自动打开大地图传送至最近星脉节点/简易星脉满血后重试当前线路；全员阵亡始终自动等待并点击「复苏」兜底重试"
+              >
+                <span className="text-muted-foreground">阵亡重试</span>
+                <select
+                  aria-label="角色阵亡重试"
+                  value={local.death_retry_count ?? 0}
+                  onChange={(e) =>
+                    setLocal((prev) => ({
+                      ...prev,
+                      death_retry_count: Math.max(0, Math.min(2, Number(e.target.value) || 0)),
+                    }))
+                  }
+                  className="h-7 rounded-md border bg-background px-2 text-xs text-foreground"
+                >
+                  <option value={0}>关闭（仅全灭复苏）</option>
+                  <option value={1}>阵亡 1 人重试</option>
+                  <option value={2}>阵亡 2 人重试</option>
+                </select>
+              </label>
             </div>
 
             {/* 定时切人扫描兜底（遇闪停机及 3D 浮标识别档位统一在巡航页底部控制） */}
@@ -721,7 +743,7 @@ export function RotationEditorModal({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3 sm:px-5">
           <Button
             size="sm"
             variant="ghost"
@@ -739,6 +761,7 @@ export function RotationEditorModal({
                 smart_mash_combo: [...(profile.smart_mash_combo ?? [])],
                 smart_mash_r_after_s: profile.smart_mash_r_after_s ?? 4.5,
                 smart_mash_e_after_s: profile.smart_mash_e_after_s ?? 2.5,
+                death_retry_count: Math.max(0, Math.min(2, Number(profile.death_retry_count ?? 0) || 0)),
               }))
             }
           >

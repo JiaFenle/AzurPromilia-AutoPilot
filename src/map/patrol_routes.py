@@ -783,6 +783,13 @@ def validate_route(data, world_map=None):
             'use_r': bool(raw_fp.get('use_r', True)),
             'auto_ult_switch': bool(raw_fp.get('auto_ult_switch', False)),
             'low_hp_switch': bool(raw_fp.get('low_hp_switch', False)),
+            'death_retry_count': (
+                max(0, min(2, int(raw_fp.get('death_retry_count', 0))))
+                if not isinstance(raw_fp.get('death_retry_count', 0), bool)
+                and isinstance(raw_fp.get('death_retry_count', 0), (int, float))
+                and math.isfinite(raw_fp.get('death_retry_count', 0))
+                else 0
+            ),
             'auto_f_break': bool(raw_fp.get('auto_f_break', True)),
             'ranged_pull_char': ranged_pull_char,
             'ranged_pull_next_char': ranged_pull_next_char,

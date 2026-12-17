@@ -357,6 +357,8 @@ def create_app(runtime, root: Path, *, token: str, readonly: bool | None = None,
         if not api.readonly and getattr(runtime, 'simulate', True) is False:
             prefs_res = api.ui_preferences()
             prefs_data = (prefs_res.get('preferences') or {}) if prefs_res.get('ok') else {}
+            from src.core.ocr import set_ocr_engine_mode
+            set_ocr_engine_mode(str(prefs_data.get('ocr_engine') or 'hybrid'))
             if game_map_overlay_url:
                 from skibo.game_map_overlay import GameMapOverlay
                 overlay_on = bool(prefs_data.get('game_map_overlay_enabled', False))
