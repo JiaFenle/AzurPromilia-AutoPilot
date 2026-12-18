@@ -1092,6 +1092,19 @@ class AutopilotPatrolRunner:
                      "_reconfirm", "_post_altitude", "_lost_since"):
             if hasattr(self.brain, attr):
                 setattr(self.brain, attr, None)
+        # 原地自恢复开启新一轮对准：清掉上一轮留下的重试预算与转身证据，
+        # 否则 _retry_used 仍为 True，预算一到就直接终态失败，恢复失去意义。
+        if hasattr(self.brain, "_alignment_cursor"):
+            self.brain._alignment_cursor = self.cursor
+        for attr, value in (("_retry_used", False), ("_yaw_burst", 0.),
+                            ("_align_turn_dir", None), ("_after_position_reanchor", False)):
+            if hasattr(self.brain, attr):
+                setattr(self.brain, attr, value)
+        for attr in ("_turn_arrows", "_recovery_arrows"):
+            arrows = getattr(self.brain, attr, None)
+            clear = getattr(arrows, "clear", None)
+            if callable(clear):
+                clear()
         self._resumed_at = now
         if hasattr(self, '_rejoin_pending'):
             self._rejoin_pending = None

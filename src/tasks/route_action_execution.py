@@ -45,6 +45,15 @@ def execute(task, entry, index, position, *, brake=True):
             elif kind == 'mount':
                 task._patrol_mount_action(f'action_{identity}')
             else:
+                if (kind == 'ascend' and index == 0
+                        and not getattr(task, '_patrol_farm_route', False)
+                        and not any(a['kind'] == 'takeoff' for a in actions)):
+                    # 出发动作只写了上升、没写起飞时（TP 落地仍在地面），先补一次起飞；
+                    # 已在空中则 _patrol_takeoff 自身会跳过按键，不重复起飞。
+                    flight_state = getattr(task, '_patrol_flight_state', None)
+                    if callable(flight_state) and not flight_state(f'action_{identity}_before_takeoff'):
+                        task._patrol_takeoff(departure=True)
+                        row['implicit_takeoff'] = True
                 signed = action['seconds'] * (1 if kind == 'ascend' else -1)
                 legacy = {k: v for k, v in entry.items() if k not in ('actions', '_actions_version')}
                 legacy.update(altitude_seconds=signed, altitude_mode=action.get('mode', 'stop'))

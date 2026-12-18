@@ -109,6 +109,66 @@ class TestInPlaceRecoverWatchdogDrain(unittest.TestCase):
         self.assertEqual(motion_queue, [])
         self.assertEqual(runner.auto_report["stats"]["motion_samples"], 1)
 
+    def test_in_place_recover_resets_alignment_retry_state(self):
+        runner = AutopilotPatrolRunner.__new__(AutopilotPatrolRunner)
+        runner.scheme_label = "推荐导航"
+        runner.clock = _FakeClock(100.0)
+        runner.cursor = 2
+        runner.route = [{}, {}, {}]
+        runner.counter = 0
+        runner._held_total = 0.0
+        runner._held_accum = 0.0
+        runner.PULSE_WINDOW = 1.0
+        runner.MAX_REANCHORS = 3
+        runner._reanchors = 0
+        runner.recovery_enabled = False
+        runner.settled_course_enabled = False
+        runner._motion_clock_offset = 0.0
+        runner.auto_report = {"stats": {"motion_samples": 0, "held_seconds": 0.0}}
+        runner._event = MagicMock()
+        runner.flight = SimpleNamespace(
+            _held_keys=set(), release_all=MagicMock(), reset_cancel=MagicMock(),
+            drain_direction_motion=lambda: [],
+        )
+        runner.act = SimpleNamespace(release=MagicMock())
+        runner.brain = SimpleNamespace(
+            cursor=2, resume=MagicMock(), _set=MagicMock(),
+            _alignment_deadline=120.0, _alignment_origin=(0.0, 0.0),
+            _recovery_deadline=130.0, _reconfirm={'started': 90.0},
+            _post_altitude=(2, 95.0), _lost_since=99.0,
+            _alignment_cursor=2, _retry_used=True, _yaw_burst=180.0,
+            _align_turn_dir=-1, _after_position_reanchor=True,
+            _turn_arrows=deque([(99.0, 45.0)]), _recovery_arrows=deque([(99.0, 45.0)]),
+        )
+        runner.est = SimpleNamespace(observe_arrow=MagicMock(), on_hold=MagicMock(), state=MagicMock())
+        runner.reader = SimpleNamespace(
+            read_robust_frame=lambda _f: SimpleNamespace(accepted=True),
+            read_frame=lambda _f: SimpleNamespace(accepted=True),
+        )
+        runner.task = SimpleNamespace(
+            log_info=MagicMock(), _first_check_input=MagicMock(), next_frame=lambda: object(),
+            _diagnostic_screen=lambda _f: "world", _patrol_press_esc=MagicMock(),
+            _patrol_takeoff=MagicMock(), _patrol_run_pulses=0,
+        )
+        runner._default_flight_status = lambda _f: "airborne"
+        runner._flight_status = lambda _f: "airborne"
+        runner._resume = MagicMock()
+        runner._rejoin_pending = None
+        runner._rejoin_ready = None
+        runner._blind = None
+        runner._shape_recover = None
+        runner._anchor = MagicMock()
+
+        runner._in_place_recover(NavigationError("控制器已取消：看门狗心跳超时"), 1, 3)
+
+        self.assertFalse(runner.brain._retry_used)
+        self.assertEqual(runner.brain._alignment_cursor, 2)
+        self.assertEqual(runner.brain._yaw_burst, 0.0)
+        self.assertIsNone(runner.brain._align_turn_dir)
+        self.assertFalse(runner.brain._after_position_reanchor)
+        self.assertEqual(list(runner.brain._turn_arrows), [])
+        self.assertEqual(list(runner.brain._recovery_arrows), [])
+
     def test_pre_capture_heartbeat_renews_w_at_200ms_only_when_guard_fresh(self):
         runner = AAPatrolRunner.__new__(AAPatrolRunner)
         runner.clock = _FakeClock(50.0)

@@ -156,6 +156,45 @@ class RouteActionsTests(unittest.TestCase):
         self.assertEqual(calls, ['takeoff'])
 
 
+    def test_departure_ascend_without_takeoff_implicitly_takes_off(self):
+        calls = []
+        flight = {'airborne': False}
+        task = SimpleNamespace(
+            _patrol_action_done=set(), _patrol_action_unknown=set(),
+            _patrol_altitude_done=set(), _patrol_active_route_id='custom', _first_report={},
+            _patrol_budget=lambda: None, _flight=SimpleNamespace(release_all=lambda: True),
+            _patrol_flight_state=lambda label: flight['airborne'],
+            _patrol_takeoff=lambda **k: (calls.append(('takeoff', k)), flight.update(airborne=True)),
+            _patrol_waypoint_altitude=lambda entry, index, pos, **k: calls.append(('ascend', entry['altitude_seconds'])),
+        )
+        entry = dict(point_id='a', departure_ref={'kind': 'teleport'}, actions=[
+            dict(id='elev-0', kind='ascend', seconds=3.2, mode='stop')])
+        execute(task, entry, 0, SimpleNamespace())
+        self.assertEqual(calls, [('takeoff', {'departure': True}), ('ascend', 3.2)])
+        self.assertTrue(task._first_report['route_actions'][0].get('implicit_takeoff'))
+
+    def test_departure_ascend_skips_implicit_takeoff_when_airborne_or_listed(self):
+        for airborne, actions in ((True, [dict(id='elev-0', kind='ascend', seconds=3.2, mode='stop')]),
+                                  (False, [dict(id='t', kind='takeoff'),
+                                           dict(id='elev-0', kind='ascend', seconds=3.2, mode='stop')])):
+            with self.subTest(airborne=airborne, actions=actions):
+                calls = []
+                task = SimpleNamespace(
+                    _patrol_action_done=set(), _patrol_action_unknown=set(),
+                    _patrol_altitude_done=set(), _patrol_active_route_id='custom', _first_report={},
+                    _patrol_budget=lambda: None, _flight=SimpleNamespace(release_all=lambda: True),
+                    _patrol_flight_state=lambda label: airborne,
+                    _patrol_takeoff=lambda **k: (calls.append('takeoff'), flight.update(airborne=True)),
+                    _patrol_waypoint_altitude=lambda entry, index, pos, **k: calls.append('ascend'),
+                )
+                flight = {'airborne': airborne}
+                entry = dict(point_id='a', departure_ref={'kind': 'teleport'}, actions=actions)
+                execute(task, entry, 0, SimpleNamespace())
+                self.assertEqual(calls.count('takeoff'), 1 if actions[0]['kind'] == 'takeoff' else 0)
+                self.assertEqual(calls[-1], 'ascend')
+                self.assertIsNone(task._first_report['route_actions'][0].get('implicit_takeoff'))
+
+
 class BaselineTests(unittest.TestCase):
     def test_baseline_is_historical_and_tuple_invalidate_persists_tombstone(self):
         with TemporaryDirectory() as temporary:
