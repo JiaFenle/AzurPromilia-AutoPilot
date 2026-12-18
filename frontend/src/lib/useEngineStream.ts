@@ -26,6 +26,9 @@ export function useEngineStream() {
         retry = 0
         setConnected(true)
         void qc.invalidateQueries({ queryKey: ['discovery-reviews'] })
+        // 启动期网关占位响应会返回空地图表；连上真实后端后重取地图与航线，避免“已有地图/路线丢失”。
+        void qc.invalidateQueries({ queryKey: ['maps'] })
+        void qc.invalidateQueries({ queryKey: ['routes'] })
         refreshLiveData(qc)
       }
       active.onmessage = (ev) => {

@@ -449,7 +449,11 @@ export const useChildSessionLaunchGame = () => useChildSessionMutation('launch-g
 export const useChildSessionClearAlert = () => useChildSessionMutation('clear-alert', api.childSessionClearAlert)
 export const useChildSessionPending = () => useIsMutating({ mutationKey: childSessionMutationKey }) > 0
 
-export const useMaps = () => useQuery({ queryKey: ['maps'], queryFn: api.maps, staleTime: Infinity })
+export const useMaps = () => useQuery({
+  queryKey: ['maps'], queryFn: api.maps, staleTime: Infinity,
+  // 启动期可能读到空占位结果且被 Infinity 缓存；空表时低频重取，直到地图目录真正就绪。
+  refetchInterval: (q) => (q.state.data?.length ? false : 3_000),
+})
 
 export function useMapReadiness(mid: string) {
   const maps = useMaps()

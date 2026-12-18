@@ -240,7 +240,10 @@ export const api = {
   takeoffConfirm: (mode: TakeoffMode) => post<TakeoffConfirmResponse>('/api/config/takeoff/confirm', { mode }),
 
   layers: () => get<{ layers: LayerDef[]; rainbow: string[] }>('/api/layers'),
-  maps: () => get<{ maps: MapSummary[] }>('/api/maps').then((r) => r.maps),
+  maps: () => get<{ ok?: boolean; error?: string; maps: MapSummary[] }>('/api/maps').then((r) => {
+    if (r.ok === false) throw new Error(r.error || '地图列表读取失败')
+    return r.maps
+  }),
   geometry: (mid: string, revision = '') =>
     get<{ map: MapGeometry }>(`/api/maps/${mid}/geometry?v=${encodeURIComponent(revision)}`).then((r) => r.map),
   tiles: (mid: string, revision = '') => get<TilesMeta>(`/api/maps/${mid}/tiles?v=${encodeURIComponent(revision)}`),
